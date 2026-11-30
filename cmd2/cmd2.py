@@ -5910,8 +5910,8 @@ class Cmd:
                 self.perror(f"'{expanded_path}' is not an ASCII or UTF-8 encoded text file")
                 return None
 
-            # Read all lines of the script
-            with open(expanded_path, encoding="utf-8") as target:
+            # Read all lines of the script. utf-8-sig skips a byte order mark if the file starts with one.
+            with open(expanded_path, encoding="utf-8-sig") as target:
                 script_commands = target.read().splitlines()
         except OSError as ex:
             self.perror(f"Problem accessing script from '{expanded_path}': {ex}")
