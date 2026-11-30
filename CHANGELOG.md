@@ -18,9 +18,24 @@
           completer which offers matches the user keeps completing, like directories, alongside
           other matches, return `allow_finalization=False` for those results so the quote stays
           open.
+    - `run_script` now skips a UTF-8 byte order mark at the start of a script file, which some
+      Windows editors and Windows PowerShell 5.1 write. Previously the mark became part of the first
+      command, so that command was not recognized.
+    - The `save_help_text.py` example script now writes its output file as UTF-8. On a locale whose
+      encoding is not UTF-8, it could fail with `UnicodeEncodeError`, because the help text has
+      characters that such an encoding may lack.
     - `set_window_title()` now queues writes from other threads on the event loop of a
       prompt-toolkit app that shares cmd2's AppSession and terminal output, such as a prompt opened
       by `prompt_toolkit.prompt()` or the `ipy` command.
+    - `history --output-file` and `history --edit` now write UTF-8 files, so `run_script` can run
+      them again. On a locale whose encoding is not UTF-8, such as Korean or Japanese Windows, a
+      history with non-ASCII text was written in the locale's encoding, which `run_script` rejects
+      as not being an ASCII or UTF-8 encoded text file.
+    - `run_pyscript` now reads a script the way Python does, instead of in the locale's encoding: it
+      honors a byte order mark or a PEP 263 coding declaration, and otherwise reads the script as
+      UTF-8. A script saved in another encoding, such as the locale's, now needs a coding
+      declaration, as it does when Python runs it. A script that cannot be decoded is reported as an
+      error reading the script file.
 
 ## 4.4.3 (2026-11-16)
 

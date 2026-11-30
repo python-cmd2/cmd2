@@ -67,7 +67,7 @@ def main() -> None:
 
     outfile_path = os.path.expanduser(sys.argv[1])
     try:
-        with open(outfile_path, "w") as outfile:
+        with open(outfile_path, "w", encoding="utf-8") as outfile:
             # Write the help summary
             header = f"{ASTERISKS}\nSUMMARY\n{ASTERISKS}\n"
             outfile.write(header)
