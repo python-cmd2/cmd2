@@ -19,6 +19,11 @@ jobs:
         exclude:
           - os: macos-latest
             python-version: "3.15t"
+          # GitHub's macOS runners are scarce. A job that waits too long for one is cancelled, and
+          # that fails the whole run. So macOS skips one Python version from the middle of the
+          # range, which Linux and Windows still test. Keep the oldest and newest versions here.
+          - os: macos-latest
+            python-version: "3.12"
       fail-fast: false
 
     runs-on: ${{ matrix.os }}
