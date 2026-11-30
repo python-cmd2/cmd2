@@ -4,6 +4,12 @@
     - On Windows, shell command completion now recognizes paths typed with forward slashes, such as
       `./my` and `C:/tools/my`. Path completion preserves the typed separators so the first Tab
       extends the shared prefix when several names match.
+    - `run_script` now skips a UTF-8 byte order mark at the start of a script file, which some
+      Windows editors and Windows PowerShell 5.1 write. Previously the mark became part of the first
+      command, so that command was not recognized.
+    - The `save_help_text.py` example script now writes its output file as UTF-8. On a locale whose
+      encoding is not UTF-8, it could fail with `UnicodeEncodeError`, because the help text has
+      characters that such an encoding may lack.
     - `set_window_title()` now queues writes from other threads on the event loop of a
       prompt-toolkit app that shares cmd2's AppSession and terminal output, such as a prompt opened
       by `prompt_toolkit.prompt()` or the `ipy` command.
