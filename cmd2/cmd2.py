@@ -37,6 +37,7 @@ import datetime as dt
 import functools
 import glob
 import inspect
+import io
 import os
 import pydoc
 import re
@@ -44,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 from code import InteractiveConsole
 from collections import deque
 from collections.abc import (
@@ -5313,13 +5315,20 @@ class Cmd:
 
             # Handle case where we were called by do_run_pyscript()
             if pyscript is not None:
-                # Read the script file
+                # Read the script file the way Python does: honor a byte order mark or a
+                # PEP 263 coding declaration, and otherwise decode it as UTF-8.
+                # tokenize.open() does this too, but it rewinds the file after finding the
+                # encoding, which a named pipe can't do. So read the file once and decode a copy.
                 expanded_filename = os.path.expanduser(pyscript)
 
                 try:
-                    with open(expanded_filename) as f:
-                        py_code_to_run = f.read()
-                except OSError as ex:
+                    with open(expanded_filename, "rb") as f:
+                        script = io.BytesIO(f.read())
+                    encoding, _ = tokenize.detect_encoding(script.readline)
+                    script.seek(0)
+                    with io.TextIOWrapper(script, encoding) as text:
+                        py_code_to_run = text.read()
+                except (OSError, SyntaxError, LookupError, UnicodeError) as ex:
                     self.perror(f"Error reading script file '{expanded_filename}': {ex}")
                     return None
 
@@ -5630,7 +5639,7 @@ class Cmd:
         if args.edit:
             fd, fname = tempfile.mkstemp(suffix=".txt", text=True)
             fobj: TextIO
-            with os.fdopen(fd, "w") as fobj:
+            with os.fdopen(fd, "w", encoding="utf-8") as fobj:
                 for command in history.values():
                     if command.statement.multiline_command:
                         fobj.write(f"{command.expanded}\n")
@@ -5646,7 +5655,7 @@ class Cmd:
         elif args.output_file:
             full_path = os.path.abspath(os.path.expanduser(args.output_file))
             try:
-                with open(full_path, "w") as fobj:
+                with open(full_path, "w", encoding="utf-8") as fobj:
                     for item in history.values():
                         if item.statement.multiline_command:
                             fobj.write(f"{item.expanded}\n")

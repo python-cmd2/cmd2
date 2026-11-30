@@ -14,11 +14,16 @@ jobs:
   tests:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15", "3.15t"]
-        exclude:
+        # GitHub's macOS runners are scarce. A job that waits too long for one is cancelled, and
+        # that fails the whole run. So macOS tests only the oldest and newest supported Python
+        # versions. Update these two entries when either of those changes.
+        include:
           - os: macos-latest
-            python-version: "3.15t"
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.15"
       fail-fast: false
 
     runs-on: ${{ matrix.os }}
