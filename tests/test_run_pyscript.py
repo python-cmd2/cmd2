@@ -265,18 +265,7 @@ def test_run_pyscript_print_redirection(base_app, request, tmp_path, capsys) -> 
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
-def test_run_pyscript_reads_utf8(base_app, tmp_path, monkeypatch, encoding) -> None:
-    import cmd2.cmd2
-
-    real_open = open
-
-    def open_cp1252(file, mode="r", *args, **kwargs):
-        # Without an explicit encoding, open() uses cp1252, as it does on a non-UTF-8 Windows locale
-        if "b" not in mode and not args:
-            kwargs.setdefault("encoding", "cp1252")
-        return real_open(file, mode, *args, **kwargs)
-
-    monkeypatch.setattr(cmd2.cmd2, "open", open_cp1252, raising=False)
+def test_run_pyscript_reads_utf8(base_app, non_utf8_locale, tmp_path, encoding) -> None:
     python_script = tmp_path / "script.py"
     python_script.write_text('print("Łukasz ✨")\n', encoding=encoding)
 
@@ -285,3 +274,37 @@ def test_run_pyscript_reads_utf8(base_app, tmp_path, monkeypatch, encoding) -> N
     assert err == []
     assert out == ["Łukasz ✨"]
     assert base_app.last_result is True
+
+
+def test_run_pyscript_honors_coding_declaration(base_app, non_utf8_locale, tmp_path) -> None:
+    # Ł is the byte 0xA3 in ISO 8859-2. That byte is "£" in cp1252 and is not valid UTF-8,
+    # so only the encoding named on the coding line gives the right text.
+    python_script = tmp_path / "script.py"
+    python_script.write_text('# -*- coding: iso-8859-2 -*-\nprint("Łukasz")\n', encoding="iso-8859-2")
+
+    out, err = run_cmd(base_app, f'run_pyscript "{python_script}"')
+
+    assert err == []
+    assert out == ["Łukasz"]
+    assert base_app.last_result is True
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # Python looks for the encoding in the first two lines, so a bad byte fails there ...
+        pytest.param(b'print("caf\xe9")\n', id="invalid-utf8-in-first-two-lines"),
+        # ... and a later one fails when the rest of the file is read
+        pytest.param(b'x = 1\ny = 2\nprint("caf\xe9")\n', id="invalid-utf8-after-first-two-lines"),
+        pytest.param(b'# -*- coding: no-such-codec -*-\nprint("x")\n', id="unknown-encoding-on-coding-line"),
+    ],
+)
+def test_run_pyscript_with_undecodable_file(base_app, tmp_path, script) -> None:
+    python_script = tmp_path / "script.py"
+    python_script.write_bytes(script)
+
+    out, err = run_cmd(base_app, f'run_pyscript "{python_script}"')
+
+    assert out == []
+    assert "Error reading script file" in err[0]
+    assert base_app.last_result is False

@@ -44,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 from code import InteractiveConsole
 from collections import deque
 from collections.abc import (
@@ -5313,13 +5314,14 @@ class Cmd:
 
             # Handle case where we were called by do_run_pyscript()
             if pyscript is not None:
-                # Read the script file
+                # Read the script file the way Python does: honor a byte order mark or a
+                # PEP 263 coding declaration, and otherwise decode it as UTF-8.
                 expanded_filename = os.path.expanduser(pyscript)
 
                 try:
-                    with open(expanded_filename, encoding="utf-8-sig") as f:
+                    with tokenize.open(expanded_filename) as f:
                         py_code_to_run = f.read()
-                except OSError as ex:
+                except (OSError, SyntaxError, UnicodeDecodeError) as ex:
                     self.perror(f"Error reading script file '{expanded_filename}': {ex}")
                     return None
 
