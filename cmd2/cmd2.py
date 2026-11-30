@@ -37,6 +37,7 @@ import datetime as dt
 import functools
 import glob
 import inspect
+import io
 import os
 import pydoc
 import re
@@ -5316,12 +5317,18 @@ class Cmd:
             if pyscript is not None:
                 # Read the script file the way Python does: honor a byte order mark or a
                 # PEP 263 coding declaration, and otherwise decode it as UTF-8.
+                # tokenize.open() does this too, but it rewinds the file after finding the
+                # encoding, which a named pipe can't do. So read the file once and decode a copy.
                 expanded_filename = os.path.expanduser(pyscript)
 
                 try:
-                    with tokenize.open(expanded_filename) as f:
-                        py_code_to_run = f.read()
-                except (OSError, SyntaxError, UnicodeDecodeError) as ex:
+                    with open(expanded_filename, "rb") as f:
+                        script = io.BytesIO(f.read())
+                    encoding, _ = tokenize.detect_encoding(script.readline)
+                    script.seek(0)
+                    with io.TextIOWrapper(script, encoding) as text:
+                        py_code_to_run = text.read()
+                except (OSError, SyntaxError, LookupError, UnicodeError) as ex:
                     self.perror(f"Error reading script file '{expanded_filename}': {ex}")
                     return None
 

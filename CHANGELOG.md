@@ -13,7 +13,9 @@
       as not being an ASCII or UTF-8 encoded text file.
     - `run_pyscript` now reads a script the way Python does, instead of in the locale's encoding: it
       honors a byte order mark or a PEP 263 coding declaration, and otherwise reads the script as
-      UTF-8. A script that cannot be decoded is reported as an error reading the script file.
+      UTF-8. A script saved in another encoding, such as the locale's, now needs a coding
+      declaration, as it does when Python runs it. A script that cannot be decoded is reported as an
+      error reading the script file.
 
 ## 4.4.3 (2026-11-16)
 
