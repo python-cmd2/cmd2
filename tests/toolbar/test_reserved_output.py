@@ -15,21 +15,7 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from cmd2.toolbar.reserved_output import ReservedOutput
 from cmd2.toolbar.terminal_display import Geometry, PhysicalTerminal, TerminalDisplay
 
-
-def make_output(rows: int = 24, cols: int = 80) -> tuple[Vt100_Output, io.StringIO]:
-    stream = io.StringIO()
-    return Vt100_Output(stream, lambda: Size(rows=rows, columns=cols)), stream
-
-
-class Screen:
-    """A terminal size that can change between reads."""
-
-    def __init__(self, rows: int, columns: int) -> None:
-        self.rows = rows
-        self.columns = columns
-
-    def size(self) -> Size:
-        return Size(rows=self.rows, columns=self.columns)
+from .support import Screen, make_output
 
 
 def make_shrinkable_output(rows: int = 24, columns: int = 80) -> tuple[Vt100_Output, io.StringIO, Screen]:

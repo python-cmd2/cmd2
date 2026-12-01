@@ -10,7 +10,6 @@ recorded operations and the flags left behind are the ones production would see.
 """
 
 import asyncio
-import io
 import threading
 from collections import deque
 from concurrent.futures import Future
@@ -34,12 +33,7 @@ from cmd2.toolbar.prompt_toolkit_bridge import (
 from cmd2.toolbar.terminal_display import TerminalDisplay
 from cmd2.toolbar.terminal_transaction import HigherLevelLock, TerminalLock, current_transaction
 
-
-class TtyStringIO(io.StringIO):
-    """A stream that claims to be a terminal, so the backend will use cursor reports."""
-
-    def isatty(self) -> bool:
-        return True
+from .support import TtyStringIO
 
 
 class NativeCursorOutput(Vt100_Output):

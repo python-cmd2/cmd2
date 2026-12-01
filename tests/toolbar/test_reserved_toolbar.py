@@ -6,7 +6,6 @@ through the unwrapped backend -- over the reserved row. Restoration has to be ju
 a backend left wrapped after the loop ends would report a short terminal to whatever runs next.
 """
 
-import io
 import signal
 from typing import Any
 
@@ -22,12 +21,7 @@ from cmd2.toolbar.reserved_output import ReservedOutput
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
 from cmd2.toolbar.toolbar_painter import ToolbarPainter
 
-
-class TtyStringIO(io.StringIO):
-    """A stream that claims to be a terminal, as the backend requires."""
-
-    def isatty(self) -> bool:
-        return True
+from .support import TtyStringIO
 
 
 class Harness:

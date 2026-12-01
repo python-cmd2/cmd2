@@ -24,6 +24,8 @@ from cmd2.toolbar.output_recorder import (
     UnrecordableOperationError,
 )
 
+from .support import make_output
+
 ATTRS = Attrs(
     color="ansired",
     bgcolor=None,
@@ -36,13 +38,6 @@ ATTRS = Attrs(
     hidden=False,
     dim=False,
 )
-
-
-def make_output(rows: int = 24, cols: int = 80) -> tuple[Vt100_Output, io.StringIO]:
-    """Build a real Vt100_Output over a string buffer."""
-    stream = io.StringIO()
-    size = Size(rows=rows, columns=cols)
-    return Vt100_Output(stream, lambda: size), stream
 
 
 def make_recorder(rows: int = 23, cols: int = 80) -> RecordingOutput:
