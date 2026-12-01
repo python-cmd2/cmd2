@@ -329,7 +329,6 @@ class ToolbarPainter:
         color_depth: ColorDepth,
         default_style: str = "",
         text_style: str = "",
-        autowrap_after_paint: bool = True,
     ) -> None:
         """Bind a painter to the display that owns the reservation.
 
@@ -347,9 +346,6 @@ class ToolbarPainter:
         :param color_depth: the color depth to render attributes at
         :param default_style: the style for padding and truncation-indicator cells
         :param text_style: the style under every fragment's own
-        :param autowrap_after_paint: the committed autowrap policy to restore afterwards.
-            Upstream's renderer leaves autowrap enabled between frames, which is the default
-            here; a bridge that has committed a different policy passes it instead.
         """
         self._display = display
         self._output = display.terminal.output
@@ -358,7 +354,6 @@ class ToolbarPainter:
         self._color_depth = color_depth
         self._default_style = default_style
         self._text_style = text_style
-        self._autowrap_after_paint = autowrap_after_paint
         self._last_frame: ToolbarFrame | None = None
         self._last_attrs: Mapping[str, Attrs] | None = None
         self._last_band: tuple[int, int, int, object, int] | None = None
@@ -487,8 +482,8 @@ class ToolbarPainter:
                             self._output.set_attributes(prepared.attrs[cell.style], prepared.color_depth)
                             style = cell.style
                         self._output.write(cell.char)
-                if self._autowrap_after_paint:
-                    self._output.enable_autowrap()
+                # prompt-toolkit's renderer leaves autowrap enabled between its frames
+                self._output.enable_autowrap()
                 self._output.write_raw(cursor_restore_sequence())
                 self._output.flush()
             except BaseException:
@@ -530,8 +525,7 @@ class ToolbarPainter:
         if not saved_cursor:
             return
         with suppress(Exception):
-            if self._autowrap_after_paint:
-                self._output.enable_autowrap()
+            self._output.enable_autowrap()
             # DECRC returns to whatever was last saved. After a partial batch that is either
             # this paint's own save or the one the margin change made, so the cursor lands
             # somewhere known rather than wherever the truncated write stopped.

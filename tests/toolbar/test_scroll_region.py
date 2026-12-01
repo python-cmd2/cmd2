@@ -1,12 +1,12 @@
 """Tests for the pure sequence builders behind the reserved bottom row.
 
 Installing these sequences, and deciding when it is legal to, belongs to
-``tests/test_terminal_display.py`` and ``tests/test_reserved_output.py``.
+``test_terminal_display.py`` and ``test_reserved_output.py``, beside this module.
 """
 
 import pytest
 
-from cmd2 import scroll_region as sr
+from cmd2.toolbar import scroll_region as sr
 
 
 class TestSequences:

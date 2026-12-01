@@ -99,12 +99,12 @@ class PreparedRender:
     #: Whether the renderer was on the alternate screen before it prepared this frame. A
     #: full-screen frame enters it, and one which is not emitted has to leave the renderer
     #: believing what it did before.
-    in_alternate_screen: bool = False
+    in_alternate_screen: bool
 
     #: Where the renderer had the cursor before it prepared this frame. It takes the frame's
     #: cursor as the terminal's while the frame is only prepared, and one which is not emitted
     #: has moved nothing.
-    cursor_before: Point | None = None
+    cursor_before: Point
 
 
 @dataclass(frozen=True)
@@ -137,7 +137,6 @@ class PromptToolkitBridge:
         self._content_generation = 0
         self._in_flight: PreparedRender | None = None
         self._preparing = False
-        self._committed: Generations | None = None
         # The renderer's screen as of the last committed frame. Preparation advances the
         # renderer's own ``_last_screen`` to a frame that may never be emitted, so this is the
         # baseline a managed write restores: not the uncommitted advance, and not a cleared
@@ -166,11 +165,11 @@ class PromptToolkitBridge:
         # What this bridge put in their place, so teardown can tell its own replacements from
         # something another caller installed afterwards.
         self._installed: dict[str, Any] = {}
-        self._bound_app: Application[Any] | None = None
         self._emission_stopped_handler: Callable[[], None] | None = None
         self._frame_committed_handler: Callable[[], object] | None = None
         self._render_attempted_handler: Callable[[], object] | None = None
-        # Whether the last thing this bridge tried to emit actually reached the terminal.
+        # Whether the last thing this bridge tried to emit actually reached the terminal, or
+        # was a suppressed frame, which has nothing to emit. It is what lets after-render fire.
         self._last_emission_committed = False
         self._after_render_event: Any = None
         self._after_render_original: Any = None
@@ -179,7 +178,7 @@ class PromptToolkitBridge:
         self._unfinished_command_output = False
         # Whether the last thing to move the cursor was command output ending a line, which
         # leaves it at the start of a row holding none of that output. Not the opposite of the
-        # flag above: after a guest program or an erase, neither is known.
+        # flag above: after a guest program neither is known. An erase clears only the flag above.
         self._command_output_ended_a_line = False
 
     # -- what is known ---------------------------------------------------------------------
@@ -269,10 +268,10 @@ class PromptToolkitBridge:
         display and beside a toolbar pinned outside the scroll region. So a managed write
         changes what is *on* the terminal without changing what the command display would draw
         -- which is nothing -- and without moving the toolbar. The renderer's committed
-        baseline still describes the empty command display correctly, and the next frame diffed
-        against it is a true no-op that emits nothing and, wrapped in the cursor save and
-        restore :meth:`set_preserve_cursor` installs, leaves the cursor where the output left
-        it. A line in progress therefore survives, and the next write continues it.
+        baseline still describes the empty command display correctly, and the next frame emits
+        nothing through the renderer, because :meth:`set_render_suppressed` is set while the
+        command display owns the terminal. The cursor stays where the output left it. A line
+        in progress therefore survives, and the next write continues it.
 
         This is why a managed write must *not* recover here, and above all must not clear the
         baseline. Clearing it forces the next frame to repaint from scratch: the renderer homes
@@ -304,7 +303,7 @@ class PromptToolkitBridge:
         # frame to erase down over the output just written.
         dropped, self._in_flight = self._in_flight, None
         self._renderer._last_screen = self._committed_screen
-        if dropped is not None and dropped.cursor_before is not None:
+        if dropped is not None:
             # The renderer's cursor is likewise where the dropped frame would have left it.
             # The next frame moves from there, so it goes back to where it was before.
             self._renderer._cursor_pos = dropped.cursor_before
@@ -379,7 +378,9 @@ class PromptToolkitBridge:
     def set_frame_committed_handler(self, handler: "Callable[[], object]") -> None:
         """Install what to call after a frame has actually reached the terminal.
 
-        Runs off the lock and only for a committed frame. Upstream's own after-render event
+        Runs off the lock, for a committed frame and for one which was suppressed because the
+        command display has nothing of its own to draw: see :meth:`set_render_suppressed`. It
+        does not run for a frame which was prepared and not emitted. Upstream's own after-render event
         fires during preparation, when the frame exists only as a recording, so it cannot
         answer "has the user seen this".
 
@@ -509,7 +510,6 @@ class PromptToolkitBridge:
         }
         self._originals = {name: getattr(renderer, name) for name in replacements}
         self._installed = dict(replacements)
-        self._bound_app = app
         self._bound = True
         # Upstream fires this after ``render()`` returns, whatever the wrapper decided to do,
         # so a frame the bridge skipped would still tell everything waiting on a rendered
@@ -546,7 +546,6 @@ class PromptToolkitBridge:
             # the original back over theirs would silently undo it.
             if getattr(self._renderer, name, None) == installed.get(name):
                 setattr(self._renderer, name, original)
-        self._bound_app = None
 
     def _render_through_bridge(self, app: "Application[Any]", layout: Any, is_done: bool = False) -> None:
         """Prepare and commit one frame, telling anything waiting that an attempt was made.
@@ -753,11 +752,7 @@ class PromptToolkitBridge:
                 # run_in_terminal also erases before handing output to its callback. Its
                 # immediate redraw must wait for the post-output cursor report, rather than
                 # recovering at the old prompt row and erasing the callback's output.
-                self._prompt_anchor = None
-                self._invalidate_pending_cursor_reports()
-                # The screen below the cursor is gone, and with it any line in progress.
-                self._unfinished_command_output = False
-                self.require_resynchronization("the renderer erased the screen")
+                self._screen_was_wiped("the renderer erased the screen")
 
     def _clear_through_bridge(self) -> None:
         """Clear under the transaction, and treat what is left as unknown.
@@ -780,10 +775,22 @@ class PromptToolkitBridge:
                 self._originals["clear"]()
                 self._last_emission_committed = True
             finally:
-                self._prompt_anchor = None
-                self._invalidate_pending_cursor_reports()
-                self._unfinished_command_output = False
-                self.require_resynchronization("the renderer cleared the screen")
+                self._screen_was_wiped("the renderer cleared the screen")
+
+    def _screen_was_wiped(self, reason: str) -> None:
+        """Forget what an erase or a clear has made untrue. Called inside its transaction.
+
+        The prompt is not on the row it was remembered on. Cursor reports already in flight
+        describe the screen as it was. The screen below the cursor is gone, and with it any
+        line command output had in progress. And the next frame cannot be drawn as a
+        difference from the last one.
+
+        :param reason: why the next frame has to resynchronize, for diagnostics
+        """
+        self._prompt_anchor = None
+        self._invalidate_pending_cursor_reports()
+        self._unfinished_command_output = False
+        self.require_resynchronization(reason)
 
     # -- prepare and commit ----------------------------------------------------------------
 
@@ -917,7 +924,6 @@ class PromptToolkitBridge:
                 return False
 
         self._in_flight = None
-        self._committed = prepared.generations
         # The renderer's screen now matches what the terminal received. A managed write
         # restores this rather than the advance a later, uncommitted preparation would make.
         self._committed_screen = self._renderer._last_screen

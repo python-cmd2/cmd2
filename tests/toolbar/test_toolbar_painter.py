@@ -18,10 +18,10 @@ from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import BaseStyle, DummyStyle, DynamicStyle, Style
 
-from cmd2 import toolbar_painter
-from cmd2.terminal_display import TerminalDisplay
-from cmd2.terminal_transaction import TerminalLock, current_transaction, held_higher_level_locks
-from cmd2.toolbar_painter import Cell, ToolbarFrame, ToolbarPainter
+from cmd2.toolbar import toolbar_painter
+from cmd2.toolbar.terminal_display import TerminalDisplay
+from cmd2.toolbar.terminal_transaction import TerminalLock, current_transaction, held_higher_level_locks
+from cmd2.toolbar.toolbar_painter import Cell, ToolbarFrame, ToolbarPainter
 
 
 def text_of(frame: ToolbarFrame, row: int = 0) -> str:

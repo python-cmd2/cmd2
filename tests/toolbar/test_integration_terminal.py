@@ -21,10 +21,10 @@ from prompt_toolkit.shortcuts import PromptSession
 from prompt_toolkit.shortcuts.choice_input import ChoiceInput
 
 from cmd2 import command_toolbar
-from cmd2.reserved_toolbar import ReservedToolbar
+from cmd2.toolbar.reserved_toolbar import ReservedToolbar
 from cmd2.utils import StdSim
 
-from .test_reserved_lifecycle import Harness
+from .support import ApplicationHarness
 
 
 class TerminalScreen(pyte.HistoryScreen):
@@ -154,7 +154,7 @@ class EmulatedTerminal(io.StringIO):
 @pytest.fixture
 def terminal_harness(request):
     rows = getattr(request, "param", 24)
-    harness = Harness(rows=rows)
+    harness = ApplicationHarness(rows=rows)
     stream = EmulatedTerminal(rows, harness.pipe.send_text)
     harness.stream = stream
     harness.backend.stdout = stream

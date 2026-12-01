@@ -29,12 +29,12 @@ from prompt_toolkit.layout.containers import ConditionalContainer
 from prompt_toolkit.styles import DynamicStyle, default_ui_style, merge_styles
 from prompt_toolkit.utils import suspend_to_background_supported
 
-from .command_toolbar import suspend_process_group
+from ..command_toolbar import suspend_process_group
+from ..theme import get_pt_theme
 from .prompt_toolkit_bridge import PromptToolkitBridge
 from .reserved_output import ReservedOutput
 from .terminal_display import TerminalDisplay
 from .terminal_transaction import TerminalLock
-from .theme import get_pt_theme
 from .toolbar_painter import ToolbarPainter
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -138,12 +138,19 @@ class ReservedToolbar:
 
     @property
     def bridge(self) -> PromptToolkitBridge | None:
-        """The renderer bridge while active, else ``None``."""
+        """The bridge of the prompt which is reading now, or ``None`` while the toolbar is not started.
+
+        That is before ``start()``, after ``stop()``, which also runs when reserved rendering is
+        abandoned, and when the backend did not qualify. A nested prompt has a bridge of its own,
+        and the innermost one is returned. Once started there is a bridge whether or not rows are
+        reserved: a terminal too short for them keeps one for the resize which makes a reservation
+        possible.
+        """
         return self._nested_bridges[-1] if self._nested_bridges else self._bridge
 
     @property
     def painter(self) -> ToolbarPainter | None:
-        """The band painter while active, else ``None``."""
+        """The painter of the reserved rows, or ``None`` while the toolbar is not started."""
         return self._painter
 
     @property

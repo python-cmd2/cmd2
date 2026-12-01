@@ -12,32 +12,10 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 
-from cmd2.reserved_output import ReservedOutput
-from cmd2.terminal_display import Geometry, PhysicalTerminal, TerminalDisplay
+from cmd2.toolbar.reserved_output import ReservedOutput
+from cmd2.toolbar.terminal_display import Geometry, PhysicalTerminal, TerminalDisplay
 
-
-def make_output(rows: int = 24, cols: int = 80) -> tuple[Vt100_Output, io.StringIO]:
-    """Build a real Vt100_Output over a string buffer, with a settable size."""
-    stream = io.StringIO()
-    size = Size(rows=rows, columns=cols)
-    output = Vt100_Output(stream, lambda: size)
-    return output, stream
-
-
-class Screen:
-    """A resizable terminal size, settable between activations.
-
-    Deliberately not a Vt100_Output subclass. Backend capability is decided by exact class
-    identity, so a subclass would be treated as an unqualified backend and never reserve --
-    which is the intended posture, and would make these tests pass for the wrong reason.
-    """
-
-    def __init__(self, rows: int, columns: int) -> None:
-        self.rows = rows
-        self.columns = columns
-
-    def size(self) -> Size:
-        return Size(rows=self.rows, columns=self.columns)
+from .support import Screen, make_output
 
 
 class HomegrownOutput:
@@ -575,7 +553,7 @@ def qualified_windows_double(monkeypatch: pytest.MonkeyPatch) -> None:
     invalidation rather than capability, so the double is qualified explicitly rather than
     by loosening the rule under test elsewhere.
     """
-    import cmd2.terminal_display as td
+    import cmd2.toolbar.terminal_display as td
 
     name = f"{WindowsLikeScreen.__module__}.{WindowsLikeScreen.__qualname__}"
     monkeypatch.setattr(td, "_QUALIFIED_BACKENDS", td._QUALIFIED_BACKENDS | {name})

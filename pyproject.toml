@@ -134,7 +134,7 @@ precision = 1
 exclude_also = ["if __name__ == .__main__.:"]
 
 [tool.setuptools]
-packages = ["cmd2"]
+packages = ["cmd2", "cmd2.toolbar"]
 
 [tool.setuptools_scm]
 

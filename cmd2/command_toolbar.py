@@ -29,12 +29,13 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import StdoutProxy
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 
-from .managed_output import SerializedTerminalWriter
 from .pager import Pager, output_fits
-from .reserved_output import ReservedOutput
+from .toolbar.managed_output import SerializedTerminalWriter
+from .toolbar.reserved_output import ReservedOutput
 
 if TYPE_CHECKING:
     from .cmd2 import Cmd
+    from .toolbar.prompt_toolkit_bridge import PromptToolkitBridge
 
 #: How long to wait for the display to report that it has started. Long enough that a busy
 #: machine is not mistaken for a broken one, short enough that a command is never held forever.
@@ -490,7 +491,7 @@ class CommandToolbar:
         """
         self._ready.set()
 
-    def _reserved_bridge(self) -> Any:
+    def _reserved_bridge(self) -> "PromptToolkitBridge | None":
         """Return the retained bridge, including while below the reservation height floor.
 
         :return: the bridge, or ``None`` in legacy rendering
@@ -595,7 +596,8 @@ class CommandToolbar:
         # own, so its shutdown erase would only clear the command output below it -- including
         # a line the last command left in progress. Its final frame is a suppressed no-op
         # instead, which leaves that output alone.
-        erase_when_done = self._reserved_bridge() is None
+        bridge = self._reserved_bridge()
+        erase_when_done = bridge is None
         # Replace key_bindings only together with a layout whose focused window prompt-toolkit
         # has not seen with other bindings. It caches the bindings it merges for each focused
         # window, application bindings included, and does not notice this attribute being
@@ -608,7 +610,6 @@ class CommandToolbar:
             setattr(self.app, name, value)
         self.app.after_render += self._display_started
         stack.callback(self.app.after_render.remove_handler, self._display_started)
-        bridge = self._reserved_bridge()
         if bridge is not None:
             # Set before the worker's first frame, including after a guest handoff.
             # Recovery at that frame must restore command modes without homing its cursor.
@@ -758,15 +759,14 @@ class CommandToolbar:
         again for the pager, whose full screen must render, and for the main prompt once the
         display has given the terminal back.
 
-        The bridge is reached directly rather than through ``_reserved_bridge()``, which
-        returns nothing while the reservation is inactive. A terminal that shrank below the
-        two-row floor mid-command has an inactive reservation but a live bridge, and clearing
-        suppression when the command ends must still reach it -- otherwise the main prompt
-        stays suppressed and invisible once the terminal grows back.
+        The bridge is asked for whether or not the reservation is active. A terminal that
+        shrank below the two-row floor mid-command has an inactive reservation but a live
+        bridge, and clearing suppression when the command ends must still reach it --
+        otherwise the main prompt stays suppressed and invisible once the terminal grows back.
         """
-        reserved = self.cmd.reserved_toolbar
-        if reserved is not None and reserved.bridge is not None:
-            reserved.bridge.set_render_suppressed(suppressed)
+        bridge = self._reserved_bridge()
+        if bridge is not None:
+            bridge.set_render_suppressed(suppressed)
 
     def _handle_loop_errors(self) -> None:
         """Stop the display on the first unhandled error in its event loop.
