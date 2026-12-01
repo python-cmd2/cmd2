@@ -107,6 +107,10 @@ warn_unused_ignores = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# When a test has run for this many seconds, pytest prints the stack of every thread, which names
+# the test and shows where it is stuck. The slowest test takes a few seconds. The test is not
+# stopped: press Ctrl-C, or in CI let the job's timeout end it.
+faulthandler_timeout = 60
 addopts = [
     "-n=auto",
     # Spread slow terminal cases across workers instead of queuing them in one batch.
