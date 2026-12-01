@@ -826,31 +826,29 @@ class Cmd:
             """Accept a selected completion on Enter without submitting the command."""
             event.current_buffer.complete_state = None
 
-        key_bindings.add(Keys.BracketedPaste)(self._handle_bracketed_paste)
+        @key_bindings.add(Keys.BracketedPaste)
+        def _handle_bracketed_paste(event: KeyPressEvent) -> None:
+            """Handle bracketed paste by feeding lines as keystrokes separated by Enter.
+
+            By default, prompt_toolkit inserts pasted text as a single buffer blob.
+            Translating newlines into Enter keystrokes allows multiple pasted commands
+            to execute sequentially and multiline commands to continue as expected.
+            """
+            data = event.data.replace("\r\n", "\n").replace("\r", "\n")
+            if "\n" not in data:
+                event.current_buffer.insert_text(data)
+                return
+
+            key_presses = []
+            for i, line in enumerate(data.split("\n")):
+                if i > 0:
+                    key_presses.append(KeyPress(Keys.ControlM, "\r"))
+                if line:
+                    key_presses.append(KeyPress(Keys.Any, line))
+
+            event.key_processor.feed_multiple(key_presses)
 
         return key_bindings
-
-    @staticmethod
-    def _handle_bracketed_paste(event: KeyPressEvent) -> None:
-        """Handle bracketed paste by feeding lines as keystrokes separated by Enter.
-
-        By default, prompt_toolkit inserts pasted text as a single buffer blob.
-        Translating newlines into Enter keystrokes allows multiple pasted commands
-        to execute sequentially and multiline commands to continue as expected.
-        """
-        data = event.data.replace("\r\n", "\n").replace("\r", "\n")
-        if "\n" not in data:
-            event.current_buffer.insert_text(data)
-            return
-
-        key_presses = []
-        for i, line in enumerate(data.split("\n")):
-            if i > 0:
-                key_presses.append(KeyPress(Keys.ControlM, "\r"))
-            if line:
-                key_presses.append(KeyPress(Keys.Any, line))
-
-        event.key_processor.feed_multiple(key_presses)
 
     def _create_main_session(
         self,
@@ -3750,7 +3748,7 @@ class Cmd:
         :param prompt: the prompt text or a callable that returns the prompt.
         :param session: the PromptSession instance to use for reading.
         :param prompt_kwargs: additional arguments passed directly to session.prompt().
-        :return: the stripped input string.
+        :return: the input string with all trailing new lines removed.
         :raises EOFError: if the input stream is closed or the user signals EOF (e.g., Ctrl+D)
         """
         # Check if the session is configured for interactive terminal use.
@@ -3763,7 +3761,11 @@ class Cmd:
                     try:
                         # Set this session as the active one for UI/completion logic.
                         self.active_session = session
-                        return session.prompt(prompt, **prompt_kwargs)
+
+                        # The buffer ends in a newline when a session without a key binding for a
+                        # paste was given one which ends that way. Remove it, as is done for a line
+                        # read from a stream below.
+                        return session.prompt(prompt, **prompt_kwargs).rstrip("\r\n")
                     finally:
                         # Revert back to the main session.
                         self.active_session = self.main_session
@@ -3890,15 +3892,36 @@ class Cmd:
     ) -> str:
         """Read a secret from stdin without displaying the value on the screen.
 
+        A pasted secret is taken as one value. If the paste ends in a new line, it also submits the
+        secret, as pressing Enter does. New lines before and after the pasted text are dropped, and
+        any inside it are kept, so a secret of several lines such as a private key can be pasted.
+
         :param prompt: prompt to display to user
         :return: the secret read from stdin with all trailing new lines removed
         :raises EOFError: if the input stream is closed or the user signals EOF (e.g., Ctrl+D)
         :raises Exception: any other exceptions raised by prompt()
         """
-        # Handle a paste the way the main prompt does, so a pasted newline submits the secret
-        # instead of becoming part of it.
         key_bindings = KeyBindings()
-        key_bindings.add(Keys.BracketedPaste)(self._handle_bracketed_paste)
+
+        @key_bindings.add(Keys.BracketedPaste)
+        def _handle_secret_paste(event: KeyPressEvent) -> None:
+            """Insert a pasted secret as one value and submit it if the paste ends in a newline.
+
+            The main prompt's paste handler isn't used here. It turns every pasted newline into Enter,
+            so the first one would submit the secret and the rest of the paste would be typed, in
+            clear text, into whichever prompt runs next. Nothing of a secret may outlive this prompt,
+            so the whole paste goes into the buffer and Enter is never fed to the key processor.
+            """
+            # Terminals send a pasted newline as "\r", and some as "\r\n".
+            data = event.data.replace("\r\n", "\n").replace("\r", "\n")
+
+            # Newlines before and after the secret come from how it was copied and aren't part of it.
+            # Those inside it are, as in a private key, and they stay.
+            event.current_buffer.insert_text(data.strip("\n"))
+
+            # A newline at the end of the paste stands for Enter. Without one, wait for the user.
+            if data.endswith("\n"):
+                event.current_buffer.validate_and_handle()
 
         temp_session: PromptSession[str] = PromptSession(
             color_depth=self.main_session.color_depth,
@@ -3909,7 +3932,7 @@ class Cmd:
             style=self.main_session.style,
         )
 
-        return self._read_raw_input(prompt, temp_session, is_password=True).rstrip("\r\n")
+        return self._read_raw_input(prompt, temp_session, is_password=True)
 
     def _process_alerts(self) -> None:
         """Background worker that processes queued alerts and dynamic prompt updates."""

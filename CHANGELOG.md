@@ -1,10 +1,13 @@
 ## 4.4.5 (TBD)
 
 - Bug Fixes
-    - `read_secret()` now handles a paste the way the main prompt does. A secret pasted with a
-      newline after it is submitted by that newline, and the newline is no longer returned as part
-      of the secret. Trailing newlines are also removed from what `read_secret()` returns, as its
-      documentation says.
+    - A secret pasted into `read_secret()` with a newline after it is now submitted by that newline,
+      and the newline is no longer returned as part of the secret. The whole paste is taken as one
+      secret. Newlines before and after it are dropped and those inside it are kept, so a secret of
+      several lines can still be pasted.
+    - `read_input()` and `read_secret()` now remove trailing newlines from what they return when
+      reading from a terminal, as their documentation says. Before, a pasted newline could be left
+      on the end if the prompt had no key binding of cmd2's for a paste.
 
 ## 4.4.4 (2026-11-30)
 
