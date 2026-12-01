@@ -652,6 +652,19 @@ def test_run_script_with_utf8_file(base_app, request) -> None:
     assert script_err == manual_err
 
 
+def test_run_script_skips_byte_order_mark(say_app, tmp_path) -> None:
+    # Some Windows editors and PowerShell 5.1 start a UTF-8 file with a byte order mark.
+    # It is not part of the first command.
+    script = tmp_path / "script.txt"
+    script.write_text("say Łukasz ✨\n", encoding="utf-8-sig")
+
+    out, err = run_cmd(say_app, f'run_script "{script}"')
+
+    assert err == []
+    assert out == ["Łukasz ✨"]
+    assert say_app.last_result is True
+
+
 def test_scripts_add_to_history(base_app, request) -> None:
     test_dir = os.path.dirname(request.module.__file__)
     filename = os.path.join(test_dir, "scripts", "help.txt")
