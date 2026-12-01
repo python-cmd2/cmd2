@@ -23,6 +23,7 @@ from prompt_toolkit.shortcuts import PromptSession
 from cmd2 import Cmd, ToolbarMode, command_toolbar
 
 from .conftest import ContendedLock, RecordingOutput, Terminal
+from .test_pager import send_keys
 
 
 def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
@@ -1279,12 +1280,14 @@ def test_builtin_pager_keeps_toolbar_live(toolbar_app, monkeypatch, quit_key) ->
             assert entered.wait(2)
             state[0] = "AFTER"
             assert refreshed.wait(2)
-            pipe.send_text(" ")
+            # From the application's thread, not this one: these keys are sent while it is
+            # running, and it flushes the pipe's parser half a second after each of them.
+            send_keys(app, pipe, " ")
             assert moved.wait(2)
-            pipe.send_text("/row 080\n")
+            send_keys(app, pipe, "/row 080\n")
             assert found.wait(2)
         finally:
-            pipe.send_text(quit_key)
+            send_keys(app, pipe, quit_key)
 
     app.main_session.app.after_render += observe
     with mock.patch("subprocess.Popen") as external, ThreadPoolExecutor() as executor:
