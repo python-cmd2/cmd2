@@ -3750,7 +3750,7 @@ class Cmd:
         :param prompt: the prompt text or a callable that returns the prompt.
         :param session: the PromptSession instance to use for reading.
         :param prompt_kwargs: additional arguments passed directly to session.prompt().
-        :return: the stripped input string.
+        :return: the input string with all trailing new lines removed.
         :raises EOFError: if the input stream is closed or the user signals EOF (e.g., Ctrl+D)
         """
         # Check if the session is configured for interactive terminal use.
@@ -3763,7 +3763,11 @@ class Cmd:
                     try:
                         # Set this session as the active one for UI/completion logic.
                         self.active_session = session
-                        return session.prompt(prompt, **prompt_kwargs)
+
+                        # The buffer ends in a newline when a session without a key binding for a
+                        # paste was given one which ends that way. Remove it, as is done for a line
+                        # read from a stream below.
+                        return session.prompt(prompt, **prompt_kwargs).rstrip("\r\n")
                     finally:
                         # Revert back to the main session.
                         self.active_session = self.main_session
@@ -3890,15 +3894,42 @@ class Cmd:
     ) -> str:
         """Read a secret from stdin without displaying the value on the screen.
 
+        A pasted secret is taken as one value. If the paste ends in a new line, it also submits the
+        secret, as pressing Enter does. New lines before and after the pasted text are dropped, and
+        any inside it are kept, so a secret of several lines such as a private key can be pasted.
+
         :param prompt: prompt to display to user
         :return: the secret read from stdin with all trailing new lines removed
         :raises EOFError: if the input stream is closed or the user signals EOF (e.g., Ctrl+D)
         :raises Exception: any other exceptions raised by prompt()
         """
+        key_bindings = KeyBindings()
+
+        @key_bindings.add(Keys.BracketedPaste)
+        def _handle_secret_paste(event: KeyPressEvent) -> None:
+            """Insert a pasted secret as one value and submit it if the paste ends in a newline.
+
+            The main prompt's paste handler isn't used here. It turns every pasted newline into Enter,
+            so the first one would submit the secret and the rest of the paste would be typed, in
+            clear text, into whichever prompt runs next. Nothing of a secret may outlive this prompt,
+            so the whole paste goes into the buffer and Enter is never fed to the key processor.
+            """
+            # Terminals send a pasted newline as "\r", and some as "\r\n".
+            data = event.data.replace("\r\n", "\n").replace("\r", "\n")
+
+            # Newlines before and after the secret come from how it was copied and aren't part of it.
+            # Those inside it are, as in a private key, and they stay.
+            event.current_buffer.insert_text(data.strip("\n"))
+
+            # A newline at the end of the paste stands for Enter. Without one, wait for the user.
+            if data.endswith("\n"):
+                event.current_buffer.validate_and_handle()
+
         temp_session: PromptSession[str] = PromptSession(
             color_depth=self.main_session.color_depth,
             enable_suspend=self.main_session.enable_suspend,
             input=self.main_session.input,
+            key_bindings=key_bindings,
             output=self.main_session.output,
             style=self.main_session.style,
         )
