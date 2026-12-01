@@ -3092,6 +3092,32 @@ def test_read_secret(base_app, monkeypatch):
         assert kwargs["is_password"] is True
 
 
+def test_read_secret_strips_trailing_newlines(base_app) -> None:
+    """Test read_secret removes trailing newlines from the secret, as its docstring says."""
+    with mock.patch.object(base_app, "_read_raw_input") as mock_reader:
+        mock_reader.return_value = "my_secret\r\n"
+        assert base_app.read_secret("Secret: ") == "my_secret"
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="Don't have a real Windows console with how we are currently running tests in GitHub Actions",
+)
+def test_read_secret_bracketed_paste(base_app) -> None:
+    """Test a pasted newline submits the secret instead of becoming part of it."""
+    with create_pipe_input() as pipe_input:
+        base_app.main_session = PromptSession(
+            input=pipe_input,
+            output=DummyOutput(),
+        )
+
+        # Close the input after the paste, so the prompt sees EOF instead of waiting for an Enter
+        # which the paste should have supplied.
+        pipe_input.send_text("\x1b[200~my_secret\n\x1b[201~")
+        pipe_input.close()
+        assert base_app.read_secret("Secret: ") == "my_secret"
+
+
 def test_read_secret_eof(base_app, monkeypatch):
     """Test that read_secret passes up EOFErrors."""
     read_raw_mock = mock.MagicMock(name="_read_raw_input", side_effect=EOFError)

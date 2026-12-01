@@ -1,3 +1,11 @@
+## 4.4.5 (TBD)
+
+- Bug Fixes
+    - `read_secret()` now handles a paste the way the main prompt does. A secret pasted with a
+      newline after it is submitted by that newline, and the newline is no longer returned as part
+      of the secret. Trailing newlines are also removed from what `read_secret()` returns, as its
+      documentation says.
+
 ## 4.4.4 (2026-11-30)
 
 - Bug Fixes

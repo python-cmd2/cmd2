@@ -826,29 +826,31 @@ class Cmd:
             """Accept a selected completion on Enter without submitting the command."""
             event.current_buffer.complete_state = None
 
-        @key_bindings.add(Keys.BracketedPaste)
-        def _handle_bracketed_paste(event: KeyPressEvent) -> None:
-            """Handle bracketed paste by feeding lines as keystrokes separated by Enter.
-
-            By default, prompt_toolkit inserts pasted text as a single buffer blob.
-            Translating newlines into Enter keystrokes allows multiple pasted commands
-            to execute sequentially and multiline commands to continue as expected.
-            """
-            data = event.data.replace("\r\n", "\n").replace("\r", "\n")
-            if "\n" not in data:
-                event.current_buffer.insert_text(data)
-                return
-
-            key_presses = []
-            for i, line in enumerate(data.split("\n")):
-                if i > 0:
-                    key_presses.append(KeyPress(Keys.ControlM, "\r"))
-                if line:
-                    key_presses.append(KeyPress(Keys.Any, line))
-
-            event.key_processor.feed_multiple(key_presses)
+        key_bindings.add(Keys.BracketedPaste)(self._handle_bracketed_paste)
 
         return key_bindings
+
+    @staticmethod
+    def _handle_bracketed_paste(event: KeyPressEvent) -> None:
+        """Handle bracketed paste by feeding lines as keystrokes separated by Enter.
+
+        By default, prompt_toolkit inserts pasted text as a single buffer blob.
+        Translating newlines into Enter keystrokes allows multiple pasted commands
+        to execute sequentially and multiline commands to continue as expected.
+        """
+        data = event.data.replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" not in data:
+            event.current_buffer.insert_text(data)
+            return
+
+        key_presses = []
+        for i, line in enumerate(data.split("\n")):
+            if i > 0:
+                key_presses.append(KeyPress(Keys.ControlM, "\r"))
+            if line:
+                key_presses.append(KeyPress(Keys.Any, line))
+
+        event.key_processor.feed_multiple(key_presses)
 
     def _create_main_session(
         self,
@@ -3893,15 +3895,21 @@ class Cmd:
         :raises EOFError: if the input stream is closed or the user signals EOF (e.g., Ctrl+D)
         :raises Exception: any other exceptions raised by prompt()
         """
+        # Handle a paste the way the main prompt does, so a pasted newline submits the secret
+        # instead of becoming part of it.
+        key_bindings = KeyBindings()
+        key_bindings.add(Keys.BracketedPaste)(self._handle_bracketed_paste)
+
         temp_session: PromptSession[str] = PromptSession(
             color_depth=self.main_session.color_depth,
             enable_suspend=self.main_session.enable_suspend,
             input=self.main_session.input,
+            key_bindings=key_bindings,
             output=self.main_session.output,
             style=self.main_session.style,
         )
 
-        return self._read_raw_input(prompt, temp_session, is_password=True)
+        return self._read_raw_input(prompt, temp_session, is_password=True).rstrip("\r\n")
 
     def _process_alerts(self) -> None:
         """Background worker that processes queued alerts and dynamic prompt updates."""
