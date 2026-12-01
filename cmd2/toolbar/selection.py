@@ -36,8 +36,7 @@ from typing import TYPE_CHECKING
 
 from prompt_toolkit.utils import is_dumb_terminal
 
-from cmd2.toolbar_mode import ToolbarMode, _validate_toolbar_mode
-
+from ..toolbar_mode import ToolbarMode, _validate_toolbar_mode
 from .terminal_display import PhysicalTerminal
 
 if TYPE_CHECKING:  # pragma: no cover

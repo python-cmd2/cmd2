@@ -29,9 +29,8 @@ from prompt_toolkit.layout.containers import ConditionalContainer
 from prompt_toolkit.styles import DynamicStyle, default_ui_style, merge_styles
 from prompt_toolkit.utils import suspend_to_background_supported
 
-from cmd2.command_toolbar import suspend_process_group
-from cmd2.theme import get_pt_theme
-
+from ..command_toolbar import suspend_process_group
+from ..theme import get_pt_theme
 from .prompt_toolkit_bridge import PromptToolkitBridge
 from .reserved_output import ReservedOutput
 from .terminal_display import TerminalDisplay
