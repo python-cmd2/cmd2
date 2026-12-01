@@ -22,8 +22,9 @@ from prompt_toolkit.shortcuts import PromptSession
 
 from cmd2 import Cmd, ToolbarMode, command_toolbar
 
-from .conftest import ContendedLock, RecordingOutput, Terminal
+from .conftest import RecordingOutput, Terminal
 from .test_pager import send_keys
+from .toolbar.support import ContendedLock
 
 
 def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:

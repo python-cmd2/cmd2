@@ -20,7 +20,7 @@ from cmd2.command_toolbar import ToolbarStream
 from cmd2.toolbar.managed_output import SerializedTerminalWriter
 from cmd2.toolbar.terminal_transaction import TerminalLock, current_transaction
 
-from .conftest import ContendedLock
+from .support import ContendedLock
 
 
 class RecordingBridge:

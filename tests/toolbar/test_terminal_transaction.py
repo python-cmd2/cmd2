@@ -26,7 +26,7 @@ from cmd2.toolbar.terminal_transaction import (
     held_higher_level_locks,
 )
 
-from .conftest import ContendedLock
+from .support import ContendedLock
 
 
 class Sentinel:

@@ -24,7 +24,7 @@ from cmd2 import command_toolbar
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar
 from cmd2.utils import StdSim
 
-from .test_reserved_lifecycle import Harness
+from .test_integration_lifecycle import Harness
 
 
 class TerminalScreen(pyte.HistoryScreen):
