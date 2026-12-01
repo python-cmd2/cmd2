@@ -10,24 +10,40 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request cancels the run of the push before it, so a run nobody is waiting for
+# doesn't hold runners. A push to main has a group of its own, so every commit on main is tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   tests:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15", "3.15t"]
-        # GitHub's macOS runners are scarce. A job that waits too long for one is cancelled, and
-        # that fails the whole run. So macOS tests only the oldest and newest supported Python
-        # versions. Update these two entries when either of those changes.
+        # GitHub's macOS runners are scarce. A job that waits about 15 minutes for one is cancelled
+        # before any step runs, and that fails the whole run. So macOS tests only the oldest and
+        # newest supported Python versions. Update these two entries when either of those changes.
         include:
-          - os: macos-latest
+          - os: macos
             python-version: "3.11"
-          - os: macos-latest
+          - os: macos
             python-version: "3.15"
       fail-fast: false
 
-    runs-on: ${{ matrix.os }}
-    # A job takes about three minutes. Without a limit, one whose test hangs runs for six hours.
+    # The Apple silicon runners (macos-latest) are the ones short of capacity, so macOS jobs use
+    # the Intel ones, which are a separate pool. cmd2 is pure Python, so the tests don't depend on
+    # the processor. In case the Intel pool has no runner to give either, every second attempt
+    # of a run uses Apple silicon: rerun-unacquired.yml re-runs a job which no runner took.
+    runs-on: >-
+      ${{
+        matrix.os != 'macos' && matrix.os
+        || contains(fromJSON('[2, 4, 6, 8, 10]'), github.run_attempt) && 'macos-latest'
+        || 'macos-26-intel'
+      }}
+    # A job takes two to five minutes. Without a limit, one whose test hangs runs for six hours.
+    # The time a job waits for a runner doesn't count towards this.
     timeout-minutes: 10
     permissions:
       contents: read
