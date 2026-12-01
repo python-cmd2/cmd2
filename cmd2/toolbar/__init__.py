@@ -12,6 +12,7 @@ each imports only from those listed before it:
 - ``output_recorder``: records the calls prompt-toolkit makes while it renders one frame
 - ``managed_output``: writes command output to the terminal under the lock
 - ``terminal_display``: the physical terminal, its geometry, and the reservation of its rows
+- ``selection``: whether this terminal and this prompt-toolkit qualify for reserved rendering
 - ``reserved_output``: the output prompt-toolkit renders through, which shows it the rows above
 - ``toolbar_painter``: paints the reserved rows
 - ``prompt_toolkit_bridge``: prepares, validates and commits prompt-toolkit's frames, and recovers
@@ -20,9 +21,10 @@ each imports only from those listed before it:
 ``terminal_display`` and ``reserved_output`` are the one pair which need each other: the display
 creates the adapter, and the adapter asks the display for the current geometry.
 
-The rest of cmd2 uses this package from three places: ``cmd2.cmd2`` owns a ``ReservedToolbar`` for
-the life of a command loop, ``cmd2.command_toolbar`` routes command output and its own display
-through it, and ``cmd2.toolbar_mode`` asks whether a terminal qualifies. In the other direction the
-package takes two things from the rest of cmd2, both in ``reserved_toolbar``: the theme, and the
-helper which stops the process group for Ctrl-Z.
+The rest of cmd2 uses this package from two places: ``cmd2.cmd2`` asks ``selection`` which
+rendering to use and owns a ``ReservedToolbar`` for the life of a command loop, and
+``cmd2.command_toolbar`` routes command output and its own display through it. In the other
+direction the package takes three things from the rest of cmd2: the public ``ToolbarMode`` in
+``selection``, and in ``reserved_toolbar`` the theme and the helper which stops the process group
+for Ctrl-Z.
 """
