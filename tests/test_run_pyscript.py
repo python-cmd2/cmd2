@@ -2,6 +2,8 @@
 
 import os
 import pathlib
+import sys
+import threading
 from unittest import (
     mock,
 )
@@ -262,3 +264,73 @@ def test_run_pyscript_print_redirection(base_app, request, tmp_path, capsys) -> 
     # Verify the remaining output when to the correct stream
     assert "this goes to sys.stdout" in out
     assert "this goes to sys.stderr" in err
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_run_pyscript_reads_utf8(base_app, non_utf8_locale, tmp_path, encoding) -> None:
+    python_script = tmp_path / "script.py"
+    python_script.write_text('print("Łukasz ✨")\n', encoding=encoding)
+
+    out, err = run_cmd(base_app, f'run_pyscript "{python_script}"')
+
+    assert err == []
+    assert out == ["Łukasz ✨"]
+    assert base_app.last_result is True
+
+
+def test_run_pyscript_honors_coding_declaration(base_app, non_utf8_locale, tmp_path) -> None:
+    # Ł is the byte 0xA3 in ISO 8859-2. That byte is "£" in cp1252 and is not valid UTF-8,
+    # so only the encoding named on the coding line gives the right text.
+    python_script = tmp_path / "script.py"
+    python_script.write_text('# -*- coding: iso-8859-2 -*-\nprint("Łukasz")\n', encoding="iso-8859-2")
+
+    out, err = run_cmd(base_app, f'run_pyscript "{python_script}"')
+
+    assert err == []
+    assert out == ["Łukasz"]
+    assert base_app.last_result is True
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # Python looks for the encoding in the first two lines, so a bad byte fails there ...
+        pytest.param(b'print("caf\xe9")\n', id="invalid-utf8-in-first-two-lines"),
+        # ... and a later one fails when the rest of the file is read
+        pytest.param(b'x = 1\ny = 2\nprint("caf\xe9")\n', id="invalid-utf8-after-first-two-lines"),
+        pytest.param(b'# -*- coding: no-such-codec -*-\nprint("x")\n', id="unknown-encoding-on-coding-line"),
+        # hex is a codec, but it converts bytes to bytes instead of decoding text
+        pytest.param(b'# -*- coding: hex -*-\nprint("x")\n', id="codec-that-is-not-a-text-encoding"),
+        # undefined is a real encoding whose only purpose is to fail
+        pytest.param(b'# -*- coding: undefined -*-\nprint("x")\n', id="encoding-that-always-fails"),
+    ],
+)
+def test_run_pyscript_with_undecodable_file(base_app, tmp_path, script) -> None:
+    python_script = tmp_path / "script.py"
+    python_script.write_bytes(script)
+
+    out, err = run_cmd(base_app, f'run_pyscript "{python_script}"')
+
+    assert out == []
+    assert "Error reading script file" in err[0]
+    assert base_app.last_result is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX named pipes")
+def test_run_pyscript_reads_named_pipe(base_app, tmp_path) -> None:
+    # A named pipe can be read only once, from start to end. It cannot be rewound.
+    python_script = tmp_path / "script.py"
+    os.mkfifo(python_script)
+    # Opening a named pipe waits for the other end, so the script is written from another thread.
+    # The thread is a daemon and the join has a timeout so that a failure cannot hang the tests.
+    writer = threading.Thread(
+        target=python_script.write_text, args=('print("from a pipe")\n',), kwargs={"encoding": "utf-8"}, daemon=True
+    )
+    writer.start()
+
+    out, err = run_cmd(base_app, f'run_pyscript "{python_script}"')
+    writer.join(timeout=5)
+
+    assert err == []
+    assert out == ["from a pipe"]
+    assert base_app.last_result is True
