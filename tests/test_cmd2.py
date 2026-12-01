@@ -602,7 +602,7 @@ def test_run_script_with_directory_of_no_size(base_app, tmp_path, monkeypatch) -
     """
     monkeypatch.setattr(os.path, "getsize", lambda path: 0)
 
-    _out, err = run_cmd(base_app, f"run_script {tmp_path}")
+    _out, err = run_cmd(base_app, f"run_script {su.quote(str(tmp_path))}")
 
     assert "Problem accessing script from " in err[0]
     assert "is a directory" in err[0]
