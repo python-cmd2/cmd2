@@ -408,9 +408,9 @@ class RecordingOutput(Output):
     def ask_for_cpr(self) -> None:
         """Record a cursor-position request.
 
-        The request is emitted when the batch is replayed, in its recorded position, so the
-        bridge that owns pending-request correlation registers it at commit time rather than
-        while a frame is still provisional.
+        The request is emitted when the batch is replayed, in its recorded position. Recorded
+        so that the recorder is a whole output: prompt-toolkit 3.0.53 asks for the cursor
+        position outside ``render()``, and the bridge makes that request itself.
         """
         self._record("ask_for_cpr")
 

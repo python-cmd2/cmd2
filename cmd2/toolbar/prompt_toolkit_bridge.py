@@ -168,7 +168,8 @@ class PromptToolkitBridge:
         self._emission_stopped_handler: Callable[[], None] | None = None
         self._frame_committed_handler: Callable[[], object] | None = None
         self._render_attempted_handler: Callable[[], object] | None = None
-        # Whether the last thing this bridge tried to emit actually reached the terminal.
+        # Whether the last thing this bridge tried to emit actually reached the terminal, or
+        # was a suppressed frame, which has nothing to emit. It is what lets after-render fire.
         self._last_emission_committed = False
         self._after_render_event: Any = None
         self._after_render_original: Any = None
@@ -177,7 +178,7 @@ class PromptToolkitBridge:
         self._unfinished_command_output = False
         # Whether the last thing to move the cursor was command output ending a line, which
         # leaves it at the start of a row holding none of that output. Not the opposite of the
-        # flag above: after a guest program or an erase, neither is known.
+        # flag above: after a guest program neither is known. An erase clears only the flag above.
         self._command_output_ended_a_line = False
 
     # -- what is known ---------------------------------------------------------------------
@@ -267,10 +268,10 @@ class PromptToolkitBridge:
         display and beside a toolbar pinned outside the scroll region. So a managed write
         changes what is *on* the terminal without changing what the command display would draw
         -- which is nothing -- and without moving the toolbar. The renderer's committed
-        baseline still describes the empty command display correctly, and the next frame diffed
-        against it is a true no-op that emits nothing and, wrapped in the cursor save and
-        restore :meth:`set_preserve_cursor` installs, leaves the cursor where the output left
-        it. A line in progress therefore survives, and the next write continues it.
+        baseline still describes the empty command display correctly, and the next frame emits
+        nothing through the renderer, because :meth:`set_render_suppressed` is set while the
+        command display owns the terminal. The cursor stays where the output left it. A line
+        in progress therefore survives, and the next write continues it.
 
         This is why a managed write must *not* recover here, and above all must not clear the
         baseline. Clearing it forces the next frame to repaint from scratch: the renderer homes
@@ -377,7 +378,9 @@ class PromptToolkitBridge:
     def set_frame_committed_handler(self, handler: "Callable[[], object]") -> None:
         """Install what to call after a frame has actually reached the terminal.
 
-        Runs off the lock and only for a committed frame. Upstream's own after-render event
+        Runs off the lock, for a committed frame and for one which was suppressed because the
+        command display has nothing of its own to draw: see :meth:`set_render_suppressed`. It
+        does not run for a frame which was prepared and not emitted. Upstream's own after-render event
         fires during preparation, when the frame exists only as a recording, so it cannot
         answer "has the user seen this".
 

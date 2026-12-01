@@ -20,8 +20,8 @@ The bounded erases are only sound from column zero: ``ED`` preserves the cursor 
 prefix while ``DL`` deletes the whole line, and on tmux 3.7c a ``DL`` from a nonzero column
 destroyed committed text to its left. All three renderer paths that reach ``erase_down``
 move to column zero first, which is what makes the substitution valid for them -- a
-precondition, not an assumption, and the reason the replacement lives on an adapter that
-exists only while a reservation is installed rather than being installed on the backend
+precondition, not an assumption, and the reason the replacement lives on an adapter, which
+uses it only while a reservation is installed, rather than being installed on the backend
 permanently.
 """
 
@@ -72,7 +72,8 @@ class ReservedOutput(Output):
         The adapter does outlive its reservation. A handoff to the alternate screen restores
         full margins while deliberately keeping the lease, and prompt-toolkit holds the output
         object it was created with, so this object keeps receiving calls with no region
-        installed. Every operation whose correctness depends on the margins has to ask.
+        installed. Every operation whose correctness depends on the margins asks the display
+        for its geometry, as this does.
         """
         return self._display.geometry is not None
 
@@ -86,8 +87,8 @@ class ReservedOutput(Output):
         where the window-change signal cannot be delivered, so prompt-toolkit's size poll --
         which reads this -- is the only notice a resize gives it. A cached size would hide the
         change until something else remeasured, and the poll would never fire the resize.
-        Column count and the reserved-row count come from the installed geometry; only the
-        physical height is re-read.
+        The reserved-row count comes from the installed geometry; the physical height and
+        width are both re-read.
 
         :return: the usable size, one reservation shorter than the physical terminal
         """
