@@ -595,6 +595,20 @@ def test_run_script_with_invalid_file(base_app, request) -> None:
     assert base_app.last_result is False
 
 
+def test_run_script_with_directory_of_no_size(base_app, tmp_path, monkeypatch) -> None:
+    """A directory which reports a size of zero is still not an empty script.
+
+    Windows reported that size in CI for the directory these tests are in, and run_script said nothing.
+    """
+    monkeypatch.setattr(os.path, "getsize", lambda path: 0)
+
+    _out, err = run_cmd(base_app, f"run_script {tmp_path}")
+
+    assert "Problem accessing script from " in err[0]
+    assert "is a directory" in err[0]
+    assert base_app.last_result is False
+
+
 def test_run_script_with_empty_file(base_app, request) -> None:
     test_dir = os.path.dirname(request.module.__file__)
     filename = os.path.join(test_dir, "scripts", "empty.txt")

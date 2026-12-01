@@ -5962,6 +5962,12 @@ class Cmd:
         self.last_result = False
         expanded_path = os.path.abspath(os.path.expanduser(args.script_path))
 
+        # A directory is not a script. This is checked by itself because a directory can report a size of zero, as
+        # Windows does for some, and it would then be taken for an empty file below.
+        if os.path.isdir(expanded_path):
+            self.perror(f"Problem accessing script from '{expanded_path}': it is a directory")
+            return None
+
         # Add some protection against accidentally running a Python file. The happens when users
         # mix up run_script and run_pyscript.
         if expanded_path.endswith(".py"):
