@@ -1250,21 +1250,28 @@ class TestPager:
 
                 monkeypatch.setattr(backend, "enter_alternate_screen", enter_and_fail_after)
 
+            def a_later_page_is_drawn() -> bool:
+                """Whether the top rows of the screen are in order and no longer the first page's."""
+                top = rows()[:3]
+                if terminal.screen.in_alternate_screen and re.fullmatch(r"row \d{3}", top[0]):
+                    number = int(top[0].removeprefix("row "))
+                    if number and top == [f"row {number + offset:03d}" for offset in range(3)]:
+                        next_page[:] = top
+                        return True
+                return False
+
             def fail_the_next_page() -> None:
                 fail_once(backend, "write")
                 harness.pipe.send_text(" ")
                 assert wait_for(lambda: bool(failed))
-                # The page drawn after the one which failed is whole, and starts at the top
-                assert wait_for(lambda: terminal.screen.in_alternate_screen and rows()[0] not in ("", "row 000"))
-                next_page.extend(rows()[:3])
+                # The page drawn after the one which failed is whole, and starts at the top. It
+                # is waited for row by row: the screen is read here while it is being drawn.
+                assert wait_for(a_later_page_is_drawn)
 
             while_open = fail_the_next_page if failure == "a later page" else None
             assert run_pager(harness, terminal, while_open=while_open), "the pager never drew its first page"
             assert len(failed) == (0 if failure is None else 1)
-            if failure == "a later page":
-                top = int(next_page[0].removeprefix("row "))
-                assert top > 0
-                assert next_page == [f"row {top + offset:03d}" for offset in range(3)]
+            assert bool(next_page) == (failure == "a later page")
 
             # The command's earlier output is where it was, and what it prints next follows it
             assert terminal.screen.in_alternate_screen is False
