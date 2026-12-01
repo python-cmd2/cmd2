@@ -8,6 +8,9 @@
     - `read_input()` and `read_secret()` now remove trailing newlines from what they return when
       reading from a terminal, as their documentation says. Before, a pasted newline could be left
       on the end if the prompt had no key binding of cmd2's for a paste.
+    - `run_script` now reports an error when it is given a directory which reports a size of zero,
+      as Windows does for some directories. Before, it took such a directory for an empty script,
+      printed nothing and set `last_result` to `True`.
 
 ## 4.4.4 (2026-11-30)
 
