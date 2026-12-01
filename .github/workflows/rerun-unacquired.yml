@@ -1,0 +1,74 @@
+# Re-runs the jobs of a Tests run which were cancelled because no runner took them.
+#
+# GitHub's hosted macOS runners are short of capacity. A job that waits about 15 minutes without
+# getting one is cancelled before any step runs, with the annotation "The job was not acquired by
+# Runner of type hosted even after multiple attempts", and that fails the run. Such a job has no
+# runner and no steps, which tells it apart from a job whose tests failed or hung. A run in which a
+# test job really failed is left alone.
+#
+# In tests.yml a macOS job asks for a runner from a different pool at every second attempt.
+#
+# A workflow_run workflow is always read from the default branch, so a change to this file does
+# nothing until it is on main.
+#
+# For documentation on GitHub Actions Workflows, see:
+# https://docs.github.com/en/actions/reference/workflow-syntax-for-github-actions
+name: Rerun Unacquired Jobs
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: Re-run jobs no runner took
+    # A run cancelled by hand or by a newer push concludes as "cancelled", not as "failure".
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # Needed to re-run the jobs
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      # The most attempts a run gets, counting the first. Each attempt can wait 15 minutes or more.
+      MAX_ATTEMPTS: 4
+    steps:
+      - name: Re-run the failed jobs if missing runners are all that failed
+        run: |
+          # Count the test jobs no runner took, and the ones which did not pass for another reason.
+          counts=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '
+            [.jobs[] | select(.name | startswith("tests (")) | select(.conclusion != "success")] as $bad
+            | [$bad[] | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)] as $unacquired
+            | "\($unacquired | length) \(($bad | length) - ($unacquired | length))"')
+          read -r unacquired failed <<< "$counts"
+          echo "Attempt $RUN_ATTEMPT of run $RUN_ID: no runner took $unacquired test job(s), $failed failed otherwise."
+
+          if (( unacquired == 0 || failed > 0 )); then
+            echo "Not re-running: this is not a run which failed only for want of a runner."
+            exit 0
+          fi
+          if (( RUN_ATTEMPT >= MAX_ATTEMPTS )); then
+            echo "::warning::No runner took $unacquired test job(s) in attempt $RUN_ATTEMPT, the last one made automatically."
+            exit 0
+          fi
+          # A re-run joins the concurrency group of its pull request and would cancel the run of a
+          # commit pushed since, so leave a run alone unless it is the newest one for its branch.
+          if [[ "$EVENT" == "pull_request" ]]; then
+            newest=$(gh api --method GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f branch="$HEAD_BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+            if [[ "$newest" != "$RUN_ID" ]]; then
+              echo "Not re-running: run $newest is newer."
+              exit 0
+            fi
+          fi
+
+          echo "::notice::No runner took $unacquired test job(s) in attempt $RUN_ATTEMPT. Re-running the failed jobs."
+          gh run rerun "$RUN_ID" --failed
