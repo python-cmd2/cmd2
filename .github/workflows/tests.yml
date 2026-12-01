@@ -42,7 +42,7 @@ jobs:
         || contains(fromJSON('[2, 4, 6, 8, 10]'), github.run_attempt) && 'macos-latest'
         || 'macos-26-intel'
       }}
-    # A job takes about three minutes. Without a limit, one whose test hangs runs for six hours.
+    # A job takes two to five minutes. Without a limit, one whose test hangs runs for six hours.
     # The time a job waits for a runner doesn't count towards this.
     timeout-minutes: 10
     permissions:
