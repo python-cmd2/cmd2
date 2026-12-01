@@ -269,7 +269,9 @@ def complete_at_cursor(app: cmd2.Cmd, line: str, *, choose_from_menu: bool) -> s
         return state is not None and state.complete_index == 0
 
     def match_is_inserted(buffer: Buffer) -> bool:
-        return buffer.text != before_cursor + after_cursor and buffer.complete_state is None
+        # One more character isn't the match yet. It is the opening quote, which cmd2 inserts
+        # on its own, a moment before it starts the completion which inserts the match.
+        return len(buffer.text) > len(before_cursor + after_cursor) + 1 and buffer.complete_state is None
 
     def record(buffer: Buffer) -> bool:
         lines.append(buffer.text)
