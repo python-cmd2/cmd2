@@ -1,7 +1,9 @@
 """Reservation boundaries interpreted by a terminal, rather than a fixed row-one CPR stub."""
 
 import asyncio
+import copy
 import io
+import re
 import signal
 import sys
 import threading
@@ -31,6 +33,9 @@ class TerminalScreen(pyte.HistoryScreen):
     pyte 0.8.2 unconditionally clamps a restored cursor to the margins. iTerm2 and
     tmux retain the physical row when origin mode is off; that distinction is the
     bug these tests exercise. Let pyte restore against the whole screen in that mode.
+
+    A test can also ask for the alternate screen to be a screen of its own, which pyte does
+    not have: see ``models_alternate_screen``.
     """
 
     def restore_cursor(self) -> None:
@@ -41,6 +46,66 @@ class TerminalScreen(pyte.HistoryScreen):
             super().restore_cursor()
         finally:
             self.margins = margins
+
+    #: Private mode 1049, which switches to the alternate screen and back. pyte ignores it,
+    #: and draws what a full-screen application sends over the main screen.
+    ALTERNATE_SCREEN = 1049
+
+    #: Whether to switch screens as a terminal does. Off unless a test asks, so the others go
+    #: on reading a pager's rows from the one screen pyte has.
+    models_alternate_screen = False
+
+    #: Where the cursor goes when the terminal is told to leave the alternate screen while it
+    #: is on the main one. Terminals differ. "xterm" puts it where the main screen last saved
+    #: it, by DECSC or by a switch. "tmux" puts it where it was at the last switch, however
+    #: long ago that was, which is what tmux 3.8 was seen to do.
+    cursor_after_a_leave_on_the_main_screen = "xterm"
+
+    #: The main screen while the alternate one is shown: its cells and how much history it had
+    _main_screen: tuple[Any, int] | None = None
+
+    #: Where the cursor was when the main screen last saved it, and when it was last left
+    _main_saved_cursor: Any = None
+    _main_cursor_at_switch: Any = None
+
+    @property
+    def in_alternate_screen(self) -> bool:
+        """Whether the alternate screen is the one shown."""
+        return self._main_screen is not None
+
+    def save_cursor(self) -> None:
+        if not self.in_alternate_screen:
+            self._main_saved_cursor = copy.copy(self.cursor)
+        super().save_cursor()
+
+    def set_mode(self, *modes: int, **kwargs: Any) -> None:
+        if self.models_alternate_screen and kwargs.get("private") and self.ALTERNATE_SCREEN in modes:
+            # The cursor is saved on the way out of the main screen, and the alternate one starts empty
+            if not self.in_alternate_screen:
+                self._main_saved_cursor = self._main_cursor_at_switch = copy.copy(self.cursor)
+                self._main_screen = (self.buffer, len(self.history.top))
+            self.buffer = type(self.buffer)(self.buffer.default_factory)
+            self.dirty.update(range(self.lines))
+        super().set_mode(*modes, **kwargs)
+
+    def reset_mode(self, *modes: int, **kwargs: Any) -> None:
+        if self.models_alternate_screen and kwargs.get("private") and self.ALTERNATE_SCREEN in modes:
+            if self._main_screen is not None:
+                # Nothing the alternate screen scrolled off is kept
+                (self.buffer, history), self._main_screen = self._main_screen, None
+                while len(self.history.top) > history:
+                    self.history.top.pop()
+                cursor = self._main_cursor_at_switch
+            elif self.cursor_after_a_leave_on_the_main_screen == "tmux":
+                cursor = self._main_cursor_at_switch or self.cursor
+            else:
+                cursor = self._main_saved_cursor
+            if cursor is not None:
+                self.cursor = copy.copy(cursor)
+            else:
+                self.cursor_position()
+            self.dirty.update(range(self.lines))
+        super().reset_mode(*modes, **kwargs)
 
     def resize(self, lines: int | None = None, columns: int | None = None) -> None:
         """Shrink by clipping the bottom while the cursor stays on screen.
@@ -293,11 +358,94 @@ def resize(harness, terminal, rows: int, columns: int) -> None:
     harness.size = Size(rows=rows, columns=columns)
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGWINCH"), reason="this platform has no window-change signal")
+class TestResizeSignal:
+    """A resize during a command is passed to the display from the thread the signal comes to.
+
+    A terminal sets its scroll region back to the whole screen when it is resized. Until the
+    display has installed it again, command output runs on to the toolbar's row and is written
+    over it. Left to prompt-toolkit's look at the size twice a second, that is most resizes.
+    """
+
+    def test_the_region_is_installed_again_without_waiting_for_the_size_poll(self, terminal_harness) -> None:
+        harness, terminal = terminal_harness
+        if threading.current_thread() is not threading.main_thread():  # pragma: no cover
+            pytest.skip("signals are delivered to the main thread")
+        # Nothing else which would have the display look at the size: no poll of it, and no
+        # toolbar refresh to draw a frame. Only the signal can bring the news.
+        ui = harness.app.main_session.app
+        ui.terminal_size_polling_interval = None
+        ui.refresh_interval = 0
+        before = signal.getsignal(signal.SIGWINCH)
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            display = harness.app.reserved_toolbar.display
+            assert display.geometry.physical_rows == 24
+            # The frames a display draws as it starts would see the new size too. Wait them out.
+            drawn = -1
+            while drawn != ui.render_counter:
+                drawn = ui.render_counter
+                time.sleep(0.2)
+            resize(harness, terminal, 30, 80)
+            time.sleep(0.2)
+            assert display.geometry.physical_rows == 24
+            signal.raise_signal(signal.SIGWINCH)
+            assert wait_for(lambda: display.geometry is not None and display.geometry.physical_rows == 30, timeout=2)
+            assert wait_for(lambda: terminal.screen.display[-1].startswith("STATUS"))
+            assert terminal.screen.margins == pyte.screens.Margins(0, 28)
+        assert signal.getsignal(signal.SIGWINCH) is before
+
+    def test_a_handler_which_was_already_there_still_hears_of_it(self, terminal_harness) -> None:
+        harness, _ = terminal_harness
+        if threading.current_thread() is not threading.main_thread():  # pragma: no cover
+            pytest.skip("signals are delivered to the main thread")
+        heard: list[int] = []
+
+        def earlier(signum: int, _frame: Any) -> None:
+            heard.append(signum)
+
+        before = signal.signal(signal.SIGWINCH, earlier)
+        try:
+            with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+                assert signal.getsignal(signal.SIGWINCH) is not earlier
+                signal.raise_signal(signal.SIGWINCH)
+                assert heard == [signal.SIGWINCH]
+            assert signal.getsignal(signal.SIGWINCH) is earlier
+        finally:
+            signal.signal(signal.SIGWINCH, before)
+
+    def test_a_handler_which_python_cannot_put_back_is_left_alone(self, terminal_harness, monkeypatch) -> None:
+        """One installed from C is reported as None, which cannot be given to signal() again."""
+        harness, _ = terminal_harness
+        installed: list[Any] = []
+        monkeypatch.setattr(signal, "getsignal", lambda _signum: None)
+        monkeypatch.setattr(signal, "signal", lambda *args: installed.append(args))
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            pass
+        assert not [args for args in installed if args[0] == signal.SIGWINCH]
+
+    def test_a_display_started_off_the_main_thread_leaves_the_signal_alone(self, terminal_harness) -> None:
+        """Only the main thread may install a handler, or be sent the signal."""
+        harness, _ = terminal_harness
+        before = signal.getsignal(signal.SIGWINCH)
+        during: list[Any] = []
+
+        def command() -> None:
+            with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+                during.append(signal.getsignal(signal.SIGWINCH))
+
+        thread = threading.Thread(target=command)
+        thread.start()
+        thread.join(timeout=10)
+        assert during == [before]
+        assert signal.getsignal(signal.SIGWINCH) is before
+
+
 class TestResize:
-    """A resize during a command reaches the display only through prompt-toolkit's size poll.
+    """A resize during a command reaches a display off the main thread through the size poll.
 
     The command display runs on its own thread, where no window-change signal can be
-    attached, so the poll on ``output.get_size()`` is the only way a resize arrives there.
+    attached, so the poll on ``output.get_size()`` is how a resize arrives there unless the
+    main thread passes the signal on. These tests are of the poll.
     """
 
     @pytest.mark.parametrize("terminal_harness", [2, 3], indirect=True)
@@ -691,12 +839,16 @@ def run_pager(harness, terminal, while_open=None) -> bool:
     """
     display = harness.app._command_toolbar
     shown = threading.Event()
+    driver_done = threading.Event()
     created: list[Any] = []
     real_pager = command_toolbar.Pager
 
     def make_pager(*args: Any, **kwargs: Any) -> Any:
         pager = real_pager(*args, **kwargs)
         created.append(pager)
+        if driver_done.is_set():
+            # The driving thread sent the quit key before this pager existed, and has gone
+            pager.closed.set()
         return pager
 
     def drive() -> None:
@@ -706,13 +858,23 @@ def run_pager(harness, terminal, while_open=None) -> bool:
                 if while_open is not None:
                     while_open()
         finally:
-            harness.pipe.send_text("q")
-            # A pager that no longer answers its quit key -- its layout swapped out from
-            # under it, say -- would leave page() blocked forever. Close it by hand so the
-            # test fails on the assertion instead of hanging.
-            if created and not wait_for(created[0].closed.is_set, timeout=3):
-                created[0].closed.set()
-                raise AssertionError("the pager did not close on its quit key")
+            try:
+                harness.pipe.send_text("q")
+            finally:
+                # page() is left blocked forever by a pager which nothing closes: one that no
+                # longer answers its quit key (its layout swapped out from under it, say), one
+                # whose key could not be sent, or one created after this thread has gone. So
+                # none of this can be skipped. The pager is closed by hand, and the test fails
+                # on an assertion instead of hanging.
+                try:
+                    if created and not wait_for(created[0].closed.is_set, timeout=3):
+                        raise AssertionError("the pager did not close on its quit key")
+                finally:
+                    # make_pager() adds its pager and then looks at this flag, and here the
+                    # flag is set before the pagers are looked at, so one of the two closes it
+                    driver_done.set()
+                    for pager in created:
+                        pager.closed.set()
 
     with mock.patch.object(command_toolbar, "Pager", make_pager), ThreadPoolExecutor() as executor:
         future = executor.submit(drive)
@@ -973,6 +1135,177 @@ class TestPager:
             assert seen[0].startswith("STATUS")
             assert reserved.display._deferred_band is None
             assert terminal.screen.display[-1].startswith("STATUS")
+
+    def test_the_pager_is_drawn_on_the_alternate_screen(self, terminal_harness) -> None:
+        """One switch to the alternate screen before the first page, and one back after the last.
+
+        The pager used to be drawn on the main screen, over the command's earlier output, and
+        left its last page and its key summary in the scrollback.
+        """
+        harness, terminal = terminal_harness
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            assert run_pager(harness, terminal)
+        emitted = terminal.getvalue()
+        assert emitted.count("\x1b[?1049h") == 1
+        assert emitted.count("\x1b[?1049l") == 1
+        assert emitted.index("\x1b[?1049h") < emitted.index("row 000") < emitted.index("\x1b[?1049l")
+
+    def test_the_pager_never_erases_its_screen_from_the_corner(self, terminal_harness) -> None:
+        """iTerm2 keeps a screen which is erased from its top-left corner, the pager's included.
+
+        The renderer erases from there when the pager closes and when the terminal is resized.
+        Here the erase reaches the terminal through the reserved adapter, or replayed from a
+        recorded frame.
+        """
+        harness, terminal = terminal_harness
+        careful = command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN
+
+        def resize() -> None:
+            display = harness.app._command_toolbar
+            before = terminal.getvalue().count(careful)
+            display.app.loop.call_soon_threadsafe(display.app._on_resize)
+            assert wait_for(lambda: terminal.getvalue().count(careful) > before)
+
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            backend = harness.app.reserved_toolbar.display.terminal.output
+            assert run_pager(harness, terminal, while_open=resize)
+            # The terminal's own way of erasing is back once the pager has closed.
+            assert "erase_down" not in vars(backend)
+        emitted = terminal.getvalue()
+        paged = emitted[emitted.index("\x1b[?1049h") : emitted.rindex("\x1b[?1049l")]
+        assert paged.count("\x1b[J") >= 3
+        assert paged.count("\x1b[J") == paged.count(careful)
+
+    def test_the_pager_returns_to_the_alternate_screen_after_lending_the_terminal(self, terminal_harness) -> None:
+        """What Ctrl-Z does: the renderer leaves the alternate screen, and has to enter it again."""
+        harness, terminal = terminal_harness
+
+        def lend_the_terminal() -> None:
+            display = harness.app._command_toolbar
+
+            def lend(app) -> None:
+                # From a handler of the application's own, to be in its context.
+                app.after_render -= lend
+                run_in_terminal(lambda: None)
+
+            display.app.after_render += lend
+            display.app.invalidate()
+            assert wait_for(lambda: terminal.getvalue().count("\x1b[?1049h") == 2)
+            assert wait_for(lambda: terminal.getvalue().rindex("row 000") > terminal.getvalue().rindex("\x1b[?1049h"))
+
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            assert run_pager(harness, terminal, while_open=lend_the_terminal)
+        emitted = terminal.getvalue()
+        assert emitted.count("\x1b[?1049h") == 2
+        assert emitted.count("\x1b[?1049l") == 2
+
+    @pytest.mark.parametrize("cursor_rule", ["xterm", "tmux"])
+    @pytest.mark.parametrize("failure", [None, "clearing the old toolbar", "the switch", "after the switch", "a later page"])
+    def test_a_first_page_which_fails_to_reach_the_terminal_is_not_drawn_on_the_main_screen(
+        self, terminal_harness, monkeypatch, failure, cursor_rule
+    ) -> None:
+        """A first page which is only partly emitted must not be followed by one on the main screen.
+
+        The renderer notes the switch to the alternate screen while the page is prepared. If
+        the page then fails on its way to the terminal, nobody knows whether the switch was
+        made. A renderer left believing it was draws the next page without it, over the
+        command's earlier output, and leaves the page in the scrollback.
+
+        The failure is before the switch, in the switch, after it, or in a later page, which
+        has no switch of its own. With none, this is the control: what has to be true of the
+        screen afterwards is the same.
+
+        Recovery cannot know which screen the terminal is on, and terminals differ in where
+        they put the cursor when told to leave the alternate screen while on the main one. An
+        earlier visit to the alternate screen, as an earlier pager makes, left the cursor
+        saved at the top of the screen, where one of them would put it back.
+        """
+        harness, terminal = terminal_harness
+        terminal.screen.models_alternate_screen = True
+        terminal.screen.cursor_after_a_leave_on_the_main_screen = cursor_rule
+        terminal.write("\x1b[?1049h\x1b[?1049l")
+        earlier = [f"earlier output {number}" for number in range(5)]
+        failed: list[str] = []
+        next_page: list[str] = []
+
+        def rows() -> list[str]:
+            return [row.rstrip() for row in terminal.screen.display]
+
+        def fail_once(target: Any, name: str, when: Any = lambda *_args: True) -> None:
+            real = getattr(target, name)
+
+            def failing(*args: Any) -> Any:
+                if not when(*args):
+                    return real(*args)
+                monkeypatch.setattr(target, name, real)
+                failed.append(name)
+                raise OSError("the terminal did not take it")
+
+            monkeypatch.setattr(target, name, failing)
+
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            reserved = harness.app.reserved_toolbar
+            backend = reserved.display.terminal.output
+            harness.app.stdout.write("".join(f"{line}\n" for line in earlier))
+            harness.app.stdout.flush()
+            assert wait_for(lambda: earlier[-1] in rows())
+            first = rows().index(earlier[0])
+            assert rows()[first : first + len(earlier)] == earlier
+            above = rows()[: first + len(earlier)]
+
+            if failure == "clearing the old toolbar":
+                # Before the page is replayed: the bar kept on the main screen until then
+                fail_once(reserved.display.terminal, "release_region", lambda geometry=None: geometry is not None)
+            elif failure == "the switch":
+                fail_once(backend, "enter_alternate_screen")
+            elif failure == "after the switch":
+                real_enter = backend.enter_alternate_screen
+
+                def enter_and_fail_after() -> None:
+                    monkeypatch.setattr(backend, "enter_alternate_screen", real_enter)
+                    real_enter()
+                    fail_once(backend, "write")
+
+                monkeypatch.setattr(backend, "enter_alternate_screen", enter_and_fail_after)
+
+            def a_later_page_is_drawn() -> bool:
+                """Whether the top rows of the screen are in order and no longer the first page's."""
+                top = rows()[:3]
+                if terminal.screen.in_alternate_screen and re.fullmatch(r"row \d{3}", top[0]):
+                    number = int(top[0].removeprefix("row "))
+                    if number and top == [f"row {number + offset:03d}" for offset in range(3)]:
+                        next_page[:] = top
+                        return True
+                return False
+
+            def fail_the_next_page() -> None:
+                fail_once(backend, "write")
+                harness.pipe.send_text(" ")
+                assert wait_for(lambda: bool(failed))
+                # The page drawn after the one which failed is whole, and starts at the top. It
+                # is waited for row by row: the screen is read here while it is being drawn.
+                assert wait_for(a_later_page_is_drawn)
+
+            while_open = fail_the_next_page if failure == "a later page" else None
+            assert run_pager(harness, terminal, while_open=while_open), "the pager never drew its first page"
+            assert len(failed) == (0 if failure is None else 1)
+            assert bool(next_page) == (failure == "a later page")
+
+            # The command's earlier output is where it was, and what it prints next follows it
+            assert terminal.screen.in_alternate_screen is False
+            harness.app.stdout.write("after the pager\n")
+            harness.app.stdout.flush()
+            assert wait_for(lambda: "after the pager" in rows())
+            assert rows()[: len(above) + 1] == [*above, "after the pager"]
+            scrolled_off = ["".join(line[x].data for x in sorted(line)) for line in terminal.screen.history.top]
+            assert not any(row.startswith("row ") for row in [*scrolled_off, *rows()])
+            assert wait_for(lambda: terminal.screen.display[-1].startswith("STATUS"))
+
+        # On the wire, every row of the page was sent between a switch and the switch back
+        emitted = terminal.getvalue()
+        on_the_main_screen = re.sub(r"\x1b\[\?1049h.*?\x1b\[\?1049l", "", emitted, flags=re.DOTALL)
+        assert "row 0" not in on_the_main_screen
+        assert "row 0" in emitted
 
     def test_first_pager_frame_uses_full_geometry(self, terminal_harness) -> None:
         harness, terminal = terminal_harness
