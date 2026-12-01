@@ -174,7 +174,6 @@ from .parsing import (
     StatementParser,
     shlex_split,
 )
-from .reserved_toolbar import ReservedToolbar, native_toolbar_container
 from .rich_utils import (
     Cmd2BaseConsole,
     Cmd2ExceptionConsole,
@@ -184,6 +183,7 @@ from .rich_utils import (
 )
 from .styles import Cmd2Style
 from .theme import get_pt_theme
+from .toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
 from .toolbar_mode import ToolbarMode, _select_toolbar_mode, _validate_toolbar_mode
 from .types import (
     BoundCommandFunc,

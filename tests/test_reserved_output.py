@@ -12,8 +12,8 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.output import ColorDepth, DummyOutput, Output
 from prompt_toolkit.output.vt100 import Vt100_Output
 
-from cmd2.reserved_output import ReservedOutput
-from cmd2.terminal_display import Geometry, PhysicalTerminal, TerminalDisplay
+from cmd2.toolbar.reserved_output import ReservedOutput
+from cmd2.toolbar.terminal_display import Geometry, PhysicalTerminal, TerminalDisplay
 
 
 def make_output(rows: int = 24, cols: int = 80) -> tuple[Vt100_Output, io.StringIO]:

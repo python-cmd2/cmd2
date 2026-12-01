@@ -20,8 +20,8 @@ from prompt_toolkit.shortcuts import PromptSession
 
 import cmd2
 from cmd2.plugin import CommandFinalizationData
-from cmd2.reserved_toolbar import native_toolbar_container
-from cmd2.terminal_transaction import current_transaction
+from cmd2.toolbar.reserved_toolbar import native_toolbar_container
+from cmd2.toolbar.terminal_transaction import current_transaction
 
 
 class TtyStringIO(io.StringIO):

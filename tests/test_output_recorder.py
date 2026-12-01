@@ -16,7 +16,7 @@ from prompt_toolkit.output import ColorDepth, DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import Attrs
 
-from cmd2.output_recorder import (
+from cmd2.toolbar.output_recorder import (
     Operation,
     OperationBatch,
     PreflightFacts,

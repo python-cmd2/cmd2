@@ -22,7 +22,7 @@ Three responsibilities live here:
 :class:`TerminalDisplay`
     Acquisition, nested leases, idempotent release and restoration of the original binding.
 
-The reservation is never installed below :data:`~cmd2.scroll_region.MIN_USABLE_ROWS` usable
+The reservation is never installed below :data:`~cmd2.toolbar.scroll_region.MIN_USABLE_ROWS` usable
 rows. That floor is total rather than degraded: a terminal silently ignores a degenerate
 region and then scrolls straight through the reserved row, destroying the toolbar. Below the
 floor the display releases and reports full geometry, and it reacquires when the terminal

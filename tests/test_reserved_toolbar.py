@@ -18,9 +18,9 @@ from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
 
-from cmd2.reserved_output import ReservedOutput
-from cmd2.reserved_toolbar import ReservedToolbar, native_toolbar_container
-from cmd2.toolbar_painter import ToolbarPainter
+from cmd2.toolbar.reserved_output import ReservedOutput
+from cmd2.toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
+from cmd2.toolbar.toolbar_painter import ToolbarPainter
 
 
 class TtyStringIO(io.StringIO):
@@ -941,9 +941,9 @@ class TestJobControl:
         try:
             harness.toolbar.start()
             calls: list[Any] = []
-            monkeypatch.setattr("cmd2.reserved_toolbar.run_in_terminal", calls.append)
+            monkeypatch.setattr("cmd2.toolbar.reserved_toolbar.run_in_terminal", calls.append)
             if missing == "support":
-                monkeypatch.setattr("cmd2.reserved_toolbar.suspend_to_background_supported", lambda: False)
+                monkeypatch.setattr("cmd2.toolbar.reserved_toolbar.suspend_to_background_supported", lambda: False)
             else:
                 monkeypatch.delattr(signal, "SIGTSTP", raising=False)
             harness.clear()

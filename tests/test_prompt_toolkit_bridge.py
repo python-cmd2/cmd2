@@ -26,13 +26,13 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.renderer import CPR_Support
 
-from cmd2.output_recorder import PreflightFacts
-from cmd2.prompt_toolkit_bridge import (
+from cmd2.toolbar.output_recorder import PreflightFacts
+from cmd2.toolbar.prompt_toolkit_bridge import (
     PromptToolkitBridge,
     ReservedModeFailureError,
 )
-from cmd2.terminal_display import TerminalDisplay
-from cmd2.terminal_transaction import HigherLevelLock, TerminalLock, current_transaction
+from cmd2.toolbar.terminal_display import TerminalDisplay
+from cmd2.toolbar.terminal_transaction import HigherLevelLock, TerminalLock, current_transaction
 
 
 class TtyStringIO(io.StringIO):
@@ -63,7 +63,7 @@ class NativeCursorOutput(Vt100_Output):
 @pytest.fixture
 def qualified_native_double(monkeypatch: pytest.MonkeyPatch) -> None:
     """Treat the native-cursor double as a qualified backend, so the harness can reserve."""
-    import cmd2.terminal_display as td
+    import cmd2.toolbar.terminal_display as td
 
     name = f"{NativeCursorOutput.__module__}.{NativeCursorOutput.__qualname__}"
     monkeypatch.setattr(td, "_QUALIFIED_BACKENDS", td._QUALIFIED_BACKENDS | {name})

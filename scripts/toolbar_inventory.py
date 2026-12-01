@@ -22,7 +22,7 @@ wrong makes the output unreadable and the tester's answers meaningless:
   *and* on reset, so an unwrapped reset drops the cursor at row 1 and everything
   printed afterwards lands on top of the probe output.
 
-Both are how ``cmd2.scroll_region`` already behaves; this script uses that module
+Both are how ``cmd2.toolbar.scroll_region`` already behaves; this script uses that module
 directly rather than re-transcribing its sequences, so a passing probe is
 evidence about shipped code.
 """
@@ -43,7 +43,7 @@ import prompt_toolkit
 from prompt_toolkit.input.defaults import create_input
 from prompt_toolkit.output.defaults import create_output
 
-from cmd2.scroll_region import (
+from cmd2.toolbar.scroll_region import (
     MIN_USABLE_ROWS,
     bounded_erase_screen_sequence,
     cursor_restore_sequence,

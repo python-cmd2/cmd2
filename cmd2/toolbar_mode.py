@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 
 from prompt_toolkit.utils import is_dumb_terminal
 
-from .terminal_display import PhysicalTerminal
+from .toolbar.terminal_display import PhysicalTerminal
 
 if TYPE_CHECKING:  # pragma: no cover
     from prompt_toolkit.output import Output

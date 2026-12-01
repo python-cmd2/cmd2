@@ -29,9 +29,9 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import StdoutProxy
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 
-from .managed_output import SerializedTerminalWriter
 from .pager import Pager, output_fits
-from .reserved_output import ReservedOutput
+from .toolbar.managed_output import SerializedTerminalWriter
+from .toolbar.reserved_output import ReservedOutput
 
 if TYPE_CHECKING:
     from .cmd2 import Cmd

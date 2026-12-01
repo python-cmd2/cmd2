@@ -22,7 +22,7 @@ from prompt_toolkit.output import DummyOutput, Output
 from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.styles import default_ui_style
 
-from cmd2.output_recorder import Operation, PreflightFacts, RecordingOutput
+from cmd2.toolbar.output_recorder import Operation, PreflightFacts, RecordingOutput
 
 WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="Windows backend is importable only on Windows")
 

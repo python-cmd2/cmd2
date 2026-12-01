@@ -27,8 +27,8 @@ existing output would send later rendering to the top of the screen and overwrit
 
 This module is pure: it builds sequences and validates them, and installs nothing. Ownership
 of the terminal -- when a region may be established, how geometry is sampled, and which output
-the application renders through -- belongs to :mod:`cmd2.terminal_display` and
-:mod:`cmd2.reserved_output`. The bounded erase must not be installed on a backend outside an
+the application renders through -- belongs to :mod:`cmd2.toolbar.terminal_display` and
+:mod:`cmd2.toolbar.reserved_output`. The bounded erase must not be installed on a backend outside an
 active reservation, which is why nothing here can install it.
 
 The caller is responsible for the cursor not being inside the reserved band when the region is

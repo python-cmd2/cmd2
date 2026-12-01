@@ -12,8 +12,8 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 
-from cmd2.reserved_output import ReservedOutput
-from cmd2.terminal_display import Geometry, PhysicalTerminal, TerminalDisplay
+from cmd2.toolbar.reserved_output import ReservedOutput
+from cmd2.toolbar.terminal_display import Geometry, PhysicalTerminal, TerminalDisplay
 
 
 def make_output(rows: int = 24, cols: int = 80) -> tuple[Vt100_Output, io.StringIO]:
@@ -575,7 +575,7 @@ def qualified_windows_double(monkeypatch: pytest.MonkeyPatch) -> None:
     invalidation rather than capability, so the double is qualified explicitly rather than
     by loosening the rule under test elsewhere.
     """
-    import cmd2.terminal_display as td
+    import cmd2.toolbar.terminal_display as td
 
     name = f"{WindowsLikeScreen.__module__}.{WindowsLikeScreen.__qualname__}"
     monkeypatch.setattr(td, "_QUALIFIED_BACKENDS", td._QUALIFIED_BACKENDS | {name})

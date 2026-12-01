@@ -21,7 +21,7 @@ from prompt_toolkit.shortcuts import PromptSession
 from prompt_toolkit.shortcuts.choice_input import ChoiceInput
 
 from cmd2 import command_toolbar
-from cmd2.reserved_toolbar import ReservedToolbar
+from cmd2.toolbar.reserved_toolbar import ReservedToolbar
 from cmd2.utils import StdSim
 
 from .test_reserved_lifecycle import Harness
