@@ -51,15 +51,22 @@ class TerminalScreen(pyte.HistoryScreen):
     #: and draws what a full-screen application sends over the main screen.
     ALTERNATE_SCREEN = 1049
 
-    #: Whether to switch screens as xterm does. Off unless a test asks, so the others go on
-    #: reading a pager's rows from the one screen pyte has.
+    #: Whether to switch screens as a terminal does. Off unless a test asks, so the others go
+    #: on reading a pager's rows from the one screen pyte has.
     models_alternate_screen = False
+
+    #: Where the cursor goes when the terminal is told to leave the alternate screen while it
+    #: is on the main one. Terminals differ. "xterm" puts it where the main screen last saved
+    #: it, by DECSC or by a switch. "tmux" puts it where it was at the last switch, however
+    #: long ago that was, which is what tmux 3.8 was seen to do.
+    cursor_after_a_leave_on_the_main_screen = "xterm"
 
     #: The main screen while the alternate one is shown: its cells and how much history it had
     _main_screen: tuple[Any, int] | None = None
 
-    #: Where the cursor was last saved on the main screen, which is where leaving puts it
+    #: Where the cursor was when the main screen last saved it, and when it was last left
     _main_saved_cursor: Any = None
+    _main_cursor_at_switch: Any = None
 
     @property
     def in_alternate_screen(self) -> bool:
@@ -73,9 +80,9 @@ class TerminalScreen(pyte.HistoryScreen):
 
     def set_mode(self, *modes: int, **kwargs: Any) -> None:
         if self.models_alternate_screen and kwargs.get("private") and self.ALTERNATE_SCREEN in modes:
-            # The cursor is saved on the screen it is on, and the alternate screen starts empty
+            # The cursor is saved on the way out of the main screen, and the alternate one starts empty
             if not self.in_alternate_screen:
-                self._main_saved_cursor = copy.copy(self.cursor)
+                self._main_saved_cursor = self._main_cursor_at_switch = copy.copy(self.cursor)
                 self._main_screen = (self.buffer, len(self.history.top))
             self.buffer = type(self.buffer)(self.buffer.default_factory)
             self.dirty.update(range(self.lines))
@@ -88,10 +95,13 @@ class TerminalScreen(pyte.HistoryScreen):
                 (self.buffer, history), self._main_screen = self._main_screen, None
                 while len(self.history.top) > history:
                     self.history.top.pop()
-            # xterm restores the cursor whichever screen it was on: to where the main screen
-            # last saved it, or to the corner if it never did
-            if self._main_saved_cursor is not None:
-                self.cursor = copy.copy(self._main_saved_cursor)
+                cursor = self._main_cursor_at_switch
+            elif self.cursor_after_a_leave_on_the_main_screen == "tmux":
+                cursor = self._main_cursor_at_switch or self.cursor
+            else:
+                cursor = self._main_saved_cursor
+            if cursor is not None:
+                self.cursor = copy.copy(cursor)
             else:
                 self.cursor_position()
             self.dirty.update(range(self.lines))
@@ -1189,9 +1199,10 @@ class TestPager:
         assert emitted.count("\x1b[?1049h") == 2
         assert emitted.count("\x1b[?1049l") == 2
 
+    @pytest.mark.parametrize("cursor_rule", ["xterm", "tmux"])
     @pytest.mark.parametrize("failure", [None, "clearing the old toolbar", "the switch", "after the switch", "a later page"])
     def test_a_first_page_which_fails_to_reach_the_terminal_is_not_drawn_on_the_main_screen(
-        self, terminal_harness, monkeypatch, failure
+        self, terminal_harness, monkeypatch, failure, cursor_rule
     ) -> None:
         """A first page which is only partly emitted must not be followed by one on the main screen.
 
@@ -1203,9 +1214,16 @@ class TestPager:
         The failure is before the switch, in the switch, after it, or in a later page, which
         has no switch of its own. With none, this is the control: what has to be true of the
         screen afterwards is the same.
+
+        Recovery cannot know which screen the terminal is on, and terminals differ in where
+        they put the cursor when told to leave the alternate screen while on the main one. An
+        earlier visit to the alternate screen, as an earlier pager makes, left the cursor
+        saved at the top of the screen, where one of them would put it back.
         """
         harness, terminal = terminal_harness
         terminal.screen.models_alternate_screen = True
+        terminal.screen.cursor_after_a_leave_on_the_main_screen = cursor_rule
+        terminal.write("\x1b[?1049h\x1b[?1049l")
         earlier = [f"earlier output {number}" for number in range(5)]
         failed: list[str] = []
         next_page: list[str] = []
