@@ -34,13 +34,13 @@ jobs:
 
     # The Apple silicon runners (macos-latest) are the ones short of capacity, so macOS jobs use
     # the Intel ones, which are a separate pool. cmd2 is pure Python, so the tests don't depend on
-    # the processor. A re-run uses the other pool, in case the first one had no runner to give:
-    # rerun-unacquired.yml re-runs a job which no runner took.
+    # the processor. In case the Intel pool has no runner to give either, every second attempt
+    # of a run uses Apple silicon: rerun-unacquired.yml re-runs a job which no runner took.
     runs-on: >-
       ${{
         matrix.os != 'macos' && matrix.os
-        || github.run_attempt == 1 && 'macos-26-intel'
-        || 'macos-latest'
+        || contains(fromJSON('[2, 4, 6, 8, 10]'), github.run_attempt) && 'macos-latest'
+        || 'macos-26-intel'
       }}
     # A job takes about three minutes. Without a limit, one whose test hangs runs for six hours.
     # The time a job waits for a runner doesn't count towards this.

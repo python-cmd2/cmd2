@@ -6,7 +6,7 @@
 # runner and no steps, which tells it apart from a job whose tests failed or hung. A run in which a
 # test job really failed is left alone.
 #
-# In tests.yml a re-run of a macOS job asks for a runner from the other macOS pool.
+# In tests.yml a macOS job asks for a runner from a different pool at every second attempt.
 #
 # A workflow_run workflow is always read from the default branch, so a change to this file does
 # nothing until it is on main.
