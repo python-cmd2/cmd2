@@ -885,23 +885,35 @@ class PromptToolkitBridge:
             if not self._still_current(prepared):
                 self._forget_screen_switch(prepared.in_alternate_screen)
                 return False
+            replaying = False
             try:
                 # Preparation may be expensive for a large pager. Its main-screen bar is
                 # retained until this validated batch is ready to replace the screen.
                 self._display.clear_deferred_band()
+                replaying = True
                 prepared.batch.replay(self._display.output)
                 self._display.output.flush()
             except Exception as error:  # noqa: BLE001 - the terminal's state is now unknown
+                self._pending_error = error
+                if not replaying:
+                    # None of the frame was sent, so the screen is the one it was before, and
+                    # the renderer is told so. Left believing the frame's switch to the
+                    # alternate screen had been made, it would draw the next frame without
+                    # one, over the main screen.
+                    self._forget_screen_switch(prepared.in_alternate_screen)
+                    self.require_resynchronization("the retained toolbar could not be cleared")
+                    self._attempt_cleanup()
+                    return False
                 # Some of the batch reached the terminal and some did not, and nothing here
                 # knows where the boundary was. The frame is never replayed: a retry would
                 # duplicate whatever already landed.
-                #
-                # The renderer keeps what the frame told it about the alternate screen. The
-                # switch is the first thing in a frame, so it has probably happened, and a
-                # renderer which wrongly believes it is there only leaves once too often.
-                self._pending_error = error
                 self.require_resynchronization("a frame was only partly emitted")
-                self._attempt_cleanup()
+                # That includes which screen the terminal is on, when the renderer believes
+                # it is on the alternate one. A frame which switches does so first, so the
+                # switch has probably been made, but a frame drawn on that belief when it is
+                # wrong is drawn over the main screen. The main screen is made the known one
+                # instead, and the next frame switches again.
+                self._attempt_cleanup(leave_alternate_screen=self._renderer._in_alternate_screen)
                 return False
 
         self._in_flight = None
@@ -963,13 +975,27 @@ class PromptToolkitBridge:
             return False
         return True
 
-    def _attempt_cleanup(self) -> bool:
+    def _attempt_cleanup(self, *, leave_alternate_screen: bool = False) -> bool:
         """Bring the terminal back to a known state after a partial commit.
 
+        :param leave_alternate_screen: whether the terminal may be on the alternate screen.
+            It is sent back to the main one, which does nothing to a terminal already there
+            but put the cursor where the main screen last saved it, and the renderer is told
+            it is on the main screen whether or not that could be sent: believing so wrongly
+            costs a switch too many, and the opposite costs the main screen.
         :return: whether a known state was re-established
         """
         try:
             output = self._display.output
+            if leave_alternate_screen:
+                try:
+                    # Through the renderer's own output, as its own leaving would go. That is
+                    # the adapter even while no region is installed, and the adapter knows
+                    # whether the region was given up for this switch and is to be taken back.
+                    self._renderer.output.quit_alternate_screen()
+                finally:
+                    # Before the owner is told of a failure, which can hand the renderer on
+                    self._forget_screen_switch(False)
             output.reset_attributes()
             output.enable_autowrap()
             output.flush()

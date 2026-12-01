@@ -9,6 +9,10 @@
     - The built-in pager now uses the terminal's alternate screen in reserved toolbar mode, as it
       does in legacy mode. It was drawn over the main screen, and left a page of paged rows, its key
       summary and a second toolbar row in the scrollback.
+    - In reserved toolbar mode, a page of the built-in pager which fails on its way to the terminal
+      is no longer followed by one drawn over the main screen, where it covered the command's
+      earlier output. When it cannot be known whether the switch to the alternate screen was made,
+      the terminal is sent back to the main screen and the next page switches again.
     - Command output wider than the terminal wraps in reserved toolbar mode on Windows, as it does
       in legacy mode. Everything past the last column of such a line was lost.
     - In reserved toolbar mode, output written while a frame of the built-in pager or a prompt is

@@ -308,6 +308,133 @@ class TestPartialCommitFailure:
         assert harness.bridge.commit(prepared) is False
         assert harness.bridge.reserved_emission_stopped is True
 
+    @staticmethod
+    def full_screen(content: Any = "hello") -> Harness:
+        """Build a harness whose application draws on the alternate screen."""
+        harness = Harness(content=content)
+        harness.app.full_screen = harness.renderer.full_screen = True
+        return harness
+
+    @staticmethod
+    def fail_once(target: Any, name: str) -> None:
+        """Make one call of a method raise, as a terminal which went away for a moment would."""
+        real = getattr(target, name)
+
+        def failing(*_args: Any) -> None:
+            setattr(target, name, real)
+            raise OSError("terminal went away")
+
+        setattr(target, name, failing)
+
+    def test_a_frame_whose_retained_toolbar_cannot_be_cleared_has_not_switched_screens(self) -> None:
+        """Clearing the bar a pager kept comes before the frame, so none of the frame was sent.
+
+        The renderer noted the frame's switch to the alternate screen while preparing it. Left
+        believing in it, it prepares the next frame without one, and that is drawn over the
+        main screen.
+        """
+        harness = self.full_screen()
+        prepared = harness.prepare()
+        assert prepared is not None
+        assert harness.renderer._in_alternate_screen is True
+        harness.clear()
+
+        self.fail_once(harness.display, "clear_deferred_band")
+        assert harness.bridge.commit(prepared) is False
+        assert isinstance(harness.bridge.take_pending_error(), OSError)
+        assert harness.bridge.needs_resynchronization is True
+        assert harness.renderer._in_alternate_screen is False
+        # No switch was sent, so none is undone
+        assert "\x1b[?1049" not in harness.clear()
+
+        harness.resynchronize()
+        harness.clear()
+        assert harness.render() is True
+        emitted = harness.written()
+        assert emitted.count("\x1b[?1049h") == 1
+        assert emitted.index("\x1b[?1049h") < emitted.index("hello")
+
+    @pytest.mark.parametrize("fails", ["enter_alternate_screen", "write"])
+    def test_a_frame_partly_emitted_with_its_switch_ends_on_the_main_screen(self, fails) -> None:
+        """Whether the switch reached the terminal is not known, so the main screen is made known.
+
+        The failure is in the switch itself or in what the frame draws after it. Either way
+        the terminal is sent back to the main screen and the renderer told it is there, so
+        the next frame switches again instead of being drawn wherever the terminal was left.
+        """
+        harness = self.full_screen()
+        prepared = harness.prepare()
+        assert prepared is not None
+        harness.clear()
+
+        self.fail_once(harness.backend, fails)
+        assert harness.bridge.commit(prepared) is False
+        assert isinstance(harness.bridge.take_pending_error(), OSError)
+        emitted = harness.clear()
+        assert emitted.count("\x1b[?1049l") == 1
+        if fails == "enter_alternate_screen":
+            assert "\x1b[?1049h" not in emitted
+        else:
+            assert emitted.index("\x1b[?1049h") < emitted.index("\x1b[?1049l")
+        assert "hello" not in emitted
+        assert harness.renderer._in_alternate_screen is False
+        assert harness.bridge.reserved_emission_stopped is False
+        # The reservation given up for the alternate screen is back with the main one
+        assert harness.display.is_reserved is True
+
+        harness.resynchronize()
+        harness.clear()
+        assert harness.render() is True
+        emitted = harness.written()
+        assert emitted.count("\x1b[?1049h") == 1
+        assert emitted.index("\x1b[?1049h") < emitted.index("hello")
+        assert harness.renderer._in_alternate_screen is True
+
+    def test_a_later_frame_partly_emitted_on_the_alternate_screen_is_followed_by_a_whole_one(self) -> None:
+        """A frame drawn after the switch fails part-way: the next one switches again and starts over.
+
+        Recovery finds the cursor's row and tells the renderer its screen is unknown. Staying
+        on the alternate screen, the next frame would be drawn from that row down.
+        """
+        text = ["hello"]
+        harness = self.full_screen(content=lambda: text[0])
+        assert harness.render() is True
+        assert harness.renderer._in_alternate_screen is True
+        text[0] = "another page"
+        # What a control shows is kept for as long as this stays the same
+        harness.app.render_counter += 1
+        prepared = harness.prepare()
+        assert prepared is not None
+        harness.clear()
+
+        self.fail_once(harness.backend, "write")
+        assert harness.bridge.commit(prepared) is False
+        emitted = harness.clear()
+        assert "\x1b[?1049h" not in emitted
+        assert emitted.count("\x1b[?1049l") == 1
+        assert harness.renderer._in_alternate_screen is False
+
+        harness.resynchronize()
+        harness.clear()
+        assert harness.render() is True
+        emitted = harness.written()
+        assert emitted.index("\x1b[?1049h") < emitted.index("another page")
+
+    def test_a_terminal_which_cannot_be_sent_back_to_the_main_screen_stops_reserved_emission(self) -> None:
+        """The renderer is still told it is on the main screen, for whoever renders next."""
+        harness = self.full_screen()
+        prepared = harness.prepare()
+        assert prepared is not None
+
+        def always_fails(*_args: Any) -> None:
+            raise OSError("terminal went away")
+
+        harness.backend.write = always_fails  # type: ignore[method-assign]
+        harness.backend.quit_alternate_screen = always_fails  # type: ignore[method-assign]
+        assert harness.bridge.commit(prepared) is False
+        assert harness.bridge.reserved_emission_stopped is True
+        assert harness.renderer._in_alternate_screen is False
+
     def test_nothing_is_prepared_once_reserved_emission_has_stopped(self) -> None:
         harness = Harness()
         harness.bridge.stop_reserved_emission(OSError("terminal went away"))
