@@ -27,6 +27,8 @@ jobs:
       fail-fast: false
 
     runs-on: ${{ matrix.os }}
+    # A job takes about three minutes. Without a limit, one whose test hangs runs for six hours.
+    timeout-minutes: 10
     permissions:
       contents: read
       # Lets the Codecov steps authenticate with a short-lived OIDC token instead of the
@@ -51,7 +53,12 @@ jobs:
       - name: Install the project
         run: uv sync --no-default-groups --group test
 
+      # When a test has run for a minute, pytest prints the stack of every thread, which names the
+      # test and shows where it is stuck. The slowest test takes a few seconds. The test is not
+      # stopped: a hung one keeps the job going until the job's timeout ends it.
       - name: Run tests
+        env:
+          PYTEST_ADDOPTS: -o faulthandler_timeout=60
         run: uv run --no-default-groups --group test python -Xutf8 -m pytest tests
 
       - name: Upload test results to Codecov
