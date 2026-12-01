@@ -2916,6 +2916,22 @@ def test_read_raw_input_tty(base_app: cmd2.Cmd) -> None:
         assert result == "foo"
 
 
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="Don't have a real Windows console with how we are currently running tests in GitHub Actions",
+)
+def test_read_raw_input_tty_strips_trailing_newlines(base_app: cmd2.Cmd) -> None:
+    """Test trailing newlines are removed from what a terminal session returns."""
+    with create_pipe_input() as pipe_input:
+        # This session has none of cmd2's key bindings, so prompt-toolkit inserts a paste into the
+        # buffer with its newline.
+        session: PromptSession[str] = PromptSession(input=pipe_input, output=DummyOutput())
+        pipe_input.send_text("\x1b[200~foo\n\x1b[201~\r")
+
+        result = base_app._read_raw_input("prompt> ", session)
+        assert result == "foo"
+
+
 def test_read_raw_input_interactive_pipe(capsys) -> None:
     prompt = "prompt> "
     app = cmd2.Cmd(stdin=io.StringIO("input from pipe\n"))
@@ -3090,6 +3106,56 @@ def test_read_secret(base_app, monkeypatch):
         args, kwargs = mock_reader.call_args
         assert args[0] == "Secret: "
         assert kwargs["is_password"] is True
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="Don't have a real Windows console with how we are currently running tests in GitHub Actions",
+)
+@pytest.mark.parametrize(
+    ("pasted", "expected"),
+    [
+        pytest.param("my_secret\n", "my_secret", id="LF"),
+        pytest.param("my_secret\r", "my_secret", id="CR"),
+        pytest.param("my_secret\r\n", "my_secret", id="CRLF"),
+        pytest.param("my_secret\n\n", "my_secret", id="several trailing newlines"),
+        pytest.param("\nmy_secret\n", "my_secret", id="leading newline"),
+        pytest.param("line1\nline2\r\nline3\n", "line1\nline2\nline3", id="several lines"),
+        pytest.param("\n", "", id="only a newline"),
+    ],
+)
+def test_read_secret_bracketed_paste(base_app, pasted: str, expected: str) -> None:
+    """Test a paste which ends in a newline is submitted whole, and none of it reaches the next prompt."""
+    with create_pipe_input() as pipe_input:
+        base_app.main_session = PromptSession(
+            input=pipe_input,
+            output=DummyOutput(),
+        )
+
+        # Send the answer to the next prompt along with the paste. If the paste doesn't submit the
+        # secret, that answer ends up in the secret instead of the prompt waiting for an Enter.
+        pipe_input.send_text(f"\x1b[200~{pasted}\x1b[201~next\r")
+        assert base_app.read_secret("Secret: ") == expected
+
+        # Nothing which was pasted is left over as input to the prompt which runs next.
+        assert base_app.read_input("Next: ") == "next"
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="Don't have a real Windows console with how we are currently running tests in GitHub Actions",
+)
+def test_read_secret_bracketed_paste_without_trailing_newline(base_app) -> None:
+    """Test a paste which doesn't end in a newline is inserted and waits for Enter."""
+    with create_pipe_input() as pipe_input:
+        base_app.main_session = PromptSession(
+            input=pipe_input,
+            output=DummyOutput(),
+        )
+
+        # The newline inside the paste is kept and doesn't submit. The typed text and Enter do.
+        pipe_input.send_text("\x1b[200~line1\nli\x1b[201~ne2\r")
+        assert base_app.read_secret("Secret: ") == "line1\nline2"
 
 
 def test_read_secret_eof(base_app, monkeypatch):
