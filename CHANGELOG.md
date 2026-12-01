@@ -15,6 +15,17 @@
       Output which already fits on the screen is printed directly rather than paged. Set
       `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop` commands.
 
+## 4.4.5 (TBD)
+
+- Bug Fixes
+    - A secret pasted into `read_secret()` with a newline after it is now submitted by that newline,
+      and the newline is no longer returned as part of the secret. The whole paste is taken as one
+      secret. Newlines before and after it are dropped and those inside it are kept, so a secret of
+      several lines can still be pasted.
+    - `read_input()` and `read_secret()` now remove trailing newlines from what they return when
+      reading from a terminal, as their documentation says. Before, a pasted newline could be left
+      on the end if the prompt had no key binding of cmd2's for a paste.
+
 ## 4.4.4 (2026-11-30)
 
 - Bug Fixes
