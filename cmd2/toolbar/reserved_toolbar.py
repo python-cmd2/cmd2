@@ -139,17 +139,19 @@ class ReservedToolbar:
 
     @property
     def bridge(self) -> PromptToolkitBridge | None:
-        """The bridge of the prompt which is reading now, or ``None`` before the toolbar is started.
+        """The bridge of the prompt which is reading now, or ``None`` while the toolbar is not started.
 
-        A nested prompt has a bridge of its own, and the innermost one is returned. There is a
-        bridge whether or not rows are reserved: a terminal too short for them keeps one for
-        the resize which makes a reservation possible.
+        That is before ``start()``, after ``stop()``, which also runs when reserved rendering is
+        abandoned, and when the backend did not qualify. A nested prompt has a bridge of its own,
+        and the innermost one is returned. Once started there is a bridge whether or not rows are
+        reserved: a terminal too short for them keeps one for the resize which makes a reservation
+        possible.
         """
         return self._nested_bridges[-1] if self._nested_bridges else self._bridge
 
     @property
     def painter(self) -> ToolbarPainter | None:
-        """The painter of the reserved rows, or ``None`` before the toolbar is started."""
+        """The painter of the reserved rows, or ``None`` while the toolbar is not started."""
         return self._painter
 
     @property
