@@ -72,6 +72,52 @@
       Output which already fits on the screen is printed directly rather than paged. Set
       `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop` commands.
 
+## 4.4.4 (2026-11-30)
+
+- Bug Fixes
+    - Tab completion of a match which needs quotes, such as a file name with a space, now takes one
+      press of Tab instead of two. The opening quote is inserted and the completion carries on in
+      the same key press.
+    - A match chosen from the completion menu now closes its quote and adds a trailing space.
+      Previously the quote was left open, and running the command failed with
+      `Invalid syntax: No closing quotation`. A directory still leaves its quote open so the rest of
+      the path can be completed. See the
+      [Quotes Added by Completion](docs/features/completion.md#quotes-added-by-completion)
+      documentation for details.
+        - `Completions.allow_finalization` used to be ignored when there were several matches. It
+          now decides whether a match chosen from them closes its quote. If you have written a
+          completer which offers matches the user keeps completing, like directories, alongside
+          other matches, return `allow_finalization=False` for those results so the quote stays
+          open.
+    - On Windows, paths typed with forward slashes now complete properly. Shell command completion
+      treats text such as `./my` and `C:/tools/my` as a path instead of searching `PATH` for a
+      command of that name. Path completion keeps the separators as they were typed, so the first
+      Tab extends the part which several matching names share.
+    - `history --output-file` and `history --edit` now write their files as UTF-8, which is what
+      `run_script` reads. On a locale whose encoding is not UTF-8, such as Korean or Japanese
+      Windows, a history with non-ASCII text was written in the locale's encoding. `run_script` then
+      rejected the saved file as not being ASCII or UTF-8 text, and `history --edit` did not run the
+      edited commands.
+    - `run_script` now skips a UTF-8 byte order mark at the start of a script file, which some
+      Windows editors and Windows PowerShell 5.1 write. Previously the mark became part of the first
+      command, so that command was not recognized.
+    - `run_pyscript` now reads a script the way Python does, instead of in the locale's encoding. It
+      honors a byte order mark or a PEP 263 coding declaration, and otherwise reads the script as
+      UTF-8. On a locale whose encoding is not UTF-8, a UTF-8 script with non-ASCII text used to
+      fail with `UnicodeDecodeError` or run with garbled strings. A script which cannot be decoded
+      is now reported as an error reading the script file.
+        - A script saved in another encoding, such as the locale's, now needs a coding declaration
+          like `# -*- coding: cp949 -*-`, as it does when Python runs it.
+    - A window title set from another thread with `set_window_title()` no longer interleaves with
+      the drawing of a prompt-toolkit application which a command runs itself, such as
+      `prompt_toolkit.prompt()` or the prompt of the `ipy` command. The title is now written on that
+      application's event loop, as it already was for `cmd2`'s own prompts. This applies when the
+      application shares this app's terminal output and runs in the `AppSession` which was current
+      when the `Cmd` was created.
+    - The `save_help_text.py` example script now writes its output file as UTF-8. On a locale whose
+      encoding is not UTF-8, it could fail with `UnicodeEncodeError` on a character in the help text
+      which that encoding lacks.
+
 ## 4.4.3 (2026-11-16)
 
 - Bug Fixes
