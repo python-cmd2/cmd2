@@ -32,10 +32,11 @@ grows back.
 from contextlib import suppress
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 from prompt_toolkit.data_structures import Size
 
+from .reserved_output import ReservedOutput
 from .scroll_region import (
     MIN_USABLE_ROWS,
     cursor_restore_sequence,
@@ -343,7 +344,7 @@ class TerminalDisplay:
         self._generation = 0
         self._geometry: Geometry | None = None
         self._depth = 0
-        self._adapter: Any = None
+        self._adapter: ReservedOutput | None = None
         self._handoff_active = False
         self._deferred_band: Geometry | None = None
 
@@ -371,7 +372,7 @@ class TerminalDisplay:
     def output(self) -> "Output":
         """The output callers should render through: the adapter while reserved, else the backend."""
         if self._adapter is not None and self._geometry is not None:
-            return self._adapter  # type: ignore[no-any-return]
+            return self._adapter
         return self._terminal.output
 
     @property
@@ -423,17 +424,8 @@ class TerminalDisplay:
             raise
 
         self._geometry = geometry
-        self._adapter = self._make_adapter()
+        self._adapter = ReservedOutput(self._terminal.output, self)
         return True
-
-    def _make_adapter(self) -> Any:
-        """Build the virtual output for the active reservation.
-
-        :return: the adapter to render through
-        """
-        from .reserved_output import ReservedOutput
-
-        return ReservedOutput(self._terminal.output, self)
 
     def release(self) -> None:
         """Drop one lease, tearing the reservation down when the last one goes.
@@ -508,7 +500,7 @@ class TerminalDisplay:
         self._terminal.install_region(geometry)
         self._geometry = geometry
         if self._adapter is None:
-            self._adapter = self._make_adapter()
+            self._adapter = ReservedOutput(self._terminal.output, self)
         return True
 
     def release_region_for_handoff(self, *, defer_band_clear: bool = False) -> None:
