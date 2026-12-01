@@ -45,6 +45,33 @@ class TtyStringIO(io.StringIO):
         return True
 
 
+def serialize_pipe_input(pipe: Any) -> None:
+    """Let one thread at a time use a pipe input.
+
+    On Windows a pipe input parses what it is sent in the sender's thread, with a generator,
+    and prompt-toolkit reads and flushes that same parser from the display's event loop. A
+    test sends keys from its own thread while the terminal it emulates answers a cursor
+    request on the display's thread. Under free threading two of those met in the parser, and
+    the second raised ``ValueError: generator already executing``.
+
+    Reading is serialized as well. read_keys() takes the keys and then clears the pipe's event,
+    so a key sent between those two steps would wait there until the next one arrived.
+
+    A POSIX pipe input only writes to an OS pipe, where this changes nothing.
+    """
+    lock = threading.RLock()  # Reentrant because send_bytes() calls send_text() on Windows
+
+    def serialized(method: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            with lock:
+                return method(*args, **kwargs)
+
+        return call
+
+    for name in ("send_text", "send_bytes", "read_keys", "flush_keys"):
+        setattr(pipe, name, serialized(getattr(pipe, name)))
+
+
 class Harness:
     """A cmd2 application whose main session renders to a terminal the test can read."""
 
@@ -54,6 +81,8 @@ class Harness:
         self.backend = Vt100_Output(self.stream, lambda: self.size)
         self._pipe = create_pipe_input()
         self.pipe = self._pipe.__enter__()
+        # Before anything takes a reference to one of the pipe's methods
+        serialize_pipe_input(self.pipe)
         self.stream.reply = self.pipe.send_text
         # Bind the ambient app session to this terminal. Without it, prompt-toolkit builds a
         # real one on demand -- patch_stdout() in _read_raw_input() does -- and on Windows that

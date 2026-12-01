@@ -774,12 +774,16 @@ def run_pager(harness, terminal, while_open=None) -> bool:
     """
     display = harness.app._command_toolbar
     shown = threading.Event()
+    driver_done = threading.Event()
     created: list[Any] = []
     real_pager = command_toolbar.Pager
 
     def make_pager(*args: Any, **kwargs: Any) -> Any:
         pager = real_pager(*args, **kwargs)
         created.append(pager)
+        if driver_done.is_set():
+            # The driving thread sent the quit key before this pager existed, and has gone
+            pager.closed.set()
         return pager
 
     def drive() -> None:
@@ -789,13 +793,23 @@ def run_pager(harness, terminal, while_open=None) -> bool:
                 if while_open is not None:
                     while_open()
         finally:
-            harness.pipe.send_text("q")
-            # A pager that no longer answers its quit key -- its layout swapped out from
-            # under it, say -- would leave page() blocked forever. Close it by hand so the
-            # test fails on the assertion instead of hanging.
-            if created and not wait_for(created[0].closed.is_set, timeout=3):
-                created[0].closed.set()
-                raise AssertionError("the pager did not close on its quit key")
+            try:
+                harness.pipe.send_text("q")
+            finally:
+                # page() is left blocked forever by a pager which nothing closes: one that no
+                # longer answers its quit key (its layout swapped out from under it, say), one
+                # whose key could not be sent, or one created after this thread has gone. So
+                # none of this can be skipped. The pager is closed by hand, and the test fails
+                # on an assertion instead of hanging.
+                try:
+                    if created and not wait_for(created[0].closed.is_set, timeout=3):
+                        raise AssertionError("the pager did not close on its quit key")
+                finally:
+                    # make_pager() adds its pager and then looks at this flag, and here the
+                    # flag is set before the pagers are looked at, so one of the two closes it
+                    driver_done.set()
+                    for pager in created:
+                        pager.closed.set()
 
     with mock.patch.object(command_toolbar, "Pager", make_pager), ThreadPoolExecutor() as executor:
         future = executor.submit(drive)
