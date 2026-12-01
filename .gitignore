@@ -62,6 +62,9 @@ package-lock.json
 # gemini-cli settings
 .gemini/
 
+# Claude Code worktrees and local settings
+.claude/
+
 # GitHub App credentials
 gha-creds-*.json
 
