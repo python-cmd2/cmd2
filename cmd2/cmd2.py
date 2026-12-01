@@ -37,6 +37,7 @@ import datetime as dt
 import functools
 import glob
 import inspect
+import io
 import os
 import pydoc
 import re
@@ -44,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 from code import InteractiveConsole
 from collections import deque
 from collections.abc import (
@@ -73,7 +75,7 @@ from prompt_toolkit import (
     filters,
     print_formatted_text,
 )
-from prompt_toolkit.application import Application, AppSession, create_app_session, get_app
+from prompt_toolkit.application import Application, AppSession, create_app_session, get_app, get_app_session
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import Completer, DummyCompleter
 from prompt_toolkit.formatted_text import ANSI, AnyFormattedText
@@ -209,6 +211,7 @@ from .pt_utils import (
     Cmd2Completer,
     Cmd2History,
     Cmd2Lexer,
+    _CompletionKeyEvent,
     pt_filter_style,
     pt_resolve_color_depth,
 )
@@ -725,6 +728,8 @@ class Cmd:
         self._window_title_fallback_checked = False
         self._window_title_fallback_output: Output | None = None
 
+        # Keep the AppSession itself so background callers can find its current app without sharing a context.
+        self._window_title_app_session = get_app_session()
         # The AppSession of a select() menu while it is displayed, so window titles can find its event loop.
         self._select_app_session: AppSession | None = None
 
@@ -793,6 +798,27 @@ class Cmd:
         """Create and configure custom key bindings for the PromptSession."""
         key_bindings = KeyBindings()
 
+        # Take the place of prompt-toolkit's own binding for Tab, and do what it does. The difference is that
+        # the request says it comes from this binding, which lets Cmd2Completer insert an opening quote and
+        # start completion again. It can't tell from prompt-toolkit's request what kind of request it is.
+        # A session which shows completions like readline has a different binding for Tab, which is left alone.
+        @filters.Condition
+        def menu_completion() -> bool:
+            return self.active_session.complete_style != CompleteStyle.READLINE_LIKE
+
+        @key_bindings.add(
+            self.DEFAULT_COMPLETEKEY,
+            filter=(filters.emacs_insert_mode | filters.vi_insert_mode) & menu_completion,
+        )
+        def _complete_or_select_next(event: KeyPressEvent) -> None:  # pragma: no cover
+            """Insert the common prefix of the completions, or select the next completion if a menu is open."""
+            b = event.current_buffer
+            if b.complete_state:
+                b.complete_next()
+            else:
+                b.start_completion(insert_common_part=True, complete_event=_CompletionKeyEvent())
+
+        # A custom completion key works alongside Tab, as it always has
         if completekey != self.DEFAULT_COMPLETEKEY:
 
             @key_bindings.add(completekey)
@@ -2435,9 +2461,9 @@ class Cmd:
 
         # Remove from each match everything after where the user is completing.
         # This approach can result in duplicates so we will filter those out.
-        unique_results: dict[str, str] = {}
+        # Each result is stored with its display value and whether it is a full item.
+        unique_results: dict[str, tuple[str, bool]] = {}
 
-        allow_finalization = True
         for cur_match in match_strings:
             match_tokens = cur_match.split(delimiter)
 
@@ -2445,21 +2471,27 @@ class Cmd:
             display_val = match_tokens[display_token_index]
 
             # If there are more tokens, then we aren't done completing a full item
-            if len(match_tokens) > display_token_index + 1:
+            is_full_item = len(match_tokens) <= display_token_index + 1
+            if not is_full_item:
                 full_value += delimiter
                 display_val += delimiter
-                allow_finalization = False
 
             if full_value not in unique_results:
-                unique_results[full_value] = display_val
+                unique_results[full_value] = (display_val, is_full_item)
 
+        # A match which isn't a full item leaves an open quote for the rest of the item.
+        # Marking each match lets a full item which is offered alongside it close the quote.
         items = [
             CompletionItem(
                 value=value,
                 display=display,
+                _allow_finalization=is_full_item,
             )
-            for value, display in unique_results.items()
+            for value, (display, is_full_item) in unique_results.items()
         ]
+
+        # A single match is finalized according to this flag instead of its own
+        allow_finalization = not (len(items) == 1 and not items[0]._allow_finalization)
 
         return Completions(items, allow_finalization=allow_finalization)
 
@@ -2525,46 +2557,15 @@ class Cmd:
                             be kept in the results
         :return: a Completions object
         """
-        # Determine if a trailing separator should be appended to directory completions
-        add_trailing_sep_if_dir = False
-        if endidx == len(line) or (endidx < len(line) and line[endidx] != os.path.sep):
-            add_trailing_sep_if_dir = True
+        add_trailing_sep_if_dir = line[endidx : endidx + 1] not in (os.path.sep, os.path.altsep)
 
-        # Used to replace CWD in the final results
-        cwd = os.getcwd()
-        cwd_added = False
+        # glob can change the separators in its results. Keep the typed directory so prompt-toolkit
+        # can extend the common prefix without replacing any text before the cursor.
+        typed_directory = text.removesuffix(os.path.basename(text))
+        if text.startswith("~") and not typed_directory:
+            return self._complete_users(text, add_trailing_sep_if_dir)
 
-        # Used to replace expanded user path in final result
-        orig_tilde_path = ""
-        expanded_tilde_path = ""
-
-        # If the search text is blank, then complete all entries in the CWD
-        if not text:
-            search_str = os.path.join(os.getcwd(), "")
-            cwd_added = True
-        else:
-            # Start the search string
-            search_str = text
-
-            # Handle tilde expansion and completion
-            if text.startswith("~"):
-                sep_index = text.find(os.path.sep, 1)
-
-                # If there is no slash, then the user is still completing the user after the tilde
-                if sep_index == -1:
-                    return self._complete_users(text, add_trailing_sep_if_dir)
-
-                # Otherwise expand the user dir
-                search_str = os.path.expanduser(search_str)
-
-                # Get what we need to restore the original tilde path later
-                orig_tilde_path = text[:sep_index]
-                expanded_tilde_path = os.path.expanduser(orig_tilde_path)
-
-            # If the search text does not have a directory, then use the CWD
-            elif not os.path.dirname(text):
-                search_str = os.path.join(os.getcwd(), search_str)
-                cwd_added = True
+        search_str = os.path.expanduser(text) if typed_directory else os.path.join(os.getcwd(), text)
 
         # Find all matching path completions
         matches = glob.glob(glob.escape(search_str) + "*")
@@ -2579,33 +2580,16 @@ class Cmd:
         # If we have a single match and it's a directory, then don't append a space or closing quote
         allow_finalization = not (len(matches) == 1 and os.path.isdir(matches[0]))
 
-        # Build display_matches and add a slash to directories
-        display_matches: list[str] = []
-        for index, cur_match in enumerate(matches):
-            # Display only the basename of this path in the completion suggestions
-            display_matches.append(os.path.basename(cur_match))
+        trailing_sep = os.path.altsep if os.path.altsep and typed_directory.endswith(os.path.altsep) else os.path.sep
+        items = []
+        for match in matches:
+            name = os.path.basename(match)
+            is_dir = os.path.isdir(match)
+            if add_trailing_sep_if_dir and is_dir:
+                name += trailing_sep
 
-            # Add a separator after directories if the next character isn't already a separator
-            if os.path.isdir(cur_match) and add_trailing_sep_if_dir:
-                matches[index] += os.path.sep
-                display_matches[index] += os.path.sep
-
-        # Remove CWD if it was added to match the text prompt-toolkit expects
-        if cwd_added:
-            to_replace = cwd if cwd == os.path.sep else cwd + os.path.sep
-            matches = [cur_path.replace(to_replace, "", 1) for cur_path in matches]
-
-        # Restore the tilde string if we expanded one to match the text prompt-toolkit expects
-        if expanded_tilde_path:
-            matches = [cur_path.replace(expanded_tilde_path, orig_tilde_path, 1) for cur_path in matches]
-
-        items = [
-            CompletionItem(
-                value=match,
-                display=display,
-            )
-            for match, display in zip(matches, display_matches, strict=True)
-        ]
+            # A directory is not the end of a path, so it leaves an open quote for the rest of the path
+            items.append(CompletionItem(value=typed_directory + name, display=name, _allow_finalization=not is_dir))
 
         return Completions(items=items, allow_finalization=allow_finalization)
 
@@ -2627,7 +2611,7 @@ class Cmd:
             return Completions()
 
         # If the search text is a bare command name (no '~' or path separator), complete executables from PATH
-        if not text.startswith("~") and os.path.sep not in text:
+        if not text.startswith("~") and os.path.sep not in text and (os.path.altsep is None or os.path.altsep not in text):
             items = [CompletionItem(exe) for exe in utils.get_exes_in_path(text)]
             return Completions(items=items)
 
@@ -5478,13 +5462,20 @@ class Cmd:
 
             # Handle case where we were called by do_run_pyscript()
             if pyscript is not None:
-                # Read the script file
+                # Read the script file the way Python does: honor a byte order mark or a
+                # PEP 263 coding declaration, and otherwise decode it as UTF-8.
+                # tokenize.open() does this too, but it rewinds the file after finding the
+                # encoding, which a named pipe can't do. So read the file once and decode a copy.
                 expanded_filename = os.path.expanduser(pyscript)
 
                 try:
-                    with open(expanded_filename) as f:
-                        py_code_to_run = f.read()
-                except OSError as ex:
+                    with open(expanded_filename, "rb") as f:
+                        script = io.BytesIO(f.read())
+                    encoding, _ = tokenize.detect_encoding(script.readline)
+                    script.seek(0)
+                    with io.TextIOWrapper(script, encoding) as text:
+                        py_code_to_run = text.read()
+                except (OSError, SyntaxError, LookupError, UnicodeError) as ex:
                     self.perror(f"Error reading script file '{expanded_filename}': {ex}")
                     return None
 
@@ -5796,7 +5787,7 @@ class Cmd:
         if args.edit:
             fd, fname = tempfile.mkstemp(suffix=".txt", text=True)
             fobj: TextIO
-            with os.fdopen(fd, "w") as fobj:
+            with os.fdopen(fd, "w", encoding="utf-8") as fobj:
                 for command in history.values():
                     if command.statement.multiline_command:
                         fobj.write(f"{command.expanded}\n")
@@ -5812,7 +5803,7 @@ class Cmd:
         elif args.output_file:
             full_path = os.path.abspath(os.path.expanduser(args.output_file))
             try:
-                with open(full_path, "w") as fobj:
+                with open(full_path, "w", encoding="utf-8") as fobj:
                     for item in history.values():
                         if item.statement.multiline_command:
                             fobj.write(f"{item.expanded}\n")
@@ -6076,8 +6067,8 @@ class Cmd:
                 self.perror(f"'{expanded_path}' is not an ASCII or UTF-8 encoded text file")
                 return None
 
-            # Read all lines of the script
-            with open(expanded_path, encoding="utf-8") as target:
+            # Read all lines of the script. utf-8-sig skips a byte order mark if the file starts with one.
+            with open(expanded_path, encoding="utf-8-sig") as target:
                 script_commands = target.read().splitlines()
         except OSError as ex:
             self.perror(f"Problem accessing script from '{expanded_path}': {ex}")
@@ -6179,10 +6170,11 @@ class Cmd:
         from another thread isn't synchronized with other writers to the terminal, such as a prompt
         which is just starting or finishing.
 
-        While a prompt is running, the title is written on the prompt's event loop, even when this is
-        called on that loop, so it doesn't interleave with rendering. It appears once the loop runs its
-        next callback, which can be delayed while the loop is busy, such as in a slow completer. If
-        several titles are set before then, only the latest is written. Output errors are ignored so
+        While a cmd2 prompt is running, the title is written on the prompt's event loop so it doesn't
+        interleave with rendering. This also applies to a prompt-toolkit app that shares the title output
+        and runs in the AppSession active when this Cmd was created. The title appears once the loop
+        runs its next callback, which can be delayed while the loop is busy, such as in a slow completer.
+        If several titles are set before then, only the latest is written. Output errors are ignored so
         they can't disrupt the prompt.
 
         The bottom toolbar's display counts as a prompt here. While it is shown during a command, the
@@ -6237,6 +6229,16 @@ class Cmd:
             loop = app.loop
             if loop is not None:
                 return loop
+
+        ambient_app = self._window_title_app_session.app
+        if (
+            ambient_app is not None
+            and (loop := ambient_app.loop) is not None
+            and ambient_app.output is self._get_window_title_output()
+        ):
+            # If the external app closes its loop before the callback runs, the title stays pending
+            # until cmd2 cleans up a prompt or another title replaces it. See #1792.
+            return loop
         return None
 
     def _get_window_title_fallback_output(self) -> Output | None:
