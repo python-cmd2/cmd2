@@ -2213,8 +2213,6 @@ class HoldsItsFirstShutdown(RebuildApp):
     It is held until the test sets release. Every later server of the application shuts down as usual.
     """
 
-    MCP_STOP_TIMEOUT = 0.3
-
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.shutting_down = threading.Event()  # the first server's shutdown has reached the hold
@@ -2246,7 +2244,9 @@ def test_abandonment_wins_and_a_restart_serves_on_the_same_port_while_the_old_wo
     first = app._mcp_run
     try:
         assert app.mcp_url is not None, app.mcp_status()
+        app.MCP_STOP_TIMEOUT = 0.3  # for this stop alone, whose wait is meant to end while the worker is held
         app.mcp_stop()  # its wait ends while the shutdown is held, before the worker can record how it ended
+        app.MCP_STOP_TIMEOUT = ex.McpServerMixin.MCP_STOP_TIMEOUT  # the second run's stop is meant to complete
         assert app.shutting_down.wait(30)  # uvicorn has closed the listener
         assert first.worker.is_alive()
         assert first.server.started  # uvicorn still says it started
@@ -2273,10 +2273,12 @@ def test_abandonment_wins_and_a_restart_serves_on_the_same_port_while_the_old_wo
         assert (second.outcome, second.abandoned) == ("stopped", False)
     finally:
         app.release.set()
-        app.mcp_stop()
-        if first.worker is not None:
-            first.worker.join(timeout=30)
+        app.mcp_stop()  # the current run's: the second's, once the restart has made it
+        for run in (first, app._mcp_run):  # so that no worker, nor the hold one still has, outlives the test on any path
+            if run.worker is not None:
+                run.worker.join(timeout=30)
     assert not first.worker.is_alive()
+    assert not second.worker.is_alive()
     assert logging_state() == before
 
 
