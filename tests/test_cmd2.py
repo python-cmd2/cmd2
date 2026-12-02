@@ -4237,6 +4237,49 @@ def test_ppaged_pages_utf8_in_a_utf8_console(outsim_app, monkeypatch) -> None:
     assert events == ["utf-8 console", "pager started", "pager exited", "restored"]
 
 
+@pytest.mark.parametrize(
+    ("legacy_windows", "allow_style", "expect_ansi"),
+    [
+        (True, ru.AllowStyle.TERMINAL, False),
+        (False, ru.AllowStyle.TERMINAL, True),
+        (False, ru.AllowStyle.NEVER, False),
+        (True, ru.AllowStyle.ALWAYS, False),
+    ],
+)
+def test_ppaged_strips_style_only_on_legacy_windows(
+    outsim_app,
+    monkeypatch,
+    legacy_windows: bool,
+    allow_style: ru.AllowStyle,
+    expect_ansi: bool,
+) -> None:
+    """An external pager on a legacy Windows console cannot interpret ANSI style sequences."""
+    stdin_mock = mock.MagicMock()
+    stdin_mock.isatty.return_value = True
+    monkeypatch.setattr(outsim_app, "stdin", stdin_mock)
+    stdout_mock = mock.MagicMock()
+    stdout_mock.isatty.return_value = True
+    monkeypatch.setattr(outsim_app, "stdout", stdout_mock)
+    if not sys.platform.startswith("win") and os.environ.get("TERM") is None:
+        monkeypatch.setenv("TERM", "simulated")
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: legacy_windows)
+    monkeypatch.setattr(ru, "ALLOW_STYLE", allow_style)
+
+    popen_mock = mock.MagicMock(name="Popen")
+    monkeypatch.setattr("subprocess.Popen", popen_mock)
+
+    outsim_app.ppaged(
+        su.stylize("row 0", Color.GREEN),
+        "plain",
+        Text("bold red", style="bold red"),
+    )
+    paged = popen_mock.return_value.communicate.call_args.args[0]
+    if expect_ansi:
+        assert paged == b"\x1b[32mrow 0\x1b[0m plain \x1b[1;31mbold red\x1b[0m\n"
+    else:
+        assert paged == b"row 0 plain bold red\n"
+
+
 class FakeTerminal(io.TextIOWrapper):
     """A real file which says it is a terminal, so that a pager's shell can be given it to write to."""
 
