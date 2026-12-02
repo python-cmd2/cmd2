@@ -4,16 +4,20 @@ This is a placeholder: the finished docstring is written in a later task. The ex
 """
 
 import argparse
+import inspect
 import json
 import os
 import re
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from rich.console import Console
 
-from cmd2 import Cmd2ArgumentParser
+from cmd2 import Cmd, Cmd2ArgumentParser
 from cmd2.constants import INFINITY
+from cmd2.utils import DEFAULT_STR_SORT_KEY, strip_doc_annotations
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Part 1: Describing
@@ -280,3 +284,280 @@ def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict
         for alias in subcommand.aliases:
             result[f"{path} {alias}"] = found[child_path]
     return result
+
+
+@dataclass(frozen=True)
+class Command:
+    """One command, as the list of commands shows it."""
+
+    name: str
+    category: str
+    summary: str
+    has_parser: bool
+    subcommands: tuple[str, ...]  # the names of its first level of subcommands
+    error: str | None
+
+
+@dataclass(frozen=True)
+class Shortcut:
+    """A shortcut, such as "?" for "help"."""
+
+    shortcut: str
+    command: str
+
+
+@dataclass(frozen=True)
+class Alias:
+    """An alias and what it stands for."""
+
+    name: str
+    value: str
+
+
+@dataclass(frozen=True)
+class Macro:
+    """A macro and what it stands for."""
+
+    name: str
+    value: str
+    minimum_arg_count: int
+
+
+@dataclass(frozen=True)
+class TypingRules:
+    """The rules which decide how a line of input is split into commands."""
+
+    allow_redirection: bool
+    terminators: tuple[str, ...]
+    multiline_commands: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Everything the server says about an application, as it was at one moment."""
+
+    generation: int
+    built_at: str  # local time with its offset, ISO 8601, to the second
+    commands: tuple[Command, ...]  # in the order help sorts them
+    descriptions: Mapping[str, Description]  # by path, every depth, alias paths included
+    help_topics: tuple[str, ...]  # the topics which are not commands
+    shortcuts: tuple[Shortcut, ...]
+    aliases: tuple[Alias, ...]
+    macros: tuple[Macro, ...]
+    typing: TypingRules
+    error: str | None  # why the whole build failed; else None
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _by_name(item: tuple[str, Any]) -> Any:
+    return DEFAULT_STR_SORT_KEY(item[0])
+
+
+def _command_summary(doc: str | None, parser: Cmd2ArgumentParser | None) -> str:
+    """Return a command's one-line description: the first block of its docstring, else its parser's description."""
+    if doc:
+        # What "help -v" shows.
+        return plain_text(strip_doc_annotations(doc))
+    if parser is not None:
+        return _first_line(parser.description)
+    return ""
+
+
+def _unparsed_description(path: str, summary: str, help_text: str, error: str | None) -> Description:
+    """Return the description of a command which has no parser, or which could not be described."""
+    return Description(
+        path=path,
+        summary=summary,
+        usage="",
+        help=help_text,
+        has_parser=False,
+        arguments=(),
+        exclusive_groups=(),
+        subcommands=(),
+        subcommand_required=False,
+        error=error,
+    )
+
+
+def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Description]]:
+    """Describe one command. Raise whatever cmd2 raises when it cannot be done."""
+    func = app.get_command_func(name)
+    if func is None:
+        raise LookupError("cmd2 has no function for the command")
+    category = plain_text(app.get_command_category(func))
+    parser = app.command_parsers.get(func)
+    summary = _command_summary(func.__doc__, parser)
+    if parser is None:
+        text = plain_text(inspect.cleandoc(func.__doc__)) if func.__doc__ else ""
+        descriptions = {name: _unparsed_description(name, summary, text, None)}
+    else:
+        descriptions = describe_parser(parser, name, summary)
+    top = descriptions[name]
+    command = Command(
+        name=plain_text(name),
+        category=category,
+        summary=summary,
+        has_parser=top.has_parser,
+        subcommands=tuple(subcommand.name for subcommand in top.subcommands),
+        error=None,
+    )
+    return command, descriptions
+
+
+def _failed_command(app: Cmd, name: str, exc: Exception) -> tuple[Command, dict[str, Description]]:
+    """Return a command which could not be described, still listed, with the reason."""
+    try:
+        func = app.get_command_func(name)
+        category = plain_text(app.get_command_category(func)) if func is not None else ""
+    except Exception:  # noqa: BLE001
+        category = ""
+    error = plain_text(f"This command could not be described: {type(exc).__name__}: {exc}")
+    command = Command(name=plain_text(name), category=category, summary="", has_parser=False, subcommands=(), error=error)
+    return command, {name: _unparsed_description(name, "", "", error)}
+
+
+def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -> Snapshot:
+    """Describe the whole application. Call it on the main thread only: it asks cmd2 for every command's parser."""
+    commands: list[Command] = []
+    descriptions: dict[str, Description] = {}
+    visible = sorted(app.get_visible_commands(), key=DEFAULT_STR_SORT_KEY)
+    for name in visible:
+        if name in leave_out:
+            continue
+        try:
+            command, found = _describe_command(app, name)
+        except Exception as exc:  # noqa: BLE001 - one command's failure is its own
+            command, found = _failed_command(app, name, exc)
+        commands.append(command)
+        descriptions.update(found)
+    parser = app.statement_parser
+    topics = sorted((topic for topic in app.get_help_topics() if topic not in visible), key=DEFAULT_STR_SORT_KEY)
+    return Snapshot(
+        generation=generation,
+        built_at=_now(),
+        commands=tuple(commands),
+        descriptions=descriptions,
+        help_topics=tuple(plain_text(topic) for topic in topics),
+        shortcuts=tuple(
+            Shortcut(plain_text(shortcut), plain_text(command)) for shortcut, command in sorted(parser.shortcuts, key=_by_name)
+        ),
+        aliases=tuple(Alias(plain_text(n), plain_text(v)) for n, v in sorted(app.aliases.items(), key=_by_name)),
+        macros=tuple(
+            Macro(plain_text(n), plain_text(m.value), m.minimum_arg_count) for n, m in sorted(app.macros.items(), key=_by_name)
+        ),
+        typing=TypingRules(
+            allow_redirection=bool(app.allow_redirection),
+            terminators=tuple(plain_text(t) for t in parser.terminators),
+            multiline_commands=tuple(plain_text(c) for c in parser.multiline_commands),
+        ),
+        error=None,
+    )
+
+
+def failed_snapshot(generation: int, error: str) -> Snapshot:
+    """Return an empty snapshot which carries the reason the build failed."""
+    return Snapshot(
+        generation=generation,
+        built_at=_now(),
+        commands=(),
+        descriptions={},
+        help_topics=(),
+        shortcuts=(),
+        aliases=(),
+        macros=(),
+        typing=TypingRules(allow_redirection=False, terminators=(), multiline_commands=()),
+        error=plain_text(error),
+    )
+
+
+@dataclass(frozen=True)
+class Category:
+    """The commands of one help category."""
+
+    name: str
+    commands: tuple[Command, ...]
+
+
+@dataclass(frozen=True)
+class CommandList:
+    """The answer to "list the commands"."""
+
+    generation: int
+    built_at: str
+    categories: tuple[Category, ...]  # in the order help shows them
+    help_topics: tuple[str, ...]
+    typing: TypingRules
+    error: str | None
+
+
+@dataclass(frozen=True)
+class CommandDescription:
+    """The answer to "describe a command"."""
+
+    generation: int
+    built_at: str
+    description: Description
+
+
+@dataclass(frozen=True)
+class Tables:
+    """The answer to "list the shortcuts, aliases and macros"."""
+
+    generation: int
+    built_at: str
+    shortcuts: tuple[Shortcut, ...]
+    aliases: tuple[Alias, ...]
+    macros: tuple[Macro, ...]
+
+
+class UnknownCommandError(LookupError):
+    """No such command or subcommand. str() says what is missing and names what exists."""
+
+
+def answer_list_commands(snapshot: Snapshot) -> CommandList:
+    """List the commands by category, in the order help shows them."""
+    by_category: dict[str, list[Command]] = {}
+    for command in snapshot.commands:
+        by_category.setdefault(command.category, []).append(command)
+    categories = tuple(Category(name, tuple(by_category[name])) for name in sorted(by_category, key=DEFAULT_STR_SORT_KEY))
+    return CommandList(
+        generation=snapshot.generation,
+        built_at=snapshot.built_at,
+        categories=categories,
+        help_topics=snapshot.help_topics,
+        typing=snapshot.typing,
+        error=snapshot.error,
+    )
+
+
+def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescription:
+    """Describe a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError."""
+    words = command.split()
+    path = " ".join(words)
+    description = snapshot.descriptions.get(path)
+    if description is None:
+        # The longest part of the path which exists says what could have followed it.
+        for count in range(len(words) - 1, 0, -1):
+            parent = snapshot.descriptions.get(" ".join(words[:count]))
+            if parent is not None:
+                names = ", ".join(subcommand.name for subcommand in parent.subcommands)
+                if names:
+                    raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
+                raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
+        names = ", ".join(listed.name for listed in snapshot.commands)
+        raise UnknownCommandError(f'There is no command "{path}". The commands are: {names}.')
+    return CommandDescription(generation=snapshot.generation, built_at=snapshot.built_at, description=description)
+
+
+def answer_tables(snapshot: Snapshot) -> Tables:
+    """Return the shortcuts, aliases and macros."""
+    return Tables(
+        generation=snapshot.generation,
+        built_at=snapshot.built_at,
+        shortcuts=snapshot.shortcuts,
+        aliases=snapshot.aliases,
+        macros=snapshot.macros,
+    )

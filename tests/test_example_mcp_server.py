@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -311,3 +312,190 @@ def test_parser_help_does_not_follow_the_terminal(monkeypatch: pytest.MonkeyPatc
     narrow = _descriptions(ParserApp(), "logs")["logs"]
     monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((200, 24)))
     assert _descriptions(ParserApp(), "logs")["logs"] == narrow
+
+
+def _raises_boom() -> cmd2.Cmd2ArgumentParser:
+    raise RuntimeError("boom")
+
+
+class SnapshotApp(ParserApp):
+    """An application whose commands exercise build_snapshot()."""
+
+    DEFAULT_CATEGORY = "Snapshot Commands"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.hidden_commands.append("secret")
+
+    def do_status(self, _: cmd2.Statement) -> None:
+        """Show the status.
+
+        Nothing is contacted.
+        """
+
+    @cmd2.with_argument_list
+    def do_note(self, _: list[str]) -> None:
+        """Keep a note."""
+
+    def do_bare(self, _: cmd2.Statement) -> None:
+        pass
+
+    @cmd2.with_annotated
+    def do_scale(self, service: str, replicas: int) -> None:
+        pass
+
+    def do_secret(self, _: cmd2.Statement) -> None:
+        """A hidden command."""
+
+    @cmd2.with_category("Gated")
+    def do_gated(self, _: cmd2.Statement) -> None:
+        """A command which is disabled and enabled."""
+
+    @cmd2.with_argparser(_raises_boom)
+    def do_broken(self, _: argparse.Namespace) -> None:
+        pass
+
+    def help_extra(self) -> None:
+        pass
+
+    def help_status(self) -> None:
+        pass
+
+
+def _names(snapshot: Any) -> set[str]:
+    return {command.name for command in snapshot.commands}
+
+
+def test_snapshot_describes_every_built_in_command_of_a_bare_application() -> None:
+    app = cmd2.Cmd()
+    snapshot = ex.build_snapshot(app, 1)
+    assert snapshot.error is None
+    assert _names(snapshot) == set(app.get_visible_commands())
+    assert [command.name for command in snapshot.commands if command.error] == []
+    assert {command.category for command in snapshot.commands} == {"Cmd2 Commands"}
+    assert snapshot.descriptions["shell"].arguments[-1].takes_rest_of_line is True
+    assert snapshot.descriptions["help"].arguments[-1].takes_rest_of_line is True
+    assert snapshot.descriptions["alias"].subcommand_required is True
+    assert snapshot.descriptions["history"].exclusive_groups != ()
+    assert "alias create" in snapshot.descriptions
+
+
+@with_ansi_style(ru.AllowStyle.ALWAYS)
+def test_snapshot_holds_no_escape_character() -> None:
+    app = SnapshotApp()
+    app.onecmd_plus_hooks("alias create red echo \x1b[31mred\x1b[0m")  # Review Focus 3
+    assert_plain(ex.build_snapshot(app, 1))
+    assert_plain(ex.build_snapshot(cmd2.Cmd(), 1))
+
+
+def test_snapshot_commands_with_no_parser() -> None:
+    snapshot = ex.build_snapshot(SnapshotApp(), 1)
+    status = snapshot.descriptions["status"]
+    assert (status.has_parser, status.arguments, status.summary) == (False, (), "Show the status.")
+    assert status.help == "Show the status.\n\nNothing is contacted."
+    assert snapshot.descriptions["note"].has_parser is False
+    bare = snapshot.descriptions["bare"]  # Review Focus 5
+    assert (bare.summary, bare.help, bare.error) == ("", "", None)
+
+
+def test_snapshot_annotated_command() -> None:
+    scale = ex.build_snapshot(SnapshotApp(), 1).descriptions["scale"]
+    assert [(argument.name, argument.type) for argument in scale.arguments] == [("service", None), ("replicas", "int")]
+
+
+def test_snapshot_leaves_out_hidden_and_disabled_commands() -> None:
+    app = SnapshotApp()
+    app.disable_command("gated", "not now")
+    snapshot = ex.build_snapshot(app, 1)
+    assert not {"secret", "gated"} & _names(snapshot)
+    assert "gated" not in snapshot.descriptions
+    app.enable_command("gated")
+    assert "gated" in _names(ex.build_snapshot(app, 2))
+
+
+def test_snapshot_lists_a_command_which_cannot_be_described() -> None:
+    snapshot = ex.build_snapshot(SnapshotApp(), 1)
+    broken = next(command for command in snapshot.commands if command.name == "broken")
+    assert "boom" in broken.error
+    assert broken.category == "Snapshot Commands"
+    assert "boom" in snapshot.descriptions["broken"].error
+    assert snapshot.error is None
+    assert snapshot.descriptions["status"].error is None
+
+
+def test_snapshot_summary_from_a_rich_description_when_there_is_no_docstring() -> None:
+    assert ex.build_snapshot(SnapshotApp(), 1).descriptions["rich"].summary == "Rich description."
+
+
+def test_snapshot_leaves_out_the_commands_it_is_told_to() -> None:
+    snapshot = ex.build_snapshot(SnapshotApp(), 1, leave_out={"shell", "broken"})
+    assert not {"shell", "broken"} & _names(snapshot)
+    assert not {"shell", "broken"} & set(snapshot.descriptions)
+    with pytest.raises(ex.UnknownCommandError):
+        ex.answer_describe_command(snapshot, "shell")
+
+
+def test_failed_snapshot() -> None:
+    snapshot = ex.failed_snapshot(4, "the build failed")
+    assert (snapshot.generation, snapshot.commands, snapshot.error) == (4, (), "the build failed")
+    assert dict(snapshot.descriptions) == {}
+
+
+def test_snapshot_tables_help_topics_and_typing_rules() -> None:
+    app = SnapshotApp(multiline_commands=["note"])
+    app.onecmd_plus_hooks("alias create ll shell ls -l")
+    app.onecmd_plus_hooks("macro create twice {1} {1}")
+    snapshot = ex.build_snapshot(app, 1)
+    assert ex.Alias("ll", "shell ls -l") in snapshot.aliases
+    assert ex.Macro("twice", "{1} {1}", 1) in snapshot.macros
+    assert ex.Shortcut("?", "help") in snapshot.shortcuts
+    assert "extra" in snapshot.help_topics
+    assert "status" not in snapshot.help_topics
+    assert snapshot.typing == ex.TypingRules(allow_redirection=True, terminators=(";",), multiline_commands=("note",))
+
+
+def test_snapshot_generation_and_time() -> None:
+    snapshot = ex.build_snapshot(cmd2.Cmd(), 7)
+    assert snapshot.generation == 7
+    assert datetime.fromisoformat(snapshot.built_at).tzinfo is not None
+
+
+def test_answer_list_commands() -> None:
+    app = SnapshotApp()
+    snapshot = ex.build_snapshot(app, 3)
+    answer = ex.answer_list_commands(snapshot)
+    assert (answer.generation, answer.built_at) == (3, snapshot.built_at)
+    names = [category.name for category in answer.categories]
+    assert names == sorted(names, key=cmd2.utils.DEFAULT_STR_SORT_KEY)
+    assert {"Cmd2 Commands", "Gated", "Snapshot Commands"} <= set(names)
+    server = next(command for category in answer.categories for command in category.commands if command.name == "server")
+    assert set(server.subcommands) == {"list", "add", "tag"}
+    assert (answer.help_topics, answer.typing) == (snapshot.help_topics, snapshot.typing)
+
+
+def test_answer_describe_command() -> None:  # Review Focus 1
+    app = SnapshotApp()
+    app.disable_command("gated", "not now")
+    snapshot = ex.build_snapshot(app, 3)
+    answer = ex.answer_describe_command(snapshot, "  server   tag  add ")
+    assert (answer.generation, answer.description.path) == (3, "server tag add")
+    assert ex.answer_describe_command(snapshot, "server ls").description.path == "server list"
+    for missing in ("nonesuch", "", "gated", "secret"):
+        with pytest.raises(ex.UnknownCommandError) as raised:
+            ex.answer_describe_command(snapshot, missing)
+        assert "status" in str(raised.value)
+        assert "server" in str(raised.value)
+    with pytest.raises(ex.UnknownCommandError) as raised:
+        ex.answer_describe_command(snapshot, "server nonesuch")
+    assert {"list", "add", "tag"} <= set(re.findall(r"\w+", str(raised.value)))
+
+
+def test_answer_tables() -> None:
+    snapshot = ex.build_snapshot(SnapshotApp(), 3)
+    answer = ex.answer_tables(snapshot)
+    assert (answer.generation, answer.shortcuts, answer.aliases, answer.macros) == (
+        3,
+        snapshot.shortcuts,
+        snapshot.aliases,
+        snapshot.macros,
+    )
