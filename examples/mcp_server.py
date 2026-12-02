@@ -719,7 +719,11 @@ class _NotServingError(Exception):
 def _record_line(record: logging.LogRecord) -> str:
     """A log record on one line of plain text: its time, its thread's name, its level and its message."""
     when = time.strftime("%H:%M:%S", time.localtime(record.created))
-    return plain_text(f"{when} {record.threadName} {record.levelname}: {record.getMessage()}")
+    try:
+        message = record.getMessage()
+    except Exception:  # noqa: BLE001 - a status never raises: logging's own handlers also catch whatever formatting raises
+        message = str(record.msg)  # arguments which do not fit the format: the format, as it was logged
+    return plain_text(f"{when} {record.threadName} {record.levelname}: {message}")
 
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -817,6 +821,10 @@ class McpServerMixin(_Base):
         self._mcp_rebuild()
         if self.mcp_port is None or (self._mcp_run is not None and self._mcp_run.serving()):
             return
+        if self._mcp_run is not None:
+            # A run which is neither serving nor stopped (its worker ended by itself, or a start of it was interrupted) may
+            # still hold its socket and the logging. Undo it before it is replaced; for a run which was stopped, nothing.
+            self.mcp_stop()
         # The attempt is recorded before anything can fail: from here on, whatever goes wrong, mcp_status() has a run to
         # report and mcp_stop() has a run to undo.
         run = self._mcp_run = _Run(self.mcp_port)
@@ -919,7 +927,7 @@ class McpServerMixin(_Base):
             lines = [f"No MCP server: {run.problem}"]
         elif run is not None and run.stop_requested:
             lines = ["No MCP server: it was stopped"]
-        elif run is not None:
+        elif run is not None and run.worker is not None and not run.worker.is_alive():
             lines = [f"No MCP server: it ended by itself ({run.detail or run.outcome})"]
         elif self.mcp_port is None:
             lines = ["No MCP server: --no-mcp was given"]

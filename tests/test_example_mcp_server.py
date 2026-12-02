@@ -1,6 +1,7 @@
 """Tests of the MCP server example, examples/mcp_server.py."""
 
 import argparse
+import asyncio
 import contextlib
 import dataclasses
 import functools
@@ -18,7 +19,7 @@ import textwrap
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -1520,3 +1521,410 @@ def test_status_lines(serving, monkeypatch) -> None:
     assert not any(line.startswith("The description is out of date") for line in serving.mcp_status())
     serving.mcp_stop()
     assert serving.mcp_status()[0] == "No MCP server: it was stopped"
+
+
+def test_a_start_while_serving_makes_no_new_run_binds_nothing_and_warns_of_nothing(serving, capfd, monkeypatch) -> None:
+    run = serving._mcp_run
+    capfd.readouterr()
+    binds = mock.Mock(wraps=socket.create_server)
+    monkeypatch.setattr(socket, "create_server", binds)
+    serving.mcp_start()
+    assert serving._mcp_run is run
+    assert serving.mcp_url == run.url
+    binds.assert_not_called()
+    assert ex._shared_logging.holds == 1
+    assert capfd.readouterr() == ("", "")
+
+
+def test_a_start_first_undoes_a_run_which_is_neither_serving_nor_stopped(sdk) -> None:
+    before = logging_state()
+    app = RebuildApp(mcp_port=0)
+    with mock.patch.object(app, "_mcp_asgi_app", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        app.mcp_start()  # called directly, so no cmdloop() is there to undo what it got done
+    interrupted = app._mcp_run
+    assert interrupted.port != 0  # it had bound its socket and taken a hold on the logging
+    app.mcp_start()
+    try:
+        assert app.mcp_url is not None, app.mcp_status()
+        assert app._mcp_run is not interrupted
+        assert interrupted.stop_requested
+        assert can_bind(interrupted.port)
+        assert ex._shared_logging.holds == 1  # the new run's alone
+    finally:
+        app.mcp_stop()
+    assert logging_state() == before
+
+
+def test_status_says_a_run_ended_by_itself_only_once_its_worker_has_ended(sdk) -> None:
+    app = RebuildApp(mcp_port=0)
+    with mock.patch.object(app, "_mcp_asgi_app", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        app.mcp_start()
+    try:
+        assert app._mcp_run.worker is None
+        assert app.mcp_status()[0] == "No MCP server: it has not been started"
+    finally:
+        app.mcp_stop()
+    app.mcp_start()
+    try:
+        run = app._mcp_run
+        run.server.should_exit = True  # as if the server had ended for a reason of its own
+        run.worker.join(timeout=30)
+        assert not run.worker.is_alive()
+        assert app.mcp_status()[0] == "No MCP server: it ended by itself (stopped)"
+    finally:
+        app.mcp_stop()
+
+
+def test_status_shows_a_library_record_whose_arguments_do_not_fit_its_format() -> None:
+    app = RebuildApp()
+    malformed = logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 0, "%s and %s", ("only one",), None)
+    ex._shared_logging.take()
+    try:
+        logging.getLogger("uvicorn.error").handle(malformed)
+    finally:
+        ex._shared_logging.release()
+    status = app.mcp_status()
+    assert status[-1].endswith(f" {threading.current_thread().name} ERROR: %s and %s")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The server when it cannot start, a worker which was given up on, and two runs alive at once. These need the SDK too.
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+class FailsAtOnce(RebuildApp):
+    """Its server fails its startup, so uvicorn ends with SystemExit and never takes the socket."""
+
+    def _mcp_asgi_app(self) -> Any:
+        from starlette.applications import Starlette
+
+        @contextlib.asynccontextmanager
+        async def lifespan(_: Starlette) -> AsyncIterator[None]:
+            raise RuntimeError("the startup failed")
+            yield
+
+        return Starlette(lifespan=lifespan)
+
+
+class StartsTooSlowly(RebuildApp):
+    """Its server's startup is held until the test lets it go, past both of the main thread's waits."""
+
+    MCP_START_TIMEOUT = 0.3
+    MCP_STOP_TIMEOUT = 0.3
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.hold = threading.Event()
+
+    def _mcp_asgi_app(self) -> Any:
+        app = super()._mcp_asgi_app()
+        inner = app.router.lifespan_context
+
+        @contextlib.asynccontextmanager
+        async def lifespan(starlette: Any) -> AsyncIterator[None]:
+            await asyncio.to_thread(self.hold.wait)  # in a thread of its own, so the worker's event loop is not blocked
+            async with inner(starlette):
+                yield
+
+        app.router.lifespan_context = lifespan
+        return app
+
+
+@pytest.fixture
+def no_thread_exceptions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Fail the test if an exception reached threading.excepthook, which would print a traceback, while it ran."""
+    seen: list[threading.ExceptHookArgs] = []
+    monkeypatch.setattr(threading, "excepthook", seen.append)
+    yield
+    assert not seen, [
+        f"{args.thread.name if args.thread else None}: {args.exc_type.__name__}: {args.exc_value}" for args in seen
+    ]
+
+
+# A test which compares logging_state() before a start with after it starts its own StartsTooSlowly in its body, and lets the
+# worker go in a finally of its own. At the start of each phase of a test, pytest (9.2 here) attaches its capture handlers to
+# every logger whose propagate is off, so a hold taken while this fixture is set up shows in the test's body as two handlers
+# more on each library logger.
+@pytest.fixture
+def given_up_on(sdk: None) -> Iterator[Any]:
+    """A StartsTooSlowly whose start was given up on, with its worker still held."""
+    app = StartsTooSlowly(mcp_port=0)
+    app.mcp_start()
+    worker = app._mcp_run.worker
+    try:
+        yield app
+    finally:
+        app.hold.set()
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+
+
+class RecordingHandler(logging.Handler):
+    """Keeps every record it is given, and writes nothing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextlib.contextmanager
+def recorded_at_the_root(level: int) -> Iterator[list[logging.LogRecord]]:
+    """Every record which reaches the root logger's handlers, with the root logger at the level given. Both put back."""
+    root = logging.getLogger()
+    saved_level = root.level
+    recording = RecordingHandler()
+    root.addHandler(recording)
+    root.setLevel(level)
+    try:
+        yield recording.records
+    finally:
+        root.setLevel(saved_level)
+        root.removeHandler(recording)
+
+
+def from_the_libraries(records: list[logging.LogRecord]) -> list[str]:
+    """The names of the loggers which logged those of the records that came from a library the server uses."""
+    return [record.name for record in records if record.name.partition(".")[0] in ex.LIBRARY_LOGGERS]
+
+
+def propagating() -> list[str]:
+    """The library loggers whose propagate is on."""
+    return [name for name in ex.LIBRARY_LOGGERS if logging.getLogger(name).propagate]
+
+
+def test_a_server_which_fails_at_once(sdk, capfd, no_thread_exceptions) -> None:
+    before = logging_state()
+    app = FailsAtOnce(mcp_port=0)
+    app.mcp_start()
+    run = app._mcp_run
+    assert run.port != 0  # the socket was bound, so can_bind() below is not vacuous
+    assert not run.worker.is_alive()
+    assert (run.outcome, run.abandoned) == ("failed", False)
+    assert run.detail.startswith("SystemExit")
+    assert can_bind(run.port)
+    status = app.mcp_status()
+    assert status[0] == f"No MCP server: {run.problem}"
+    assert f"the server ended before it began serving: {run.detail}" in status[0]
+    assert logging_state() == before
+    assert capfd.readouterr() == ("", f"{run.problem}\n")  # one warning, and nothing else
+
+
+def test_a_server_which_starts_too_slowly_is_given_up_on(sdk, capfd, no_thread_exceptions) -> None:
+    before = logging_state()
+    app = StartsTooSlowly(mcp_port=0)
+    app.mcp_start()
+    run = app._mcp_run
+    try:
+        assert run.worker.is_alive()
+        assert (run.stop_requested, run.abandoned, run.outcome) == (True, True, None)
+        assert run.port != 0
+        assert can_bind(run.port)  # at once: the socket was closed, though the worker is alive
+        assert app.mcp_url is None
+        assert f"did not begin serving within {StartsTooSlowly.MCP_START_TIMEOUT} seconds" in run.problem
+        status = app.mcp_status()
+        assert status[0] == f"No MCP server: {run.problem}"
+        assert f"The worker of run {run.number} was cancelled, and has not ended yet" in status
+        assert logging_state() != before  # not yet: a worker can still log, so it still holds the logging
+        assert propagating() == []
+        assert capfd.readouterr() == ("", f"{run.problem}\n")
+    finally:
+        app.hold.set()
+        run.worker.join(timeout=30)
+        assert not run.worker.is_alive()
+
+
+def test_the_worker_which_was_given_up_on_ends_quietly_when_released(sdk, capfd, no_thread_exceptions) -> None:
+    before = logging_state()
+    app = StartsTooSlowly(mcp_port=0)
+    app.mcp_start()
+    run = app._mcp_run
+    try:
+        capfd.readouterr()  # the warning, which the test above looks at
+        app.hold.set()
+        run.worker.join(timeout=30)
+        assert not run.worker.is_alive()
+        assert run.outcome == "cancelled"
+        assert run.detail.startswith("OSError")  # it found its socket closed
+        assert capfd.readouterr() == ("", "")
+        assert can_bind(run.port)
+        status = app.mcp_status()
+        assert status[0] == f"No MCP server: {run.problem}"
+        assert f"The worker of run {run.number} was cancelled, and has ended (cancelled: {run.detail})" in status
+        assert logging_state() == before
+    finally:
+        app.hold.set()
+        run.worker.join(timeout=30)
+        assert not run.worker.is_alive()
+
+
+def test_two_runs_alive_at_once_first_ends_first(sdk, no_thread_exceptions) -> None:
+    with recorded_at_the_root(logging.DEBUG) as root_saw:
+        before = logging_state()
+        first = StartsTooSlowly(mcp_port=0)
+        first.mcp_start()
+        held = first._mcp_run.worker
+        try:
+            assert held.is_alive()
+            assert propagating() == []  # the held worker still holds the logging
+            second = RebuildApp(mcp_port=0)
+            second.mcp_start()
+            try:
+                assert ask(second.mcp_url, "list_commands")["is_error"] is False
+                first.hold.set()
+                held.join(timeout=30)
+                assert not held.is_alive()
+                assert first._mcp_run.outcome == "cancelled"
+                assert propagating() == []  # the second still holds it
+                assert ask(second.mcp_url, "list_commands")["is_error"] is False
+            finally:
+                second.mcp_stop()
+        finally:
+            first.hold.set()
+            held.join(timeout=30)
+            assert not held.is_alive()
+        assert from_the_libraries(root_saw) == []
+        assert logging_state() == before
+
+
+def test_two_runs_alive_at_once_second_ends_first(sdk, no_thread_exceptions) -> None:
+    with recorded_at_the_root(logging.DEBUG) as root_saw:
+        before = logging_state()
+        first = StartsTooSlowly(mcp_port=0)
+        first.mcp_start()
+        held = first._mcp_run.worker
+        try:
+            second = RebuildApp(mcp_port=0)
+            second.mcp_start()
+            try:
+                assert ask(second.mcp_url, "list_commands")["is_error"] is False
+            finally:
+                second.mcp_stop()
+            assert second._mcp_run.outcome == "stopped"
+            assert held.is_alive()
+            assert propagating() == []  # the first worker can still log, so it still holds the logging
+            first.hold.set()
+            held.join(timeout=30)
+            assert first._mcp_run.outcome == "cancelled"
+        finally:
+            first.hold.set()
+            held.join(timeout=30)
+            assert not held.is_alive()
+        assert from_the_libraries(root_saw) == []
+        assert logging_state() == before
+
+
+def test_status_of_one_run_is_not_changed_by_another_runs_error(no_thread_exceptions, given_up_on) -> None:
+    first = given_up_on._mcp_run
+    second = RebuildApp(mcp_port=0)
+    second.mcp_start()
+    try:
+        assert ask(second.mcp_url, "list_commands")["is_error"] is False
+        given_up_on.hold.set()
+        first.worker.join(timeout=30)
+        assert first.outcome == "cancelled"
+        status = second.mcp_status()
+        assert status[0] == f"Serving {second._mcp_run.url}"
+        heading = status.index("Recent log records from every MCP server this process has run:")
+        from_first = [index for index, line in enumerate(status) if f" mcp-server-{first.number} ERROR: " in line]
+        assert from_first  # the error which the released worker logged: nothing has been logged since
+        assert min(from_first) > heading
+        assert (second._mcp_run.problem, second._mcp_run.detail, second._mcp_run.outcome) == (None, None, None)
+        assert ask(second.mcp_url, "list_commands")["is_error"] is False
+    finally:
+        second.mcp_stop()
+
+
+def test_no_other_library_logs_at_info_or_above(sdk, no_thread_exceptions) -> None:
+    with recorded_at_the_root(logging.INFO) as root_saw:
+        app = RebuildApp(mcp_port=0)
+        app.mcp_start()
+        try:
+            assert ask(app.mcp_url, "list_commands")["is_error"] is False
+            assert ask(app.mcp_url, "describe_command", {"command": "nonesuch"})["is_error"] is True
+        finally:
+            app.mcp_stop()
+        FailsAtOnce(mcp_port=0).mcp_start()
+        slow = StartsTooSlowly(mcp_port=0)
+        slow.mcp_start()
+        held = slow._mcp_run.worker
+        try:
+            assert held.is_alive()
+        finally:
+            slow.hold.set()  # what a worker logs when it resumes after it was given up on is looked at too
+            held.join(timeout=30)
+            assert not held.is_alive()
+    assert [(record.name, record.levelname, record.getMessage()) for record in root_saw] == []
+
+
+@pytest.mark.parametrize("ending", ["stopped", "failed at once", "started too slowly"])
+@pytest.mark.parametrize(
+    "state", ["root handler on stderr at INFO", "root with no handler", "handlers the application attached"]
+)
+def test_logging_is_as_it_was(state: str, ending: str, sdk, capfd, no_thread_exceptions) -> None:
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    attached = {"mcp.server.streamable_http_manager": RecordingHandler(), "uvicorn.access": RecordingHandler()}
+    saved_levels = {name: logging.getLogger(name).level for name in attached}
+    if state == "root handler on stderr at INFO":
+        on_stderr = logging.StreamHandler(sys.stderr)
+        on_stderr.setFormatter(logging.Formatter("%(name)s: %(message)s"))
+        root.addHandler(on_stderr)
+        root.setLevel(logging.INFO)
+    elif state == "root with no handler":
+        root.handlers = []
+    else:
+        # As an application which asks for these records does: a handler of its own, and a level which lets them through.
+        logging.getLogger("mcp.server.streamable_http_manager").setLevel(logging.DEBUG)
+        logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+        for name, handler in attached.items():
+            logging.getLogger(name).addHandler(handler)
+    own_message = ""
+    try:
+        before = logging_state()
+        app = {"stopped": RebuildApp, "failed at once": FailsAtOnce, "started too slowly": StartsTooSlowly}[ending](mcp_port=0)
+        app.mcp_start()
+        run = app._mcp_run
+        try:
+            assert (app.mcp_url is not None) == (ending == "stopped"), app.mcp_status()
+            if state == "root with no handler":
+                assert (root.handlers, root.level) == ([], saved_level)
+            if state == "handlers the application attached":
+                assert all(handler in logging.getLogger(name).handlers for name, handler in attached.items())
+            if ending == "stopped":
+                access = attached["uvicorn.access"].records
+                received = len(access)
+                assert ask(app.mcp_url, "list_commands")["is_error"] is False
+                if state == "handlers the application attached":
+                    assert len(access) > received  # the lines logged there while a request was served
+            if state == "root handler on stderr at INFO":
+                logging.getLogger("the.application").info("its own message")
+                own_message = "the.application: its own message\n"
+        finally:
+            app.mcp_stop()
+            if isinstance(app, StartsTooSlowly):
+                app.hold.set()
+                run.worker.join(timeout=30)
+                assert not run.worker.is_alive()
+        if state == "handlers the application attached":
+            assert all(handler in logging.getLogger(name).handlers for name, handler in attached.items())
+            if ending == "stopped":
+                # The SDK logs there as its server starts and stops, and nothing while its own client's requests are served.
+                # The application's handler received each of those records, as the server's own handler did.
+                manager = attached["mcp.server.streamable_http_manager"].records
+                kept = [
+                    record for record in ex._shared_logging.records() if record.name == "mcp.server.streamable_http_manager"
+                ]
+                assert manager
+                assert kept[-len(manager) :] == manager
+        assert logging_state() == before
+        warning = "" if ending == "stopped" else f"{run.problem}\n"
+        assert capfd.readouterr() == ("", warning + own_message)
+    finally:
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)
+        for name, handler in attached.items():
+            logging.getLogger(name).removeHandler(handler)
+            logging.getLogger(name).setLevel(saved_levels[name])
