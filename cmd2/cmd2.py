@@ -3656,7 +3656,9 @@ class Cmd:
            plain mixin
 
         :param func: the bound ``do_*`` method of the command, as returned by
-                     [get_command_func()][cmd2.Cmd.get_command_func]
+                     [get_command_func()][cmd2.Cmd.get_command_func] for a command which is not
+                     disabled. While a command is disabled, ``get_command_func()`` returns the
+                     function which reports that, not the command's own.
         :return: the name of the category
         """
         # Check if the command function has a category.
