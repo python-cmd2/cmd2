@@ -11,7 +11,7 @@
       [MCP Server](docs/examples/mcp_server.md) for how to run it, connect an assistant, and use it
       in your own application.
 
-## 4.4.5 (TBD)
+## 4.4.5 (2026-12-02)
 
 - Bug Fixes
     - A secret pasted into `read_secret()` with a newline after it is now submitted by that newline,
@@ -24,6 +24,9 @@
     - `run_script` now reports an error when it is given a directory which reports a size of zero,
       as Windows does for some directories. Before, it took such a directory for an empty script,
       printed nothing and set `last_result` to `True`.
+    - When `ppaged()` detects a legacy Windows console, it now strips ANSI style codes before
+      sending text to the external pager. This keeps the default Windows pager from displaying the
+      codes as literal text.
 
 ## 4.4.4 (2026-11-30)
 

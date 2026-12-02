@@ -2088,8 +2088,12 @@ class Cmd:
                     soft_wrap=pager_soft_wrap,
                     **(rich_print_kwargs if rich_print_kwargs is not None else {}),
                 )
+            output = capture.get()
+            if console.legacy_windows:
+                # A legacy Windows console prints ANSI style sequences as text when an external pager writes them.
+                output = su.strip_style(output)
             # As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 while it runs.
-            output_bytes = capture.get().encode("utf-8", "replace")
+            output_bytes = output.encode("utf-8", "replace")
 
             # Prevent KeyboardInterrupts while in the pager. The pager application will
             # still receive the SIGINT since it is in the same process group as us.
@@ -3656,7 +3660,9 @@ class Cmd:
            plain mixin
 
         :param func: the bound ``do_*`` method of the command, as returned by
-                     [get_command_func()][cmd2.Cmd.get_command_func]
+                     [get_command_func()][cmd2.Cmd.get_command_func] for a command which is not
+                     disabled. While a command is disabled, ``get_command_func()`` returns the
+                     function which reports that, not the command's own.
         :return: the name of the category
         """
         # Check if the command function has a category.
