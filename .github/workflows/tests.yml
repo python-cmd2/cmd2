@@ -92,14 +92,52 @@ jobs:
           use_oidc: true
           verbose: true
 
+  # The MCP server example is the one example with tests, and its tests of the server itself need
+  # the MCP SDK, which the test group does not install. This job installs it, so that they run
+  # somewhere on every pull request.
+  example-tests:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.15"]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      # With this set, a test which needs the SDK fails where the SDK is missing. It is not skipped.
+      CMD2_EXAMPLE_TESTS_NEED_SDK: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Needed for setuptools_scm to work correctly
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+      - name: Install the project with the examples group
+        run: uv sync --no-default-groups --group test --group examples
+
+      - name: Run the example's tests
+        run: >-
+          uv run --no-default-groups --group test --group examples python -Xutf8 -m pytest
+          tests/test_example_mcp_server.py --no-cov -rs
+
   # Single stable status check for the whole test matrix, so branch protection
   # doesn't need updating every time the OS/Python matrix changes.
   all-tests-passed:
     name: All Tests Passed
     if: always()
-    needs: [tests]
+    needs: [tests, example-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any matrix job did not succeed
-        if: needs.tests.result != 'success'
+        if: needs.tests.result != 'success' || needs.example-tests.result != 'success'
         run: exit 1
