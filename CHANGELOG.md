@@ -1,4 +1,4 @@
-## 4.4.5 (TBD)
+## 4.4.5 (2026-12-02)
 
 - Bug Fixes
     - A secret pasted into `read_secret()` with a newline after it is now submitted by that newline,
