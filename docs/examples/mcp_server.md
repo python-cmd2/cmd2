@@ -48,7 +48,8 @@ prints a warning which says why, and carries on without a server. Its intro then
 a server, and which description it serves: its number, when it was built, and how many commands it
 describes.
 
-The example has been tried by hand on macOS and on Linux. It has not been tried by hand on Windows.
+The example has been tried by hand on macOS, with the MCP Inspector and Claude Code, and on Linux,
+with the MCP SDK's own client. It has not been tried by hand on Windows.
 
 ## Connecting an Assistant
 
@@ -56,8 +57,8 @@ Start the example first, since a client connects to the running application. Wri
 `127.0.0.1`, as below, and not with `localhost`. The server listens on the IPv4 address only, and
 `localhost` can resolve to the IPv6 address first, where nothing is listening.
 
-Two clients have been tried with the example: Claude Code and the MCP Inspector. Claude Desktop,
-through the `mcp-remote` bridge, has not been tried.
+Two clients have been tried with the example, on macOS: Claude Code and the MCP Inspector. Claude
+Desktop, through the `mcp-remote` bridge, has not been tried.
 
 A client which stays connected while you quit the application and start it again works again without
 being told anything. The server keeps no session for a client, so there is nothing to lose.
@@ -260,12 +261,20 @@ client's configuration can be written once. While it serves, `mcp_url` is its ad
 fleet console prints from its `preloop()`, since `cmd2` calls that after the server has started.
 `mcp_status()` returns the lines which the fleet console's `mcp status` command prints.
 
+Each argument's default and each command's help text are served as they are, so in a command which
+is described, don't default an argument to a secret, for example one read from the environment: read
+the secret inside the command instead, or leave the command out with `mcp_leave_out`.
+
 The mixin asks a few things of your application:
 
 - It comes before `cmd2.Cmd` in the bases, so that its `cmdloop()`, `pre_prompt()` and
   `onecmd_plus_hooks()` are the ones which are called.
 - If your application overrides `cmdloop()`, `pre_prompt()` or `onecmd_plus_hooks()`, the override
   calls `super()`, and passes every argument on.
+- Apart from setting `mcp_name`, `mcp_port` and `mcp_leave_out`, your application defines no method
+  or attribute whose name starts with `mcp_` or `_mcp_`, since the mixin's own names start that way.
+  The handler of an `mcp status` subcommand would usually be named `mcp_status()`, and would replace
+  the mixin's `mcp_status()`, so the fleet console names its handler `mcp_show_status()`.
 - An override of `pre_prompt()` which changes which commands exist or are visible does so first, and
   calls `super().pre_prompt()` last, because the mixin rebuilds the description inside its own
   `pre_prompt()`:
@@ -317,7 +326,10 @@ The mixin asks a few things of your application:
 - **No authentication.** The server listens on `127.0.0.1` only, so it can be reached from this
   machine and not from the network, but any program or user on this machine can read what it serves.
   That includes the values of your aliases and macros, which sometimes hold things a person wouldn't
-  want read.
+  want read. It also includes each argument's default and each command's help text, which are served
+  as they are. Don't default an argument of a command which is described to a secret, for example
+  one read from the environment: read the secret inside the command instead, or leave the command
+  out with `mcp_leave_out`.
 - **It describes, and doesn't run.** A server which ran commands for an assistant would need the
   person to confirm each one, and a list of the commands it is allowed to run. That is a different
   design.

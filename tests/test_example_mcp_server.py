@@ -260,6 +260,25 @@ class ParserApp(cmd2.Cmd):
     def do_rich(self, _: argparse.Namespace) -> None:
         pass
 
+    account_parser = cmd2.Cmd2ArgumentParser()
+    account_parser.add_subparsers(title="subcommands")
+
+    @cmd2.with_argparser(account_parser)
+    def do_account(self, ns: argparse.Namespace) -> None:
+        ns.cmd2_subcommand_func(ns)
+
+    @cmd2.as_subcommand_to("account", "list", cmd2.Cmd2ArgumentParser(), help="List the accounts.")
+    def account_list(self, _: argparse.Namespace) -> None:
+        pass
+
+    @cmd2.as_subcommand_to("account", "purge", cmd2.Cmd2ArgumentParser(), help=argparse.SUPPRESS, aliases=["wipe"])
+    def account_purge(self, _: argparse.Namespace) -> None:
+        pass
+
+    @cmd2.as_subcommand_to("account", "show", cmd2.Cmd2ArgumentParser(description="Show one account."))  # no help=
+    def account_show(self, _: argparse.Namespace) -> None:
+        pass
+
 
 def _descriptions(app: cmd2.Cmd, command: str) -> dict[str, Any]:
     func = app.get_command_func(command)
@@ -296,6 +315,18 @@ def test_parser_names_its_subcommands_and_says_whether_one_is_required() -> None
     assert found["server"].subcommand_required is True
     assert found["server tag"].subcommand_required is False
     assert found["server add"].subcommands == ()
+
+
+def test_parser_leaves_out_a_suppressed_subcommand_with_its_alias() -> None:
+    found = _descriptions(ParserApp(), "account")
+    by_name = {subcommand.name: subcommand for subcommand in found["account"].subcommands}
+    assert set(by_name) == {"list", "show"}  # not "purge", which help=argparse.SUPPRESS hides from help
+    assert by_name["list"].summary == "List the accounts."
+    assert by_name["show"].summary == "Show one account."  # added with no help=: its parser's description
+    assert set(found) == {"account", "account list", "account show"}  # neither "account purge" nor "account wipe"
+    summaries = [description.summary for description in found.values()]
+    summaries += [subcommand.summary for description in found.values() for subcommand in description.subcommands]
+    assert argparse.SUPPRESS not in summaries
 
 
 def test_parser_exclusive_groups() -> None:
@@ -511,6 +542,16 @@ def test_answer_describe_command() -> None:  # Review Focus 1
     with pytest.raises(ex.UnknownCommandError) as raised:
         ex.answer_describe_command(snapshot, "server nonesuch")
     assert {"list", "add", "tag"} <= set(re.findall(r"\w+", str(raised.value)))
+
+
+def test_describing_a_suppressed_subcommand_is_an_error_as_for_a_hidden_command() -> None:
+    snapshot = ex.build_snapshot(SnapshotApp(), 3)
+    account = next(command for command in snapshot.commands if command.name == "account")
+    assert set(account.subcommands) == {"list", "show"}
+    for missing in ("account purge", "account wipe"):
+        with pytest.raises(ex.UnknownCommandError) as raised:
+            ex.answer_describe_command(snapshot, missing)
+        assert set(re.findall(r"\w+", str(raised.value).partition(" has: ")[2])) == {"list", "show"}
 
 
 def test_answer_tables() -> None:
@@ -1190,8 +1231,19 @@ def ask(url: str, tool: str = "", arguments: dict[str, Any] | None = None) -> An
     return json.loads(done.stdout)
 
 
+def environment_without_coverage() -> dict[str, str]:
+    """This process's environment, less the variables which start coverage in a Python subprocess.
+
+    With coverage on, pyproject.toml has it start in every Python subprocess, and on Python 3.11, which has no
+    sys.monitoring, it warns on the subprocess's stderr. The subprocesses which run the example check its own stderr.
+    They need no coverage: it measures only cmd2, which the rest of the suite measures.
+    """
+    starts_coverage = {"COVERAGE_PROCESS_CONFIG", "COVERAGE_PROCESS_START"}
+    return {name: value for name, value in os.environ.items() if name not in starts_coverage}
+
+
 def run_without_sdk(body: str) -> subprocess.CompletedProcess[str]:
-    """Run code in a fresh interpreter in which the SDK cannot be imported, installed or not.
+    """Run code in a fresh interpreter in which the SDK cannot be imported, installed or not, and without coverage.
 
     A fresh one, because hiding ``mcp`` in a process which has already imported it leaves its
     submodules importable. The example is loaded as ``ex`` before the code runs.
@@ -1207,11 +1259,20 @@ def run_without_sdk(body: str) -> subprocess.CompletedProcess[str]:
         "sys.modules['ex'] = ex\n"
         "spec.loader.exec_module(ex)\n"
     )
-    return subprocess.run([sys.executable, "-c", preamble + body], capture_output=True, text=True, timeout=60, check=False)
+    return subprocess.run(
+        [sys.executable, "-c", preamble + body],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=environment_without_coverage(),
+    )
 
 
 def run_with_the_example(body: str, *args: str) -> subprocess.CompletedProcess[str]:
     """Run code in a fresh interpreter, with the example loaded as ``ex`` before the code runs, and args in sys.argv[1:].
+
+    Without coverage, as run_without_sdk() runs it.
 
     For a test which delivers a real SIGINT: in a process of its own, pytest's handling of Ctrl-C is never involved, and
     a handler left behind cannot reach another test.
@@ -1225,7 +1286,12 @@ def run_with_the_example(body: str, *args: str) -> subprocess.CompletedProcess[s
         "spec.loader.exec_module(ex)\n"
     )
     return subprocess.run(
-        [sys.executable, "-c", preamble + body, *args], capture_output=True, text=True, timeout=60, check=False
+        [sys.executable, "-c", preamble + body, *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=environment_without_coverage(),
     )
 
 
@@ -2355,7 +2421,11 @@ def test_a_failure_after_readiness_is_reported_and_a_restart_serves_on_the_same_
         assert app.mcp_url is None
         assert (first.outcome, first.detail, first.abandoned) == ("failed", "RuntimeError: after startup", False)
         assert app.mcp_status()[0] == "No MCP server: it failed (RuntimeError: after startup)"
-        assert not can_bind(first.port)  # uvicorn did not shut down, so its listener is still open
+        if sys.platform != "win32":
+            # uvicorn did not shut down, and asyncio.run() closed the worker's event loop, which on Unix is a selector loop:
+            # its close() leaves the listener open, so the port is still taken until the restart undoes this run. On
+            # Windows uvicorn runs a proactor loop, whose close() cancels its accept loop, which closes the listener.
+            assert not can_bind(first.port)
         app.mcp_port = first.port
         app.mcp_start()
         assert app._mcp_run is not first

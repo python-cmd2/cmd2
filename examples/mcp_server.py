@@ -281,7 +281,10 @@ def _is_described(action: argparse.Action) -> bool:
 def _describe_subcommands(
     parser: Cmd2ArgumentParser,
 ) -> tuple[bool, tuple[Subcommand, ...], list[tuple[str, Cmd2ArgumentParser]]]:
-    """Return whether a subcommand is required, the subcommands, and each one's primary name with its parser."""
+    """Return whether a subcommand is required, the subcommands, and each one's primary name with its parser.
+
+    A subcommand added with help=argparse.SUPPRESS is left out, since help leaves it out of its list.
+    """
     try:
         action = parser.get_subparsers_action()
     except ValueError:
@@ -296,8 +299,11 @@ def _describe_subcommands(
     primaries: list[tuple[str, Cmd2ArgumentParser]] = []
     for names in by_parser.values():
         name, *aliases = names  # argparse adds the primary name before its aliases
+        help_text = helps.get(name)
+        if isinstance(help_text, str) and help_text == argparse.SUPPRESS:
+            continue  # with its aliases, as a hidden command is left out
         subparser = action.choices[name]
-        summary = _first_line(helps.get(name)) or _first_line(subparser.description)
+        summary = _first_line(help_text) or _first_line(subparser.description)
         subcommands.append(Subcommand(name=plain_text(name), aliases=tuple(plain_text(a) for a in aliases), summary=summary))
         primaries.append((name, subparser))
     return bool(action.required), tuple(subcommands), primaries
@@ -1416,6 +1422,7 @@ class FleetConsole(McpServerMixin, cmd2.Cmd):
 
     mcp_status_parser = Cmd2ArgumentParser(description="Say whether there is a server, and what it serves.")
 
+    # Not mcp_status(), the usual name for the handler of "mcp status": that would replace the mixin's mcp_status().
     @cmd2.as_subcommand_to("mcp", "status", mcp_status_parser, help="say whether there is a server")
     def mcp_show_status(self, _: argparse.Namespace) -> None:
         """Print the server's status."""
