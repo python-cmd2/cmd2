@@ -6,6 +6,7 @@ import dataclasses
 import functools
 import importlib.util
 import io
+import logging
 import os
 import re
 import signal
@@ -993,3 +994,92 @@ def test_a_reader_always_sees_a_whole_snapshot() -> None:  # Review Focus 4
         reading.result()  # raises whatever the reader raised
     assert len({generation for generation, _ in seen}) > 1  # it read while the description changed
     assert all(listed is loaded[generation] for generation, listed in seen)
+
+
+WATCHED = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi", "mcp", "mcp.server.streamable_http_manager")
+
+
+def logging_state() -> dict[str, tuple[tuple[logging.Handler, ...], int, bool]]:
+    """The handlers, level and propagate of every logger the server could touch."""
+    return {
+        name: (tuple(logging.getLogger(name).handlers), logging.getLogger(name).level, logging.getLogger(name).propagate)
+        for name in WATCHED
+    }
+
+
+def test_shared_logging_makes_its_changes_once_and_puts_them_back() -> None:
+    before = logging_state()
+    ex._shared_logging.take()
+    during = logging_state()
+    for name in ex.LIBRARY_LOGGERS:
+        assert during[name][2] is False  # propagate
+        assert len(during[name][0]) == len(before[name][0]) + 1
+        assert during[name][1] == before[name][1]  # the level is not touched
+    assert during[""] == before[""]
+    ex._shared_logging.take()
+    assert logging_state() == during  # a second hold changes nothing more
+    ex._shared_logging.release()
+    assert logging_state() == during  # the first to let go puts nothing back
+    ex._shared_logging.release()
+    assert logging_state() == before
+    assert ex._shared_logging.holds == 0
+
+
+def test_shared_logging_keeps_records_from_the_root_and_from_the_handler_of_last_resort(capsys) -> None:
+    root_saw = []
+    handler = logging.Handler()
+    handler.emit = root_saw.append
+    logging.getLogger().addHandler(handler)
+    ex._shared_logging.take()
+    try:
+        logging.getLogger("uvicorn.error").error("from the server")
+        logging.getLogger("mcp.server.lowlevel").warning("from the sdk")
+        logging.getLogger("the.application").error("from the application")
+    finally:
+        ex._shared_logging.release()
+        logging.getLogger().removeHandler(handler)
+    assert [record.getMessage() for record in root_saw] == ["from the application"]
+    assert {"from the server", "from the sdk"} <= {record.getMessage() for record in ex._shared_logging.records()}
+    assert capsys.readouterr().err == ""
+
+
+def test_shared_logging_leaves_the_applications_own_handlers_alone() -> None:
+    own_saw = []
+    own = logging.Handler()
+    own.emit = own_saw.append
+    logger = logging.getLogger("mcp.server.streamable_http_manager")
+    logger.addHandler(own)
+    try:
+        ex._shared_logging.take()
+        logger.warning("asked for")
+        assert own in logger.handlers
+        ex._shared_logging.release()
+        assert own in logger.handlers
+    finally:
+        logger.removeHandler(own)
+    assert [record.getMessage() for record in own_saw] == ["asked for"]
+
+
+def test_root_logger_left_alone_when_it_has_no_handler() -> None:
+    root = logging.getLogger()
+    saved, root.handlers = root.handlers, []
+    try:
+        level = root.level
+        with ex._root_logger_left_alone():
+            logging.basicConfig(level=logging.INFO)  # what MCPServer() does
+        assert (root.handlers, root.level) == ([], level)
+    finally:
+        root.handlers = saved
+
+
+def test_shared_logging_release_is_safe_from_two_threads() -> None:
+    before = logging_state()
+    for _ in range(200):
+        ex._shared_logging.take()
+        ex._shared_logging.take()
+        threads = [threading.Thread(target=ex._shared_logging.release) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert logging_state() == before

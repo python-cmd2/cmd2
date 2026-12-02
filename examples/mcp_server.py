@@ -7,9 +7,12 @@ import argparse
 import contextlib
 import inspect
 import json
+import logging
 import os
 import re
-from collections.abc import Collection, Mapping
+import threading
+from collections import deque
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -571,6 +574,83 @@ def answer_tables(snapshot: Snapshot) -> Tables:
 # ---------------------------------------------------------------------------------------------------------------------
 
 DEFAULT_PORT = 8765
+LIBRARY_LOGGERS = ("uvicorn", "mcp")  # the top-level logger of each library the server uses
+RECORDS_KEPT = 50
+
+
+class _KeepRecords(logging.Handler):
+    """Keeps the last RECORDS_KEPT records it is given, and writes them nowhere."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kept: deque[logging.LogRecord] = deque(maxlen=RECORDS_KEPT)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.kept.append(record)
+
+
+class _SharedLogging:
+    """The changes to the libraries' loggers, owned by every run in the process together."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._holds = 0
+        self._saved: dict[str, bool] = {}  # each library logger's propagate, as it was found
+        self._handler = _KeepRecords()  # one for the process, so the records outlive any run
+
+    def take(self) -> None:
+        """Take a hold. The first one saves what it finds and makes the changes."""
+        with self._lock:
+            if self._holds == 0:
+                for name in LIBRARY_LOGGERS:
+                    logger = logging.getLogger(name)
+                    self._saved[name] = logger.propagate
+                    logger.addHandler(self._handler)
+                    logger.propagate = False
+            self._holds += 1
+
+    def release(self) -> None:
+        """Let go of a hold. The last one removes the handler it added and puts each propagate back."""
+        with self._lock:
+            if self._holds == 0:
+                return
+            self._holds -= 1
+            if self._holds == 0:
+                for name, propagate in self._saved.items():
+                    logger = logging.getLogger(name)
+                    logger.removeHandler(self._handler)
+                    logger.propagate = propagate
+                self._saved = {}
+
+    @property
+    def holds(self) -> int:
+        """The number of runs holding the changes."""
+        with self._lock:
+            return self._holds
+
+    def records(self) -> list[logging.LogRecord]:
+        """The last RECORDS_KEPT records of the libraries, oldest first."""
+        with self._lock:
+            return list(self._handler.kept)
+
+
+_shared_logging = _SharedLogging()  # one for the module
+
+
+@contextlib.contextmanager
+def _root_logger_left_alone() -> Iterator[None]:
+    """Hold a temporary handler on the root logger, so that logging.basicConfig(), which MCPServer() calls, does nothing.
+
+    The root logger's level is not touched.
+    """
+    root = logging.getLogger()
+    placeholder = logging.NullHandler()
+    root.addHandler(placeholder)
+    try:
+        yield
+    finally:
+        root.removeHandler(placeholder)
+
 
 if TYPE_CHECKING:  # pragma: no cover
     _Base = Cmd
