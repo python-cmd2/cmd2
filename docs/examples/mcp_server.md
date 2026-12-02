@@ -48,8 +48,8 @@ prints a warning which says why, and carries on without a server. Its intro then
 a server, and which description it serves: its number, when it was built, and how many commands it
 describes.
 
-The example has been tried by hand on macOS, with the MCP Inspector and Claude Code, and on Linux,
-with the MCP SDK's own client. It has not been tried by hand on Windows.
+The example has been tried by hand on macOS, with the MCP Inspector, Claude Code and Claude Desktop,
+and on Linux, with the MCP SDK's own client. It has not been tried by hand on Windows.
 
 ## Connecting an Assistant
 
@@ -57,8 +57,8 @@ Start the example first, since a client connects to the running application. Wri
 `127.0.0.1`, as below, and not with `localhost`. The server listens on the IPv4 address only, and
 `localhost` can resolve to the IPv6 address first, where nothing is listening.
 
-Two clients have been tried with the example, on macOS: Claude Code and the MCP Inspector. Claude
-Desktop, through the `mcp-remote` bridge, has not been tried.
+Three clients have been tried with the example, on macOS: Claude Code, Claude Desktop through the
+`mcp-remote` bridge, and the MCP Inspector.
 
 A client which stays connected while you quit the application and start it again works again without
 being told anything. The server keeps no session for a client, so there is nothing to lose.
@@ -76,6 +76,41 @@ claude mcp list
 While the example is running, `claude mcp list` shows
 `fleet: http://127.0.0.1:8765/mcp (HTTP) - ✔ Connected`. The first command adds the server at Claude
 Code's default scope, which is local: it is available only in the project you run the command in.
+
+### Claude Desktop
+
+Claude Desktop starts each MCP server in its configuration as a program, and talks to it over its
+standard input and output. It reaches the example through
+[mcp-remote](https://github.com/geelen/mcp-remote), a program which passes those messages on to an
+HTTP server. Add this to Claude Desktop's configuration file, which Settings → Developer → Edit
+Config opens. If the file already has other settings, put `mcpServers` beside them.
+
+```json
+{
+    "mcpServers": {
+        "fleet": {
+            "command": "/path/to/npx",
+            "args": [
+                "-y",
+                "mcp-remote@0.17.2",
+                "http://127.0.0.1:8765/mcp",
+                "--transport",
+                "http-only"
+            ],
+            "env": { "PATH": "/path/to:/usr/bin:/bin" }
+        }
+    }
+}
+```
+
+`command` is the full path of `npx`, as `which npx` prints it, and `PATH` starts with the directory
+it is in, so that `npx` finds `node` there. This is the form which was tried, with version 0.17.2 of
+`mcp-remote` and Node.js 22 from nvm.
+
+Claude Desktop starts the bridge when it opens, so start the example first, then quit Claude Desktop
+and open it again. If you quit the example, a question asked meanwhile fails, and Claude says that
+the server isn't responding. Once the example is running again, the next question works, without
+anything done in Claude Desktop.
 
 ### MCP Inspector
 
@@ -95,7 +130,8 @@ from running an older version from its cache, which takes different switches.
 
 With the example running and Claude Code connected, ask what to type at the fleet console's prompt
 to do something. Each of these objectives was asked of Claude Code, which called `list_commands` and
-`describe_command`, and answered with the command line below it.
+`describe_command`, and answered with the command line below it. Claude Desktop, asked the same,
+gave the same command lines.
 
 - "Deploy version 2.1.0 of the api service to staging, without changing anything."
 
