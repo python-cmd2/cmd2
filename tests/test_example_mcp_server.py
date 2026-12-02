@@ -1046,6 +1046,7 @@ def test_shared_logging_keeps_records_from_the_root_and_from_the_handler_of_last
     handler = logging.Handler()
     handler.emit = root_saw.append
     logging.getLogger().addHandler(handler)
+    earlier = ex._shared_logging.records()
     ex._shared_logging.take()
     try:
         logging.getLogger("uvicorn.error").error("from the server")
@@ -1055,7 +1056,9 @@ def test_shared_logging_keeps_records_from_the_root_and_from_the_handler_of_last
         ex._shared_logging.release()
         logging.getLogger().removeHandler(handler)
     assert [record.getMessage() for record in root_saw] == ["from the application"]
-    assert {"from the server", "from the sdk"} <= {record.getMessage() for record in ex._shared_logging.records()}
+    # Only this test's records: one which another test left need not be one whose message can be formatted.
+    kept_here = [record for record in ex._shared_logging.records() if all(record is not old for old in earlier)]
+    assert {"from the server", "from the sdk"} <= {record.getMessage() for record in kept_here}
     assert capsys.readouterr().err == ""
 
 
@@ -1578,12 +1581,18 @@ def test_status_says_a_run_ended_by_itself_only_once_its_worker_has_ended(sdk) -
 def test_status_shows_a_library_record_whose_arguments_do_not_fit_its_format() -> None:
     app = RebuildApp()
     malformed = logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 0, "%s and %s", ("only one",), None)
-    ex._shared_logging.take()
+    handler = ex._shared_logging._handler
     try:
-        logging.getLogger("uvicorn.error").handle(malformed)
+        ex._shared_logging.take()
+        try:
+            logging.getLogger("uvicorn.error").handle(malformed)
+        finally:
+            ex._shared_logging.release()
+        status = app.mcp_status()
     finally:
-        ex._shared_logging.release()
-    status = app.mcp_status()
+        # The kept records are the whole process's: take this one out again, so that no later test meets it.
+        with handler.lock, contextlib.suppress(ValueError):
+            handler.kept.remove(malformed)
     assert status[-1].endswith(f" {threading.current_thread().name} ERROR: %s and %s")
 
 
