@@ -1,3 +1,9 @@
+## 4.5.0 (TBD)
+
+- Enhancements
+    - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
+      It was the private `_get_command_category()`.
+
 ## 4.4.5 (TBD)
 
 - Bug Fixes

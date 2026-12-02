@@ -159,6 +159,10 @@ def do_findleakers(self, _):
 categorize((do_undeploy, do_stop, do_findleakers), CMD_CAT_APP_MGMT)
 ```
 
+To find out which category a command is listed under, call
+[get_command_category()][cmd2.Cmd.get_command_category] as `self.get_command_category(func)`. The
+`func` argument comes from `self.get_command_func("name")`.
+
 The `help` command also has a verbose option (`help -v` or `help --verbose`) that combines the help
 categories with per-command help messages:
 

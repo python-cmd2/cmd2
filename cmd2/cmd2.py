@@ -1041,7 +1041,7 @@ class Cmd:
                 self._cmd_to_command_sets[command] = cmdset
 
                 # If this command is in a disabled category, then disable it
-                command_category = self._get_command_category(command_method)
+                command_category = self.get_command_category(command_method)
                 if command_category in self.disabled_categories:
                     message_to_print = self.disabled_categories[command_category]
                     self.disable_command(command, message_to_print)
@@ -3643,11 +3643,21 @@ class Cmd:
         command_func = getattr(self, command_func_name, None)
         return cast(BoundCommandFunc[...], command_func) if callable(command_func) else None
 
-    def _get_command_category(self, func: BoundCommandFunc[...]) -> str:
-        """Determine the category for a command.
+    def get_command_category(self, func: BoundCommandFunc[...]) -> str:
+        """Return the help category of a command.
 
-        :param func: the do_* function implementing the command
-        :return: category name
+        This is the heading which ``help`` lists the command under. It is, in this order:
+
+        1. the category given to the command with [@with_category][cmd2.with_category] or
+           [categorize()][cmd2.categorize]
+        2. the ``DEFAULT_CATEGORY`` of the class which defines the command, which may be a
+           [CommandSet][cmd2.CommandSet] or a class your application inherits from
+        3. this application's own ``DEFAULT_CATEGORY``, when the defining class has none, as with a
+           plain mixin
+
+        :param func: the bound ``do_*`` method of the command, as returned by
+                     [get_command_func()][cmd2.Cmd.get_command_func]
+        :return: the name of the category
         """
         # Check if the command function has a category.
         if hasattr(func, constants.COMMAND_ATTR_HELP_CATEGORY):
@@ -4610,7 +4620,7 @@ class Cmd:
             # Store the command within its category
             command_func = self.get_command_func(command)
             if command_func is not None:
-                category = self._get_command_category(command_func)
+                category = self.get_command_category(command_func)
                 cmds_cats.setdefault(category, []).append(command)
 
         return cmds_cats, help_topics
@@ -6251,7 +6261,7 @@ class Cmd:
 
         for command in list(self.disabled_commands):
             command_func = self.disabled_commands[command].command_func
-            if self._get_command_category(command_func) == category:
+            if self.get_command_category(command_func) == category:
                 self.enable_command(command)
 
         del self.disabled_categories[category]
@@ -6332,7 +6342,7 @@ class Cmd:
 
         for command in all_commands:
             command_func = self.get_command_func(command)
-            if command_func is not None and self._get_command_category(command_func) == category:
+            if command_func is not None and self.get_command_category(command_func) == category:
                 self.disable_command(command, message_to_print)
 
         self.disabled_categories[category] = message_to_print
