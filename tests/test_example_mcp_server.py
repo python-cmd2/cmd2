@@ -41,7 +41,7 @@ def assert_plain(value: object) -> None:
     """Fail if any string anywhere in the value holds an escape or another control character."""
     text = repr(dataclasses.asdict(value)) if dataclasses.is_dataclass(value) else repr(value)
     assert "\\x1b" not in text
-    assert not re.search(r"\\x(0[0-8bcef]|1[0-9a-f]|7f)", text)
+    assert not re.search(r"\\x(0[0-8bcef]|1[0-9a-f]|7f|[89][0-9a-f])", text)
 
 
 def test_importing_the_example_does_not_import_the_sdk() -> None:
@@ -60,6 +60,10 @@ def test_plain_text() -> None:
     styled = "\x1b[1mbold\x1b[0m \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
     assert ex.plain_text(styled) == "bold link"
     assert ex.plain_text(None) == ""
+    assert ex.plain_text("\x9b31mred\x9b0m") == "red"  # 8-bit CSI
+    assert ex.plain_text("\x9d8;;https://example.com\x07link\x9d8;;\x07") == "link"  # 8-bit OSC, ended by BEL
+    assert ex.plain_text("\x9d8;;https://example.com\x9clink\x9d8;;\x9c") == "link"  # 8-bit OSC, ended by ST
+    assert ex.plain_text("a\x85b\x80c\x9fd") == "abcd"  # lone C1 characters
     rendered = ex.plain_text(Group(Text("one", style="bold red"), "two"))
     assert "one" in rendered
     assert "two" in rendered
