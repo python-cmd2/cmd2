@@ -4,6 +4,7 @@ This is a placeholder: the finished docstring is written in a later task. The ex
 """
 
 import argparse
+import contextlib
 import inspect
 import json
 import os
@@ -11,9 +12,9 @@ import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rich.console import Console
+from rich.console import Console, RenderableType
 
 from cmd2 import Cmd, Cmd2ArgumentParser
 from cmd2.constants import INFINITY
@@ -561,3 +562,135 @@ def answer_tables(snapshot: Snapshot) -> Tables:
         aliases=snapshot.aliases,
         macros=snapshot.macros,
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Part 2: Serving
+#
+# Keep the latest description of a cmd2 application, rebuilt on the main thread and never while a command is in progress.
+# ---------------------------------------------------------------------------------------------------------------------
+
+DEFAULT_PORT = 8765
+
+if TYPE_CHECKING:  # pragma: no cover
+    _Base = Cmd
+else:
+    _Base = object
+
+
+class McpServerMixin(_Base):
+    """Comes before cmd2.Cmd in the bases: class FleetConsole(McpServerMixin, cmd2.Cmd).
+
+    The description is rebuilt at three moments: when the outermost cmdloop() starts, just before each top-level
+    prompt, and when the outermost call of onecmd_plus_hooks() ends, whether it returns or raises. It is never rebuilt
+    while a command is in progress, so a continuation prompt of a multiline command publishes nothing.
+
+    An application which overrides pre_prompt() changes its commands before it calls super().pre_prompt(), and one
+    which overrides onecmd_plus_hooks() changes none after super() returns. A change made after the rebuild is not
+    seen until the next one.
+    """
+
+    mcp_snapshot: Snapshot  # the latest; replaced whole, never changed
+    mcp_port: int | None
+    mcp_name: str
+    mcp_leave_out: frozenset[str]  # commands which are never described
+    mcp_build_error: str | None  # why the latest build failed as a whole; None once one has succeeded
+    _mcp_depth: int  # calls of onecmd_plus_hooks() in progress
+    _mcp_in_cmdloop: bool
+
+    def __init__(
+        self,
+        *args: Any,
+        mcp_port: int | None = DEFAULT_PORT,
+        mcp_name: str = "cmd2 application",
+        mcp_leave_out: Collection[str] = (),
+        **kwargs: Any,
+    ) -> None:
+        """Take the mixin's own arguments, and pass every other one to the next class in the bases.
+
+        :param mcp_port: the port to serve on; None for no server
+        :param mcp_name: the name the server gives itself to a client
+        :param mcp_leave_out: the names of commands which are never described
+        """
+        super().__init__(*args, **kwargs)
+        self.mcp_port = mcp_port
+        self.mcp_name = mcp_name
+        self.mcp_leave_out = frozenset(mcp_leave_out)
+        self.mcp_snapshot = failed_snapshot(0, "The description has not been built yet.")
+        self.mcp_build_error = None
+        self._mcp_depth = 0
+        self._mcp_in_cmdloop = False
+
+    def cmdloop(self, intro: RenderableType = "") -> int:
+        """Build the first description before the loop starts, and stop when the loop ends, however it ends."""
+        outermost = not self._mcp_in_cmdloop  # False for a call made from inside a command
+        self._mcp_in_cmdloop = True
+        try:
+            if outermost:
+                self.mcp_start()  # the first description, then the server
+            return super().cmdloop(intro)
+        finally:
+            if outermost:
+                self._mcp_in_cmdloop = False
+                self.mcp_stop()  # safe to call twice, and after a start which failed
+
+    def pre_prompt(self) -> None:
+        """Rebuild the description just before a top-level prompt appears."""
+        super().pre_prompt()
+        self._mcp_rebuild()  # does nothing at the continuation prompt of a multiline command
+
+    def onecmd_plus_hooks(self, line: str, *args: Any, **kwargs: Any) -> bool:
+        """Run the line as cmd2 does, then rebuild the description if this call is the outermost one."""
+        self._mcp_depth += 1
+        try:
+            return super().onecmd_plus_hooks(line, *args, **kwargs)
+        finally:
+            self._mcp_depth -= 1
+            self._mcp_rebuild()  # never raises; does nothing unless the depth is zero
+
+    def mcp_start(self) -> None:
+        """Build the first description. Never raises an Exception; safe to call when already started.
+
+        A KeyboardInterrupt is not caught: before cmdloop() has installed cmd2's handler, Ctrl-C cannot be held off.
+        """
+        self._mcp_rebuild()
+
+    def mcp_stop(self) -> None:
+        """Stop serving. Never raises; does nothing when there is nothing to stop."""
+
+    def _mcp_rebuild(self) -> None:
+        """Publish a new description, unless a command is in progress. Never raises an Exception.
+
+        A build which fails as a whole keeps the description there is, or, when there is none yet, publishes an empty one
+        which carries the error. Each failure is reported once, and again only if it comes back after a success.
+        """
+        if self._mcp_depth != 0:
+            return
+        with self.sigint_protection:
+            warnings: list[str] = []
+            try:
+                snapshot = self._mcp_build()
+            except Exception as error:  # noqa: BLE001 - a rebuild never raises
+                message = plain_text(f"{type(error).__name__}: {error}")
+                if self.mcp_snapshot.generation == 0:
+                    self.mcp_snapshot = failed_snapshot(1, message)
+                if message != self.mcp_build_error:
+                    warnings.append(f"MCP: the description could not be built: {message}")
+                self.mcp_build_error = message
+            else:
+                reported = {(command.name, command.error) for command in self.mcp_snapshot.commands}
+                self.mcp_snapshot = snapshot
+                self.mcp_build_error = None
+                warnings.extend(
+                    f'MCP: "{command.name}": {command.error}'
+                    for command in snapshot.commands
+                    if command.error is not None and (command.name, command.error) not in reported
+                )
+            for warning in warnings:
+                # A warning which cannot be written has nowhere else to go, and a rebuild never raises.
+                with contextlib.suppress(Exception):
+                    self.pwarning(warning)
+
+    def _mcp_build(self) -> Snapshot:
+        """Describe the application as the next generation. A seam for tests."""
+        return build_snapshot(self, self.mcp_snapshot.generation + 1, self.mcp_leave_out)

@@ -1,24 +1,35 @@
 """Tests of the MCP server example, examples/mcp_server.py."""
 
 import argparse
+import contextlib
 import dataclasses
 import functools
 import importlib.util
+import io
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest import mock
 
 import pytest
+from prompt_toolkit import PromptSession
+from prompt_toolkit.input import PipeInput, create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Group
 from rich.text import Text
 
 import cmd2
 from cmd2 import rich_utils as ru
+from cmd2 import string_utils as su
 
 from .conftest import with_ansi_style
 
@@ -499,3 +510,486 @@ def test_answer_tables() -> None:
         snapshot.aliases,
         snapshot.macros,
     )
+
+
+class ExtraCommands(cmd2.CommandSet):
+    def do_extra(self, _: cmd2.Statement) -> None:
+        """A command which comes and goes."""
+
+
+class RebuildApp(ex.McpServerMixin, cmd2.Cmd):
+    """Counts starts and stops, and has commands which change which commands there are."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("mcp_port", None)
+        super().__init__(allow_cli_args=False, multiline_commands=["multi"], **kwargs)
+        self.extra = ExtraCommands()
+        self.starts = 0
+        self.stops = 0
+        self.disable_command("gated", "not now")
+
+    def mcp_start(self) -> None:
+        self.starts += 1
+        super().mcp_start()
+
+    def mcp_stop(self) -> None:
+        self.stops += 1
+        super().mcp_stop()
+
+    def do_load(self, _: cmd2.Statement) -> None:
+        self.register_command_set(self.extra)
+
+    def do_unload(self, _: cmd2.Statement) -> None:
+        self.unregister_command_set(self.extra)
+
+    def do_gated(self, _: cmd2.Statement) -> None:
+        """Disabled until something enables it."""
+
+    def do_multi(self, statement: cmd2.Statement) -> None:
+        """A multiline command."""
+
+    def do_fail(self, _: cmd2.Statement) -> None:
+        raise cmd2.exceptions.PassThroughException(wrapped_ex=RuntimeError("out of the command"))
+
+
+def _listed(app: Any) -> set[str]:
+    """The names of the commands the application's latest snapshot lists."""
+    return _names(app.mcp_snapshot)
+
+
+def test_rebuilt_when_a_command_registers_and_unregisters_a_command_set() -> None:
+    app = RebuildApp()
+    app.mcp_start()
+    first = app.mcp_snapshot.generation
+    app.onecmd_plus_hooks("load")
+    assert "extra" in _listed(app)
+    assert app.mcp_snapshot.generation == first + 1
+    app.onecmd_plus_hooks("unload")
+    assert "extra" not in _listed(app)
+    assert app.mcp_snapshot.generation == first + 2
+
+
+def test_a_script_publishes_once(tmp_path: Path) -> None:
+    script = tmp_path / "script.txt"
+    script.write_text("# a comment\nload\n\nunload\n", encoding="utf-8")
+    app = RebuildApp()
+    app.mcp_start()
+    first = app.mcp_snapshot.generation
+    app.onecmd_plus_hooks(f"run_script {su.quote(str(script))}")
+    assert app.mcp_snapshot.generation == first + 1
+    assert "extra" not in _listed(app)
+    assert app._mcp_depth == 0
+
+
+@pytest.mark.parametrize("line", ["", 'echo "no closing quote'])
+def test_a_blank_line_and_a_syntax_error_publish_once(line: str) -> None:
+    app = RebuildApp()
+    app.mcp_start()
+    first = app.mcp_snapshot.generation
+    app.onecmd_plus_hooks(line)
+    assert (app.mcp_snapshot.generation, app._mcp_depth) == (first + 1, 0)
+
+
+@pytest.mark.parametrize("registered", ["before the mixin is set up", "after"])
+def test_a_finalization_hook_which_raises_once_does_not_freeze_the_description(registered: str) -> None:
+    calls = []
+
+    def hook(data: cmd2.plugin.CommandFinalizationData) -> cmd2.plugin.CommandFinalizationData:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("once")
+        return data
+
+    class RegistersEarly(cmd2.Cmd):
+        """Below the mixin in the bases, so its __init__ has finished before the mixin's has."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            if registered == "before the mixin is set up":
+                self.register_cmdfinalization_hook(hook)
+
+    class HookApp(ex.McpServerMixin, RegistersEarly):
+        def __init__(self) -> None:
+            super().__init__(mcp_port=None, allow_cli_args=False)
+            self.extra = ExtraCommands()
+
+        def do_load(self, _: cmd2.Statement) -> None:
+            self.register_command_set(self.extra)
+
+    app = HookApp()
+    if registered == "after":
+        app.register_cmdfinalization_hook(hook)
+    app.mcp_start()
+    app.onecmd_plus_hooks("help")  # the hook raises; cmd2 reports it and carries on
+    assert app._mcp_depth == 0
+    app.onecmd_plus_hooks("load")
+    assert "extra" in _listed(app)
+
+
+def test_a_command_which_raises_out_still_publishes() -> None:
+    app = RebuildApp()
+    app.mcp_start()
+    first = app.mcp_snapshot.generation
+    with pytest.raises(RuntimeError, match="out of the command"):
+        app.onecmd_plus_hooks("fail")
+    assert (app.mcp_snapshot.generation, app._mcp_depth) == (first + 1, 0)
+
+
+def test_arguments_are_passed_through_unchanged() -> None:
+    app = RebuildApp()
+    before = len(app.history)
+    assert app.onecmd_plus_hooks("help", add_to_history=False, py_bridge_call=True) is False
+    assert len(app.history) == before
+
+
+@pytest.mark.parametrize("moment", ["mcp_start", "pre_prompt", "the end of a command"])
+def test_every_rebuild_is_protected_from_ctrl_c(moment: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = RebuildApp()
+    protected = []
+    build = app._mcp_build
+    monkeypatch.setattr(app, "_mcp_build", lambda: (protected.append(bool(app.sigint_protection)), build())[1])
+    if moment == "mcp_start":
+        app.mcp_start()
+    elif moment == "pre_prompt":
+        app.pre_prompt()
+    else:
+        app.onecmd_plus_hooks("help")
+    assert protected == [True]
+    assert not app.sigint_protection
+
+
+def test_ctrl_c_before_cmd2_has_its_handler_leaves_the_loop_and_still_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = RebuildApp()
+    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        app.cmdloop()
+    assert (app.starts, app.stops, app._mcp_in_cmdloop) == (1, 1, False)
+
+
+def test_a_build_which_fails_keeps_the_previous_snapshot_and_is_reported_once(monkeypatch, capsys) -> None:
+    app = RebuildApp()
+    app.mcp_start()
+    previous = app.mcp_snapshot
+    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    for _ in range(3):
+        app.onecmd_plus_hooks("help")
+    assert app.mcp_snapshot is previous
+    assert capsys.readouterr().err.count("a defect") == 1
+
+
+def test_a_build_failure_is_kept_until_a_build_succeeds_and_is_reported_again_if_it_returns(monkeypatch, capsys) -> None:
+    app = RebuildApp()
+    app.mcp_start()
+    good = app.mcp_snapshot
+    assert app.mcp_build_error is None
+    build = app._mcp_build
+    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    app.onecmd_plus_hooks("help")
+    assert app.mcp_snapshot is good  # the last good one is still served
+    assert "a defect" in app.mcp_build_error  # and the mixin knows that it is stale
+    monkeypatch.setattr(app, "_mcp_build", build)
+    app.onecmd_plus_hooks("help")
+    assert app.mcp_build_error is None
+    assert app.mcp_snapshot.generation == good.generation + 1
+    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    app.onecmd_plus_hooks("help")
+    assert capsys.readouterr().err.count("a defect") == 2  # once for each time it began to fail
+
+
+def test_a_first_build_which_fails_publishes_an_empty_snapshot_with_the_error(monkeypatch) -> None:
+    app = RebuildApp()
+    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    app.mcp_start()
+    assert app.mcp_snapshot.commands == ()
+    assert "a defect" in app.mcp_snapshot.error
+
+
+def test_a_command_which_cannot_be_described_is_reported_once(capsys) -> None:
+    class BrokenApp(RebuildApp):
+        @cmd2.with_argparser(_raises_boom)  # the parser factory of Task 4 which raises RuntimeError("boom")
+        def do_broken(self, _: argparse.Namespace) -> None:
+            """A command whose parser cannot be built."""
+
+    app = BrokenApp()
+    app.mcp_start()
+    for _ in range(3):
+        app.onecmd_plus_hooks("help")
+    assert capsys.readouterr().err.count("boom") == 1
+
+
+def test_the_mixin_leaves_out_the_commands_it_is_told_to() -> None:
+    app = RebuildApp(mcp_leave_out=["shell"])
+    app.mcp_start()
+    app.onecmd_plus_hooks("load")
+    assert "shell" not in _listed(app)
+    assert "extra" in _listed(app)
+
+
+class PromptApp(RebuildApp):
+    """Records what is published each time cmd2 is about to prompt."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.at_prompts: list[tuple[int, int, frozenset[str]]] = []  # depth, generation, names
+
+    def pre_prompt(self) -> None:
+        super().pre_prompt()
+        self.at_prompts.append((self._mcp_depth, self.mcp_snapshot.generation, frozenset(_listed(self))))
+
+
+class LoopApp(PromptApp):
+    """Records what each outermost command left published, and has commands which run other commands."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.at_ends: list[tuple[str, int, frozenset[str]]] = []  # line, generation, names
+        self.seen: dict[str, Any] = {}  # what the commands below saw while they ran
+
+    def onecmd_plus_hooks(self, line: str, *args: Any, **kwargs: Any) -> bool:
+        try:
+            return super().onecmd_plus_hooks(line, *args, **kwargs)
+        finally:
+            if self._mcp_depth == 0:
+                self.at_ends.append((line, self.mcp_snapshot.generation, frozenset(_listed(self))))
+
+    def do_outer(self, _: cmd2.Statement) -> None:
+        """Enable gated, run a multiline command which needs a second line, and disable gated again."""
+        self.seen["outer began"] = (len(self.at_prompts), self.mcp_snapshot.generation)
+        self.enable_command("gated")
+        self.onecmd_plus_hooks("multi one")
+        self.disable_command("gated", "not now")
+        self.seen["outer ended"] = len(self.at_prompts)
+
+    def do_inner(self, _: cmd2.Statement) -> None:
+        """Run a command loop inside this command."""
+        self.cmdloop()
+        self.seen["inner loop returned"] = (self._mcp_in_cmdloop, frozenset(_listed(self)))
+
+
+class PreloopApp(LoopApp):
+    """Disables help in preloop(): after the first description is built, and before the first prompt."""
+
+    def preloop(self) -> None:
+        super().preloop()
+        self.disable_command("help", "not now")
+
+
+class ChangesHelpBeforeSuper(PromptApp):
+    """Disables help before its first prompt and enables it before its second, each before super().pre_prompt()."""
+
+    def pre_prompt(self) -> None:
+        if len(self.at_prompts) == 0:
+            self.disable_command("help", "not now")
+        elif len(self.at_prompts) == 1:
+            self.enable_command("help")
+        super().pre_prompt()
+
+
+# The same condition and reason as tests/test_cmd2.py::test_pre_prompt_running_loop.
+needs_a_pipe_prompt = pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="Don't have a real Windows console with how we are currently running tests in GitHub Actions",
+)
+
+
+@contextlib.contextmanager
+def piped(app: cmd2.Cmd) -> Iterator[PipeInput]:
+    """Give the application a prompt session on a pipe, as tests/test_cmd2.py::test_pre_prompt_running_loop does."""
+    with create_pipe_input() as pipe_input:
+        app.main_session = PromptSession(
+            input=pipe_input,
+            output=DummyOutput(),
+            history=app.main_session.history,
+            completer=app.main_session.completer,
+        )
+        yield pipe_input
+
+
+def type_lines(pipe_input: PipeInput, *lines: str) -> None:
+    """Type the lines, then end the input: a test which goes wrong then ends, instead of waiting for more."""
+    pipe_input.send_text("".join(f"{line}\n" for line in lines))
+    pipe_input.close()
+
+
+@pytest.fixture
+def signal_handlers_restored() -> Iterator[None]:
+    """Put back the handlers which cmd2's cmdloop() installs, and does not restore when an exception leaves it."""
+    signums = [signal.SIGINT] if sys.platform.startswith("win") else [signal.SIGINT, signal.SIGHUP, signal.SIGTERM]
+    saved = {signum: signal.getsignal(signum) for signum in signums}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
+
+
+def test_pre_prompt_publishes_at_the_top_level() -> None:
+    app = RebuildApp()
+    app.mcp_start()
+    before = app.mcp_snapshot.generation
+    assert app._mcp_depth == 0
+    app.pre_prompt()
+    assert app.mcp_snapshot.generation == before + 1
+
+
+def test_pre_prompt_publishes_nothing_while_a_command_is_in_progress() -> None:
+    class PromptsInside(PromptApp):
+        def do_prompt_inside(self, _: cmd2.Statement) -> None:
+            self.enable_command("gated")
+            self.pre_prompt()
+
+    app = PromptsInside()
+    app.mcp_start()
+    before = app.mcp_snapshot.generation
+    app.onecmd_plus_hooks("prompt_inside")
+    [(depth, generation, names)] = app.at_prompts
+    assert (depth, generation) == (1, before)
+    assert "gated" not in names
+    assert app.mcp_snapshot.generation == before + 1
+    assert "gated" in _listed(app)
+
+
+@needs_a_pipe_prompt
+def test_preloop_which_disables_a_command_is_seen_at_the_first_prompt() -> None:
+    app = PreloopApp()
+    with piped(app) as pipe_input:
+        type_lines(pipe_input, "quit")
+        app.cmdloop()
+    depth, _, names = app.at_prompts[0]
+    assert "help" not in names
+    assert depth == 0
+
+
+@needs_a_pipe_prompt
+def test_pre_prompt_override_which_changes_commands_before_super() -> None:
+    app = ChangesHelpBeforeSuper()
+    with piped(app) as pipe_input:
+        type_lines(pipe_input, "help", "quit")
+        app.cmdloop()
+    assert "help" not in app.at_prompts[0][2]
+    assert "help" in app.at_prompts[1][2]
+
+
+def test_pre_prompt_override_before_super_called_directly() -> None:
+    app = ChangesHelpBeforeSuper()
+    app.mcp_start()
+    app.pre_prompt()
+    app.pre_prompt()
+    assert "help" not in app.at_prompts[0][2]
+    assert "help" in app.at_prompts[1][2]
+
+
+def test_pre_prompt_override_which_changes_commands_after_super_is_too_late() -> None:
+    class ChangesHelpAfterSuper(RebuildApp):
+        def pre_prompt(self) -> None:
+            super().pre_prompt()
+            self.disable_command("help", "not now")
+
+    app = ChangesHelpAfterSuper()
+    app.mcp_start()
+    app.pre_prompt()
+    assert "help" in _listed(app)  # the rebuild came before the change
+    app.onecmd_plus_hooks("")
+    assert "help" not in _listed(app)
+
+
+@needs_a_pipe_prompt
+def test_nothing_is_published_at_a_continuation_prompt() -> None:
+    app = LoopApp()
+    with piped(app) as pipe_input:
+        type_lines(pipe_input, "outer", "two;", "quit")
+        app.cmdloop()
+    began, before = app.seen["outer began"]
+    ended = app.seen["outer ended"]
+    during = app.at_prompts[began:ended]
+    assert len(during) == 1  # the continuation prompt of "multi one", run by outer
+    assert all(depth > 0 and generation == before for depth, generation, _ in during)
+    [(_, at_end, listed_at_end)] = [entry for entry in app.at_ends if entry[0] == "outer"]
+    assert "gated" not in listed_at_end
+    assert not any("gated" in names for _, _, names in app.at_prompts)
+    assert app.at_prompts[began - 1][:2] == (0, before)  # the top-level prompt before outer published this one,
+    assert before == 2  # which raised mcp_start's generation 1,
+    assert app.at_prompts[ended][:2] == (0, at_end + 1)  # and the one after outer raised outer's
+
+
+@needs_a_pipe_prompt
+def test_a_multiline_command_at_the_top_level_publishes_at_its_end() -> None:
+    app = LoopApp()
+    with piped(app) as pipe_input:
+        type_lines(pipe_input, "multi one", "two", "three;", "quit")
+        app.cmdloop()
+    before, first_continuation, second_continuation, after = app.at_prompts
+    assert before[:2] == (0, 2)  # one rise at the prompt before it, above mcp_start's generation 1
+    generation = before[1]
+    assert first_continuation[:2] == second_continuation[:2] == (1, generation)  # none at its two continuation prompts
+    assert app.at_ends[0][:2] == ("multi one", generation + 1)  # one when it ends
+    assert after[:2] == (0, generation + 2)
+
+
+def test_preloop_which_disables_a_command_is_seen_when_input_is_not_a_terminal() -> None:
+    app = PreloopApp(stdin=io.StringIO("help -v\nquit\n"))
+    app.cmdloop()
+    assert app.at_prompts == []  # pre_prompt() was never called
+    line, _, names = app.at_ends[0]
+    assert line == "help -v"
+    assert "help" not in names
+
+
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_an_exception_which_escapes_the_loop_still_stops_once() -> None:
+    class FailsInPreloop(RebuildApp):
+        def preloop(self) -> None:
+            raise RuntimeError("in preloop")
+
+    app = FailsInPreloop()
+    with pytest.raises(RuntimeError, match="in preloop"):
+        app.cmdloop()
+    assert (app.starts, app.stops) == (1, 1)
+    assert app._mcp_in_cmdloop is False
+    app.mcp_stop()  # again: nothing is raised
+    RebuildApp().mcp_stop()  # with no start: nothing is raised
+
+
+def test_only_the_outermost_cmdloop_starts_and_stops() -> None:
+    app = LoopApp(stdin=io.StringIO("inner\nload\nquit\nquit\n"))
+    app.cmdloop()
+    assert (app.starts, app.stops) == (1, 1)
+    in_cmdloop, listed_then = app.seen["inner loop returned"]
+    assert in_cmdloop is True
+    assert "extra" not in listed_then  # nothing is published while inner is in progress
+    line, _, names = app.at_ends[0]
+    assert line == "inner"
+    assert "extra" in names
+
+
+def test_cmdloop_twice_starts_and_stops_twice() -> None:
+    app = RebuildApp(stdin=io.StringIO("quit\nquit\n"))
+    app.cmdloop()
+    app.cmdloop()
+    assert (app.starts, app.stops) == (2, 2)
+
+
+def test_a_reader_always_sees_a_whole_snapshot() -> None:  # Review Focus 4
+    app = RebuildApp()
+    app.mcp_start()
+    loaded = {app.mcp_snapshot.generation: False}  # each generation, and whether it followed a load
+    seen: set[tuple[int, bool]] = set()  # each generation the reader saw, and whether extra was listed
+    done = threading.Event()
+
+    def read() -> None:
+        # The wait lets go of the GIL. A reader which never did would slow each build down many times over.
+        while not done.wait(0.0005):
+            answer = ex.answer_list_commands(app.mcp_snapshot)
+            names = {command.name for category in answer.categories for command in category.commands}
+            seen.add((answer.generation, "extra" in names))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        reading = executor.submit(read)
+        try:
+            for _ in range(100):
+                for line in ("load", "unload"):
+                    app.onecmd_plus_hooks(line)
+                    loaded[app.mcp_snapshot.generation] = line == "load"
+        finally:
+            done.set()
+        reading.result()  # raises whatever the reader raised
+    assert len({generation for generation, _ in seen}) > 1  # it read while the description changed
+    assert all(listed is loaded[generation] for generation, listed in seen)
