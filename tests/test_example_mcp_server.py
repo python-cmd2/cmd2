@@ -38,7 +38,7 @@ import cmd2
 from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
 
-from .conftest import with_ansi_style
+from .conftest import run_cmd, with_ansi_style
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "mcp_server.py"
 MODULE_NAME = "cmd2_example_mcp_server"
@@ -1937,3 +1937,95 @@ def test_logging_is_as_it_was(state: str, ending: str, sdk, capfd, no_thread_exc
         for name, handler in attached.items():
             logging.getLogger(name).removeHandler(handler)
             logging.getLogger(name).setLevel(saved_levels[name])
+
+
+@pytest.fixture
+def fleet() -> Any:
+    app = ex.FleetConsole(mcp_port=None, allow_cli_args=False)
+    app.mcp_start()
+    return app
+
+
+def test_the_demonstration_is_described_without_an_error(fleet) -> None:
+    snapshot = fleet.mcp_snapshot
+    assert snapshot.error is None
+    assert [command.name for command in snapshot.commands if command.error] == []
+    assert_plain(snapshot)
+
+
+def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
+    found = fleet.mcp_snapshot.descriptions
+    categories = {command.category for command in fleet.mcp_snapshot.commands}
+    assert {"Servers", "Deployments", "Plugins", "MCP"} <= categories
+    assert {"server list", "server add", "server tag add"} <= set(found)
+    deploy = {argument.name: argument for argument in found["deploy"].arguments}
+    assert deploy["version"].required is True
+    assert deploy["env"].choices == ("dev", "staging", "prod")
+    assert deploy["env"].default == "dev"
+    assert deploy["dry_run"].max_values == 0
+    lines = next(argument for argument in found["logs"].arguments if argument.name == "lines")
+    assert (lines.type, lines.flags) == ("int", ("-n", "--lines"))
+    assert found["logs"].exclusive_groups == (ex.ExclusiveGroup(arguments=("follow", "since"), required=False),)
+    restart = found["restart"].arguments[0]
+    assert (restart.min_values, restart.max_values) == (1, 3)
+    assert any(argument.dynamic_choices for description in found.values() for argument in description.arguments)
+    assert [argument.name for argument in found["scale"].arguments] == ["service", "replicas"]
+    assert found["note"].has_parser is False
+    assert found["status"].has_parser is False
+    assert "mcp status" in found
+
+
+def test_the_demonstration_loads_and_unloads_a_command_set(fleet) -> None:
+    before = {command.name for command in fleet.mcp_snapshot.commands}
+    fleet.onecmd_plus_hooks("plugin load backups")
+    loaded = {command.name for command in fleet.mcp_snapshot.commands}
+    assert loaded > before
+    fleet.onecmd_plus_hooks("plugin unload backups")
+    assert {command.name for command in fleet.mcp_snapshot.commands} == before
+
+
+def test_the_demonstration_disables_and_enables_a_category(fleet) -> None:
+    fleet.onecmd_plus_hooks("maintenance on")
+    assert "deploy" not in {command.name for command in fleet.mcp_snapshot.commands}
+    fleet.onecmd_plus_hooks("maintenance off")
+    assert "deploy" in {command.name for command in fleet.mcp_snapshot.commands}
+
+
+def test_mcp_status_prints_the_status_lines(fleet) -> None:
+    expected = fleet.mcp_status()  # before: the command sees this description, and its end publishes the next
+    generation = fleet.mcp_snapshot.generation
+    out, _ = run_cmd(fleet, "mcp status")
+    # A log record kept from an earlier test in this process is shown too, and it may be several lines: compare as lines.
+    assert out == "\n".join(expected).splitlines()
+    assert out[0].startswith("No MCP server")
+    assert fleet.mcp_snapshot.generation == generation + 1
+
+
+def test_main_without_the_sdk_says_how_to_install_it() -> None:
+    done = run_without_sdk("raise SystemExit(ex.main([]))\n")
+    assert done.returncode not in (0, 2)
+    assert "uv run --group examples examples/mcp_server.py" in done.stderr
+    assert len(done.stderr.strip().splitlines()) == 1
+
+
+def test_main_no_mcp_runs_without_a_server(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("quit\n"))
+    assert ex.main(["--no-mcp"]) == 0
+    assert "No MCP server" in capsys.readouterr().out
+
+
+def test_main_no_mcp_runs_where_the_sdk_is_missing() -> None:
+    done = run_without_sdk("import io\nsys.stdin = io.StringIO('quit\\n')\nraise SystemExit(ex.main(['--no-mcp']))\n")
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+def test_main_serves_on_the_port_it_is_given(sdk, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("quit\n"))
+    assert ex.main(["--mcp-port", "0"]) == 0
+    assert "MCP server: http://127.0.0.1:" in capsys.readouterr().out
+
+
+def test_main_refuses_a_port_which_is_not_a_number() -> None:
+    with pytest.raises(SystemExit) as stopped:
+        ex.main(["--mcp-port", "x"])
+    assert stopped.value.code == 2
