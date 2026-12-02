@@ -21,19 +21,25 @@ not localhost: the server listens on the IPv4 address only. The switches are::
     --no-mcp           run without a server, and without the SDK
 
 At the prompt, "mcp status" says whether there is a server, and how recent its description is. A client which is
-connected can call three tools: list_commands, describe_command and list_shortcuts_aliases_macros. The MCP Inspector can
-list them:
+connected can call three tools: list_commands, describe_command and list_shortcuts_aliases_macros. To connect Claude
+Code to the server, and check that it is connected::
 
-    npx @modelcontextprotocol/inspector --cli --transport http --server-url http://127.0.0.1:8765/mcp --method tools/list
+    claude mcp add --transport http fleet http://127.0.0.1:8765/mcp
+    claude mcp list
 
-Things to try with an assistant which is connected, and the command line each should lead to:
+The MCP Inspector can list the tools. Its version 2 takes the server's address as an argument::
 
-    "Deploy version 2.1.0 of the api service to staging without changing anything."
+    npx @modelcontextprotocol/inspector@latest --cli http://127.0.0.1:8765/mcp --method tools/list
+
+Things to try with an assistant which is connected, and the command lines each should lead to::
+
+    "Deploy version 2.1.0 of the api service to staging, without changing anything."
         deploy api --version 2.1.0 --env staging --dry-run
     "Add the tags web and eu to the server web-2."
         server tag add web-2 web eu
-    "After I load the backups plugin, back up the site service."
-        plugin load backups, then: backup site
+    "Back up the site service." The backup command exists only once its plugin is loaded:
+        plugin load backups
+        backup site
 
 The page which documents the example: https://cmd2.readthedocs.io/en/latest/examples/mcp_server/
 """
