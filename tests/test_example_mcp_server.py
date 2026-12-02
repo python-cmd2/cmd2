@@ -142,6 +142,11 @@ def test_argument_default_is_a_copy_which_later_changes_do_not_reach() -> None:
     assert_plain(argument)
 
 
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan"), {"limits": [float("inf")]}])
+def test_argument_nonfinite_default_uses_plain_repr(value: Any) -> None:
+    assert _argument("--limit", default=value).default == repr(value)
+
+
 def test_argument_choices_are_strings() -> None:
     assert _argument("--env", choices=["dev", "staging", "prod"]).choices == ("dev", "staging", "prod")
     assert _argument("--count", type=int, choices=[1, 2]).choices == ("1", "2")
@@ -1205,6 +1210,25 @@ def run_without_sdk(body: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "-c", preamble + body], capture_output=True, text=True, timeout=60, check=False)
 
 
+def run_with_the_example(body: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run code in a fresh interpreter, with the example loaded as ``ex`` before the code runs, and args in sys.argv[1:].
+
+    For a test which delivers a real SIGINT: in a process of its own, pytest's handling of Ctrl-C is never involved, and
+    a handler left behind cannot reach another test.
+    """
+    preamble = (
+        "import importlib.util, json, logging, signal, sys, threading\n"
+        "import cmd2\n"
+        f"spec = importlib.util.spec_from_file_location('ex', {str(EXAMPLE)!r})\n"
+        "ex = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['ex'] = ex\n"
+        "spec.loader.exec_module(ex)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", preamble + body, *args], capture_output=True, text=True, timeout=60, check=False
+    )
+
+
 def can_bind(port: int) -> bool:
     """Whether the port can be bound again at once, the way the example binds it."""
     try:
@@ -1275,6 +1299,26 @@ def test_tools_return_what_the_snapshot_holds(serving) -> None:
     assert described["structured"] == as_json(ex.answer_describe_command(serving.mcp_snapshot, "help"))
     tables = ask(serving.mcp_url, "list_shortcuts_aliases_macros")
     assert tables["structured"] == as_json(ex.answer_tables(serving.mcp_snapshot))
+
+
+def test_describe_command_preserves_a_nonfinite_default_over_mcp(sdk) -> None:
+    class LimitApp(RebuildApp):
+        limit_parser = cmd2.Cmd2ArgumentParser()
+        limit_parser.add_argument("--limit", type=float, default=float("inf"))
+
+        @cmd2.with_argparser(limit_parser)
+        def do_budget(self, args: argparse.Namespace) -> None:
+            """Show the limit."""
+
+    app = LimitApp(mcp_port=0)
+    try:
+        app.mcp_start()
+        result = ask(app.mcp_url, "describe_command", {"command": "budget"})
+        assert result["is_error"] is False
+        [argument] = result["structured"]["description"]["arguments"]
+        assert (argument["name"], argument["default"]) == ("limit", "inf")
+    finally:
+        app.mcp_stop()
 
 
 def test_describing_an_unknown_command_is_a_tool_error_which_names_what_exists(serving) -> None:
@@ -1382,6 +1426,7 @@ def test_a_replacement_binds_at_once_while_a_client_is_still_connected(sdk) -> N
 @pytest.mark.parametrize("port", [70000, -1])
 def test_a_port_which_is_not_a_port_is_a_warning(port: int, sdk, capsys) -> None:  # Review Focus 2
     before = logging_state()
+    handler = signal.getsignal(signal.SIGINT)
     app = RebuildApp(mcp_port=port)
     app.mcp_start()
     assert app.mcp_url is None
@@ -1389,6 +1434,7 @@ def test_a_port_which_is_not_a_port_is_a_warning(port: int, sdk, capsys) -> None
     assert err.count("MCP server not started") == 1
     assert f"port {port}:" in err
     assert logging_state() == before
+    assert signal.getsignal(signal.SIGINT) is handler  # the bind raised while Ctrl-C was held off: put back all the same
 
 
 def test_without_the_sdk_the_application_warns_and_carries_on() -> None:
@@ -1433,6 +1479,7 @@ def test_a_start_which_fails_part_of_the_way_is_undone(step: str, sdk, capsys, m
 
     part_way = RuntimeError("part way")
     before = logging_state()
+    handler = signal.getsignal(signal.SIGINT)
     app = RebuildApp(mcp_port=0)
     if step == "_mcp_asgi_app()":
         monkeypatch.setattr(app, "_mcp_asgi_app", mock.Mock(side_effect=part_way))
@@ -1461,15 +1508,19 @@ def test_a_start_which_fails_part_of_the_way_is_undone(step: str, sdk, capsys, m
     assert status[0].startswith("No MCP server")
     assert "part way" in status[0]
     assert run.worker is None
+    assert signal.getsignal(signal.SIGINT) is handler  # Thread.start() raised while Ctrl-C was held off: put back all the same
 
 
 def test_ctrl_c_part_of_the_way_through_a_start_is_undone_by_the_loop(sdk, monkeypatch) -> None:
     before = logging_state()
     app = RebuildApp(mcp_port=0)
     monkeypatch.setattr(app, "_mcp_asgi_app", mock.Mock(side_effect=KeyboardInterrupt))
+    releases = mock.Mock(wraps=ex._shared_logging.release)
+    monkeypatch.setattr(ex._shared_logging, "release", releases)
     with pytest.raises(KeyboardInterrupt):
         app.cmdloop()
-    assert app.stops == 1
+    assert app.stops == 2  # the start undid what it got done, and then the loop's stop found nothing left to do
+    releases.assert_called_once()  # so the hold on the logging was let go of once
     assert app._mcp_run.port != 0  # the socket was bound before the interrupt
     assert can_bind(app._mcp_run.port)
     assert ex._shared_logging.holds == 0
@@ -1539,43 +1590,82 @@ def test_a_start_while_serving_makes_no_new_run_binds_nothing_and_warns_of_nothi
     assert capfd.readouterr() == ("", "")
 
 
-def test_a_start_first_undoes_a_run_which_is_neither_serving_nor_stopped(sdk) -> None:
+def test_ctrl_c_part_of_the_way_through_a_direct_start_is_undone_by_the_start(sdk) -> None:
     before = logging_state()
     app = RebuildApp(mcp_port=0)
-    with mock.patch.object(app, "_mcp_asgi_app", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
-        app.mcp_start()  # called directly, so no cmdloop() is there to undo what it got done
-    interrupted = app._mcp_run
-    assert interrupted.port != 0  # it had bound its socket and taken a hold on the logging
-    app.mcp_start()
     try:
-        assert app.mcp_url is not None, app.mcp_status()
-        assert app._mcp_run is not interrupted
+        with mock.patch.object(app, "_mcp_asgi_app", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+            app.mcp_start()  # called directly, so no cmdloop() is there to undo what it got done
+        interrupted = app._mcp_run
+        assert app.stops == 1  # the start's own
+        assert interrupted.port != 0  # it had bound its socket and taken a hold on the logging
         assert interrupted.stop_requested
         assert can_bind(interrupted.port)
+        assert ex._shared_logging.holds == 0
+        assert logging_state() == before
+        assert app.mcp_status()[0] == "No MCP server: it was stopped"
+        app.mcp_start()
+        assert app.mcp_url is not None, app.mcp_status()
+        assert app._mcp_run is not interrupted
         assert ex._shared_logging.holds == 1  # the new run's alone
     finally:
-        app.mcp_stop()
+        app.mcp_stop()  # whichever run is the last, even when an assertion above failed
     assert logging_state() == before
 
 
-def test_status_says_a_run_ended_by_itself_only_once_its_worker_has_ended(sdk) -> None:
+def hold_the_worker_as_it_lets_go_of_the_logging(run: Any, entered: threading.Event, release: threading.Event) -> None:
+    """Make the run's worker wait as it enters release_logging(): it has recorded how it ended, and still holds the logging.
+
+    It waits until release is set, or 30 seconds. The test sets it in a finally.
+    """
+    let_go = run.release_logging
+
+    def held() -> None:
+        if threading.current_thread() is run.worker:
+            entered.set()
+            release.wait(30)
+        let_go()
+
+    run.release_logging = held
+
+
+def test_status_says_a_run_ended_by_itself_once_its_worker_has_recorded_how(sdk) -> None:
+    entered, release = threading.Event(), threading.Event()
     app = RebuildApp(mcp_port=0)
-    with mock.patch.object(app, "_mcp_asgi_app", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
-        app.mcp_start()
-    try:
-        assert app._mcp_run.worker is None
-        assert app.mcp_status()[0] == "No MCP server: it has not been started"
-    finally:
-        app.mcp_stop()
     app.mcp_start()
+    run = app._mcp_run
     try:
-        run = app._mcp_run
+        hold_the_worker_as_it_lets_go_of_the_logging(run, entered, release)
+        assert app.mcp_status()[0] == f"Serving {run.url}"
         run.server.should_exit = True  # as if the server had ended for a reason of its own
-        run.worker.join(timeout=30)
-        assert not run.worker.is_alive()
+        assert entered.wait(30)
+        assert run.worker.is_alive()  # it has not let go of the logging yet,
+        assert run.server.started  # and uvicorn still says it started,
+        assert (run.stop_requested, run.outcome) == (False, "stopped")  # but it has recorded how it ended
+        assert app.mcp_url is None
         assert app.mcp_status()[0] == "No MCP server: it ended by itself (stopped)"
     finally:
+        release.set()
         app.mcp_stop()
+        if run.worker is not None:
+            run.worker.join(timeout=30)
+    assert not run.worker.is_alive()
+
+
+def test_status_prefers_a_problem_then_a_failure_then_a_stop_then_how_the_worker_ended() -> None:
+    assert RebuildApp(mcp_port=None).mcp_status()[0] == "No MCP server: --no-mcp was given"
+    app = RebuildApp(mcp_port=0)
+    assert app.mcp_status()[0] == "No MCP server: it has not been started"
+    run = app._mcp_run = ex._Run(0)  # a run with no worker, whose fields are set here as its threads would set them
+    assert app.mcp_status()[0] == "No MCP server: it has not been started"  # nothing recorded: not "ended by itself"
+    run.outcome = "stopped"
+    assert app.mcp_status()[0] == "No MCP server: it ended by itself (stopped)"
+    run.stop_requested = True
+    assert app.mcp_status()[0] == "No MCP server: it was stopped"
+    run.outcome, run.detail = "failed", "RuntimeError: a defect"
+    assert app.mcp_status()[0] == "No MCP server: it failed (RuntimeError: a defect)"
+    run.problem = "MCP server not started on port 0: the reason. Continuing without it."
+    assert app.mcp_status()[0] == f"No MCP server: {run.problem}"
 
 
 def test_status_shows_a_library_record_whose_arguments_do_not_fit_its_format() -> None:
@@ -1937,6 +2027,440 @@ def test_logging_is_as_it_was(state: str, ending: str, sdk, capfd, no_thread_exc
         for name, handler in attached.items():
             logging.getLogger(name).removeHandler(handler)
             logging.getLogger(name).setLevel(saved_levels[name])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Which comes first: Ctrl-C or what a start takes; a worker's outcome or the end of the main thread's wait for it. Each
+# test establishes the order with threading.Event waits, each of them bounded, and lets every gate go in a finally.
+# ---------------------------------------------------------------------------------------------------------------------
+
+# The start of a run_with_the_example() program which delivers a real SIGINT. Its application's server startup is held
+# until the program sets hold, past both of the main thread's waits, as StartsTooSlowly's is.
+HELD_IN_A_SUBPROCESS = """
+import asyncio, contextlib, io, socket
+
+hold = threading.Event()
+
+
+class App(ex.McpServerMixin, cmd2.Cmd):
+    MCP_START_TIMEOUT = 0.3
+    MCP_STOP_TIMEOUT = 0.3
+
+    def _mcp_asgi_app(self):
+        app = super()._mcp_asgi_app()
+        inner = app.router.lifespan_context
+
+        @contextlib.asynccontextmanager
+        async def lifespan(starlette):
+            await asyncio.to_thread(hold.wait, 30)
+            async with inner(starlette):
+                yield
+
+        app.router.lifespan_context = lifespan
+        return app
+
+
+def logging_state():
+    loggers = [logging.getLogger(name) for name in ("", "uvicorn", "mcp")]
+    return [(list(logger.handlers), logger.level, logger.propagate) for logger in loggers]
+
+
+def can_bind(port):
+    try:
+        socket.create_server(("127.0.0.1", port)).close()
+    except OSError:
+        return False
+    return True
+
+
+before, handler = logging_state(), signal.getsignal(signal.SIGINT)
+"""
+
+# Ctrl-C as the worker is launched: the real Thread.start(), then SIGINT on the main thread before start() returns.
+# sys.argv[1] names the method which starts: cmdloop or mcp_start.
+INTERRUPTED_AT_LAUNCH = """
+launched = []
+start = threading.Thread.start
+
+
+def start_then_interrupt(thread):
+    start(thread)
+    if thread.name.startswith("mcp-server-"):
+        launched.append(thread)
+        signal.raise_signal(signal.SIGINT)
+
+
+threading.Thread.start = start_then_interrupt
+app = App(mcp_port=0, allow_cli_args=False, stdin=io.StringIO("quit\\n"))
+try:
+    getattr(app, sys.argv[1])()
+except KeyboardInterrupt:
+    interrupted = True
+else:
+    interrupted = False
+finally:
+    threading.Thread.start = start
+run = app._mcp_run
+found = {
+    "interrupted": interrupted,
+    "handler restored": signal.getsignal(signal.SIGINT) is handler,
+    "launched": len(launched),
+    "the run's worker": run.worker is launched[0] if launched else None,
+    "alive": launched[0].is_alive() if launched else None,
+    "port bound": run.port != 0,
+    "can bind": can_bind(run.port),
+    "holds": ex._shared_logging.holds,
+    "propagating": [name for name in ex.LIBRARY_LOGGERS if logging.getLogger(name).propagate],
+    "stop requested, abandoned, outcome": [run.stop_requested, run.abandoned, run.outcome],
+}
+hold.set()
+for thread in launched:
+    thread.join(30)
+found["ended"] = not any(thread.is_alive() for thread in launched)
+found["outcome"] = run.outcome
+found["logging as it was"] = logging_state() == before
+print(json.dumps(found))
+"""
+
+# Ctrl-C just after the start has taken the logging, or bound its socket: sys.argv[1] says which.
+INTERRUPTED_AS_IT_TAKES = """
+take, create_server = ex._shared_logging.take, socket.create_server
+
+
+def take_then_interrupt():
+    take()
+    signal.raise_signal(signal.SIGINT)
+
+
+def bind_then_interrupt(*args, **kwargs):
+    sock = create_server(*args, **kwargs)
+    signal.raise_signal(signal.SIGINT)
+    return sock
+
+
+if sys.argv[1] == "taking the logging":
+    ex._shared_logging.take = take_then_interrupt
+else:
+    socket.create_server = bind_then_interrupt
+app = App(mcp_port=0, allow_cli_args=False)
+try:
+    app.mcp_start()
+except KeyboardInterrupt:
+    interrupted = True
+else:
+    interrupted = False
+finally:
+    ex._shared_logging.take, socket.create_server = take, create_server
+run = app._mcp_run
+found = {
+    "interrupted": interrupted,
+    "handler restored": signal.getsignal(signal.SIGINT) is handler,
+    "holds": ex._shared_logging.holds,
+    "logging as it was": logging_state() == before,
+    "socket": None if run.sock is None else run.sock.fileno(),
+    "can bind": can_bind(run.port) if run.port != 0 else None,
+    "worker": run.worker is not None,
+}
+hold.set()
+if run.worker is not None:
+    run.worker.join(30)
+print(json.dumps(found))
+"""
+
+
+@pytest.mark.parametrize("starts", ["cmdloop", "mcp_start"])
+def test_ctrl_c_at_launch_is_delivered_once_the_run_has_its_worker(starts: str, sdk) -> None:
+    done = run_with_the_example(HELD_IN_A_SUBPROCESS + INTERRUPTED_AT_LAUNCH, starts)
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""  # nothing reached threading.excepthook, and the libraries' records reached no handler
+    assert json.loads(done.stdout) == {
+        "interrupted": True,  # the interrupt reached the caller,
+        "handler restored": True,  # and the handler it found is back,
+        "launched": 1,
+        "the run's worker": True,  # but only once the worker which was launched had been recorded in its run,
+        "alive": True,  # which, while that worker is still held,
+        "stop requested, abandoned, outcome": [True, True, None],  # has given up on it,
+        "port bound": True,
+        "can bind": True,  # has let go of the port,
+        "holds": 1,  # and has left the hold on the logging to it,
+        "propagating": [],
+        "ended": True,  # which, once released, ends,
+        "outcome": "cancelled",  # records that it was cancelled,
+        "logging as it was": True,  # and lets go of the logging.
+    }
+
+
+@pytest.mark.parametrize("moment", ["taking the logging", "binding the socket"])
+def test_ctrl_c_as_a_start_takes_what_it_owns_is_delivered_once_the_run_has_recorded_it(moment: str, sdk) -> None:
+    done = run_with_the_example(HELD_IN_A_SUBPROCESS + INTERRUPTED_AS_IT_TAKES, moment)
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+    bound = moment == "binding the socket"
+    assert json.loads(done.stdout) == {
+        "interrupted": True,
+        "handler restored": True,
+        "holds": 0,  # the run knew of its hold on the logging, so the start's cleanup let go of it
+        "logging as it was": True,
+        "socket": -1 if bound else None,  # the run knew of its socket, so the cleanup closed it
+        "can bind": True if bound else None,
+        "worker": False,
+    }
+
+
+class HoldsItsFirstShutdown(RebuildApp):
+    """The lifespan shutdown of its first server, which uvicorn begins once it has closed the listener, is held.
+
+    It is held until the test sets release. Every later server of the application shuts down as usual.
+    """
+
+    MCP_STOP_TIMEOUT = 0.3
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.shutting_down = threading.Event()  # the first server's shutdown has reached the hold
+        self.release = threading.Event()
+        self.servers = 0
+
+    def _mcp_asgi_app(self) -> Any:
+        app = super()._mcp_asgi_app()
+        self.servers += 1
+        if self.servers > 1:
+            return app
+        inner = app.router.lifespan_context
+
+        @contextlib.asynccontextmanager
+        async def lifespan(starlette: Any) -> AsyncIterator[None]:
+            async with inner(starlette):
+                yield
+            self.shutting_down.set()
+            await asyncio.to_thread(self.release.wait, 30)  # in a thread of its own, so the worker's event loop is not blocked
+
+        app.router.lifespan_context = lifespan
+        return app
+
+
+def test_abandonment_wins_and_a_restart_serves_on_the_same_port_while_the_old_worker_ends(sdk, no_thread_exceptions) -> None:
+    before = logging_state()
+    app = HoldsItsFirstShutdown(mcp_port=0)
+    app.mcp_start()
+    first = app._mcp_run
+    try:
+        assert app.mcp_url is not None, app.mcp_status()
+        app.mcp_stop()  # its wait ends while the shutdown is held, before the worker can record how it ended
+        assert app.shutting_down.wait(30)  # uvicorn has closed the listener
+        assert first.worker.is_alive()
+        assert first.server.started  # uvicorn still says it started
+        assert (first.stop_requested, first.abandoned, first.outcome) == (True, True, None)
+        assert app.mcp_url is None
+        status = app.mcp_status()
+        assert status[0] == "No MCP server: it was stopped"
+        assert f"The worker of run {first.number} was cancelled, and has not ended yet" in status
+        app.mcp_port = first.port
+        app.mcp_start()
+        second = app._mcp_run
+        assert second is not first
+        assert app.mcp_url == f"http://127.0.0.1:{first.port}/mcp", app.mcp_status()
+        assert ask(app.mcp_url, "list_commands")["is_error"] is False  # while the old worker is still alive
+        assert first.worker.is_alive()
+        app.release.set()
+        first.worker.join(timeout=30)
+        assert not first.worker.is_alive()
+        assert first.outcome == "cancelled"
+        assert ask(app.mcp_url, "list_commands")["is_error"] is False
+        assert ex._shared_logging.holds == 1  # the new run's
+        assert propagating() == []
+        app.mcp_stop()
+        assert (second.outcome, second.abandoned) == ("stopped", False)
+    finally:
+        app.release.set()
+        app.mcp_stop()
+        if first.worker is not None:
+            first.worker.join(timeout=30)
+    assert not first.worker.is_alive()
+    assert logging_state() == before
+
+
+def test_completion_wins_when_the_worker_recorded_how_it_ended_before_the_wait_ended(
+    sdk, no_thread_exceptions, monkeypatch
+) -> None:
+    before = logging_state()
+    releases = mock.Mock(wraps=ex._shared_logging.release)
+    monkeypatch.setattr(ex._shared_logging, "release", releases)
+    entered, release = threading.Event(), threading.Event()
+    app = RebuildApp(mcp_port=0)
+    app.MCP_STOP_TIMEOUT = 0.3
+    app.mcp_start()
+    run = app._mcp_run
+    worker = run.worker
+    join = worker.join
+    try:
+        hold_the_worker_as_it_lets_go_of_the_logging(run, entered, release)
+
+        def join_once_it_has_recorded(timeout: float | None = None) -> None:
+            entered.wait(30)  # the worker has recorded "stopped", and waits before it lets go of the logging
+            join(timeout)  # so this wait ends with the worker alive
+
+        worker.join = join_once_it_has_recorded
+        app.mcp_stop()
+        assert entered.is_set()
+        assert worker.is_alive()
+        assert (run.outcome, run.abandoned) == ("stopped", False)  # it recorded how it ended first: not given up on
+        assert ex._shared_logging.holds == 1  # the worker's, which it lets go of itself
+        releases.assert_not_called()
+        status = app.mcp_status()
+        assert status[0] == "No MCP server: it was stopped"
+        assert not any("was cancelled" in line for line in status)
+    finally:
+        release.set()
+        app.mcp_stop()
+        join(timeout=30)
+    assert not worker.is_alive()
+    assert (run.outcome, run.abandoned) == ("stopped", False)
+    releases.assert_called_once()
+    assert logging_state() == before
+
+
+def test_a_failure_after_readiness_is_reported_and_a_restart_serves_on_the_same_port(
+    sdk, no_thread_exceptions, monkeypatch
+) -> None:
+    import uvicorn
+
+    main_loop = uvicorn.Server.main_loop
+    entered, fail = threading.Event(), threading.Event()
+    gated: list[Any] = []
+
+    async def fails_once_released(server: Any) -> None:
+        if gated:  # every server after the first runs as usual
+            await main_loop(server)
+            return
+        gated.append(server)
+        entered.set()
+        await asyncio.to_thread(fail.wait, 30)  # in a thread of its own, so the worker's event loop is not blocked
+        raise RuntimeError("after startup")
+
+    monkeypatch.setattr(uvicorn.Server, "main_loop", fails_once_released)
+    before = logging_state()
+    app = RebuildApp(mcp_port=0)
+    app.mcp_start()
+    first = app._mcp_run
+    try:
+        assert app.mcp_url is not None, app.mcp_status()  # mcp_start() returned with the server serving
+        assert entered.wait(30)
+        assert gated == [first.server]
+        fail.set()
+        first.worker.join(timeout=30)
+        assert not first.worker.is_alive()
+        assert app.mcp_url is None
+        assert (first.outcome, first.detail, first.abandoned) == ("failed", "RuntimeError: after startup", False)
+        assert app.mcp_status()[0] == "No MCP server: it failed (RuntimeError: after startup)"
+        assert not can_bind(first.port)  # uvicorn did not shut down, so its listener is still open
+        app.mcp_port = first.port
+        app.mcp_start()
+        assert app._mcp_run is not first
+        assert first.stop_requested  # the start undid the old run first
+        assert app.mcp_url == f"http://127.0.0.1:{first.port}/mcp", app.mcp_status()
+        assert ask(app.mcp_url, "list_commands")["is_error"] is False
+        assert ex._shared_logging.holds == 1  # the new run's
+    finally:
+        fail.set()
+        app.mcp_stop()
+        if first.worker is not None:
+            first.worker.join(timeout=30)
+    assert not first.worker.is_alive()
+    assert logging_state() == before
+
+
+def test_a_server_which_returns_before_it_has_started_has_failed(sdk, capsys, monkeypatch, no_thread_exceptions) -> None:
+    import uvicorn
+
+    class ReturnsAtOnce:
+        """Stands in for uvicorn.Server: its run() returns at once, and it never starts."""
+
+        def __init__(self, config: Any) -> None:
+            self.config = config
+            self.started = False
+            self.should_exit = False
+
+        def run(self, sockets: Any = None) -> None:
+            return None
+
+    monkeypatch.setattr(uvicorn, "Server", ReturnsAtOnce)
+    app = RebuildApp(mcp_port=0)
+    try:
+        app.mcp_start()
+        run = app._mcp_run
+        run.worker.join(timeout=30)
+        assert not run.worker.is_alive()
+        assert (run.outcome, run.abandoned) == ("failed", False)
+        assert run.detail == "the server returned before it had started"
+        assert app.mcp_url is None
+        assert app.mcp_status()[0] == f"No MCP server: {run.problem}"
+        assert f"the server ended before it began serving: {run.detail}" in run.problem
+        assert can_bind(run.port)
+        assert capsys.readouterr().err == f"{run.problem}\n"
+    finally:
+        app.mcp_stop()  # the failed start stopped the run already; this matters only if it somehow did not
+
+
+class NotesTheWorkersAsking:
+    """Stands in for a run's lock, and notes when the run's worker asks for it."""
+
+    def __init__(self, run: Any) -> None:
+        self.run = run
+        self.lock = run.lock
+        self.worker_asked = threading.Event()
+
+    def __enter__(self) -> Any:
+        if threading.current_thread() is self.run.worker:
+            self.worker_asked.set()
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc_info: object) -> Any:
+        return self.lock.__exit__(*exc_info)
+
+
+def test_the_worker_records_how_it_ended_under_the_runs_lock(sdk, no_thread_exceptions) -> None:
+    app = RebuildApp(mcp_port=0)
+    app.mcp_start()
+    run = app._mcp_run
+    try:
+        lock = run.lock
+        watched = run.lock = NotesTheWorkersAsking(run)
+        with lock:  # as mcp_stop() holds it while it decides whether it has given up on the worker
+            run.server.should_exit = True
+            assert watched.worker_asked.wait(30)
+            assert run.outcome is None  # it asked for the lock before it recorded anything
+            assert run.worker.is_alive()
+        run.worker.join(timeout=30)
+        assert not run.worker.is_alive()
+        assert (run.outcome, run.detail) == ("stopped", None)
+    finally:
+        app.mcp_stop()
+        if run.worker is not None:
+            run.worker.join(timeout=30)
+
+
+def test_a_stop_waits_for_the_worker_without_holding_the_runs_lock(sdk, no_thread_exceptions) -> None:
+    app = RebuildApp(mcp_port=0)
+    app.mcp_start()
+    run = app._mcp_run
+    worker = run.worker
+    join = worker.join
+    held_while_waiting: list[bool] = []
+
+    def join_and_note(timeout: float | None = None) -> None:
+        held_while_waiting.append(run.lock._is_owned())  # by this thread, the one which waits
+        join(timeout)
+
+    try:
+        worker.join = join_and_note
+        app.mcp_stop()
+        assert held_while_waiting == [False]  # so the worker could record how it ended while it was waited for
+    finally:
+        app.mcp_stop()
+        join(timeout=30)
+    assert not worker.is_alive()
+    assert (run.outcome, run.abandoned) == ("stopped", False)
 
 
 @pytest.fixture
