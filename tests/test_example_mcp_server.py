@@ -6,13 +6,18 @@ import dataclasses
 import functools
 import importlib.util
 import io
+import json
 import logging
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
+import textwrap
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -1007,6 +1012,16 @@ def logging_state() -> dict[str, tuple[tuple[logging.Handler, ...], int, bool]]:
     }
 
 
+@pytest.fixture(autouse=True)
+def no_hold_on_the_logging_is_left() -> Iterator[None]:
+    """After each test, no run holds the logging. A hold which was left is let go first, so the next test starts clean."""
+    yield
+    left = ex._shared_logging.holds
+    for _ in range(left):
+        ex._shared_logging.release()
+    assert left == 0, f"the test left {left} hold(s) on the logging"
+
+
 def test_shared_logging_makes_its_changes_once_and_puts_them_back() -> None:
     before = logging_state()
     ex._shared_logging.take()
@@ -1083,3 +1098,425 @@ def test_shared_logging_release_is_safe_from_two_threads() -> None:
         for thread in threads:
             thread.join()
         assert logging_state() == before
+
+
+def test_shared_logging_records_are_copied_under_the_handlers_lock() -> None:
+    """A server's thread appends a record while holding the handler's lock; the copy waits for it to finish."""
+    handler = ex._shared_logging._handler
+    handler.acquire()
+    held = True
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            copying = executor.submit(ex._shared_logging.records)
+            with pytest.raises(TimeoutError):
+                copying.result(timeout=0.2)
+            handler.release()
+            held = False
+            assert isinstance(copying.result(timeout=10), list)
+    finally:
+        if held:
+            handler.release()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The server itself. These tests need the MCP SDK: "uv run --group examples pytest ...".
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sdk() -> None:
+    """Skip a test where the MCP SDK is not installed, unless this run exists to run it."""
+    if os.environ.get("CMD2_EXAMPLE_TESTS_NEED_SDK"):
+        import mcp  # noqa: F401  (a failure here fails the test: the CI job of Task 10 sets the variable)
+        import uvicorn  # noqa: F401
+
+        return
+    pytest.importorskip("mcp")
+    pytest.importorskip("uvicorn")
+
+
+CLIENT = """
+import asyncio, json, sys
+from mcp import Client
+
+
+async def main(url, tool, arguments):
+    async with Client(url) as client:
+        if not tool:
+            return [
+                {
+                    "name": found.name,
+                    "read_only": found.annotations.read_only_hint,
+                    "open_world": found.annotations.open_world_hint,
+                    "has_output_schema": bool(found.output_schema),
+                }
+                for found in (await client.list_tools()).tools
+            ]
+        result = await client.call_tool(tool, arguments)
+        return {
+            "is_error": result.is_error,
+            "structured": result.structured_content,
+            "text": [getattr(part, "text", None) for part in result.content],
+        }
+
+
+print(json.dumps(asyncio.run(main(sys.argv[1], sys.argv[2], json.loads(sys.argv[3])))))
+"""
+
+
+def ask(url: str, tool: str = "", arguments: dict[str, Any] | None = None) -> Any:
+    """List the tools, or call one, from a process of its own, and return what it printed.
+
+    A process, so that the client's own logging (its HTTP library logs each request at INFO) is not in
+    the application's process, where the tests measure what the server logs; and so that the deadline
+    is real, and it can be called from inside prompt-toolkit's running event loop.
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", CLIENT, url, tool, json.dumps(arguments or {})],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
+def run_without_sdk(body: str) -> subprocess.CompletedProcess[str]:
+    """Run code in a fresh interpreter in which the SDK cannot be imported, installed or not.
+
+    A fresh one, because hiding ``mcp`` in a process which has already imported it leaves its
+    submodules importable. The example is loaded as ``ex`` before the code runs.
+    """
+    preamble = (
+        "import sys\n"
+        "sys.modules['mcp'] = None\n"
+        "sys.modules['uvicorn'] = None\n"
+        "import importlib.util, json, logging\n"
+        "import cmd2\n"
+        f"spec = importlib.util.spec_from_file_location('ex', {str(EXAMPLE)!r})\n"
+        "ex = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['ex'] = ex\n"
+        "spec.loader.exec_module(ex)\n"
+    )
+    return subprocess.run([sys.executable, "-c", preamble + body], capture_output=True, text=True, timeout=60, check=False)
+
+
+def can_bind(port: int) -> bool:
+    """Whether the port can be bound again at once, the way the example binds it."""
+    try:
+        socket.create_server(("127.0.0.1", port)).close()
+    except OSError:
+        return False
+    return True
+
+
+def free_port() -> int:
+    """A port which nothing was listening on a moment ago."""
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        return sock.getsockname()[1]
+
+
+def as_json(value: Any) -> Any:
+    """An answer as a client receives it: dataclasses.asdict() with every tuple turned into a list, recursively."""
+
+    def lists(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {key: lists(inner) for key, inner in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [lists(inner) for inner in item]
+        return item
+
+    return lists(dataclasses.asdict(value))
+
+
+def names_listed(answer: dict[str, Any]) -> set[str]:
+    """The names of the commands in a client's answer from list_commands."""
+    return {command["name"] for category in answer["categories"] for command in category["commands"]}
+
+
+@pytest.fixture
+def serving(sdk: None) -> Iterator[Any]:
+    """A RebuildApp serving on a port the system chose; stopped afterwards."""
+    app = RebuildApp(mcp_port=0)
+    app.mcp_start()
+    assert app.mcp_url is not None, app.mcp_status()
+    yield app
+    app.mcp_stop()
+
+
+class ProbeApp(LoopApp):
+    """Asks its own server for the list of commands, from a client in another process, when told to."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.probes: list[tuple[Any, str | None, Any]] = []  # the run, the URL, and the answer
+
+    def do_probe(self, _: cmd2.Statement) -> None:
+        url = self.mcp_url
+        self.probes.append((self._mcp_run, url, ask(url, "list_commands")["structured"] if url else None))
+
+
+def test_serves_three_read_only_tools(serving) -> None:
+    tools = {tool["name"]: tool for tool in ask(serving.mcp_url)}
+    assert set(tools) == {"list_commands", "describe_command", "list_shortcuts_aliases_macros"}
+    for tool in tools.values():
+        assert (tool["read_only"], tool["open_world"], tool["has_output_schema"]) == (True, False, True)
+
+
+def test_tools_return_what_the_snapshot_holds(serving) -> None:
+    listed = ask(serving.mcp_url, "list_commands")
+    assert listed["is_error"] is False
+    assert listed["structured"] == as_json(ex.answer_list_commands(serving.mcp_snapshot))
+    described = ask(serving.mcp_url, "describe_command", {"command": "help"})
+    assert described["structured"] == as_json(ex.answer_describe_command(serving.mcp_snapshot, "help"))
+    tables = ask(serving.mcp_url, "list_shortcuts_aliases_macros")
+    assert tables["structured"] == as_json(ex.answer_tables(serving.mcp_snapshot))
+
+
+def test_describing_an_unknown_command_is_a_tool_error_which_names_what_exists(serving) -> None:
+    result = ask(serving.mcp_url, "describe_command", {"command": "nonesuch"})
+    assert result["is_error"] is True
+    assert "help" in result["text"][0]
+
+
+def test_the_next_call_shows_a_command_set_which_a_command_registered(serving) -> None:
+    before = ask(serving.mcp_url, "list_commands")["structured"]
+    serving.onecmd_plus_hooks("load")
+    after = ask(serving.mcp_url, "list_commands")["structured"]
+    assert after["generation"] == before["generation"] + 1
+    assert "extra" in json.dumps(after)
+    assert "extra" not in json.dumps(before)
+
+
+def test_a_request_from_another_origin_is_refused(serving) -> None:
+    request = urllib.request.Request(
+        serving.mcp_url,
+        data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Origin": "https://example.com",
+        },
+    )
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(request, timeout=10)
+    assert 400 <= refused.value.code < 500
+
+
+def test_stopping_ends_the_worker_frees_the_port_and_writes_nothing(sdk, capfd) -> None:
+    before = logging_state()
+    app = RebuildApp(mcp_port=0)
+    app.mcp_start()
+    run = app._mcp_run
+    ask(app.mcp_url, "list_commands")
+    app.mcp_stop()
+    assert not run.worker.is_alive()
+    assert (run.outcome, run.stop_requested, run.abandoned) == ("stopped", True, False)
+    assert can_bind(run.port)
+    assert app.mcp_url is None
+    assert logging_state() == before
+    assert capfd.readouterr() == ("", "")
+    app.mcp_stop()  # again: nothing
+
+
+def test_cmdloop_run_twice_serves_both_times(sdk) -> None:
+    port = free_port()
+    app = ProbeApp(mcp_port=port, stdin=io.StringIO("probe\nquit\nprobe\nquit\n"))
+    app.cmdloop()
+    app.cmdloop()
+    (first_run, _, first), (second_run, _, second) = app.probes
+    assert first is not None
+    assert second is not None
+    assert first_run is not second_run
+    assert first_run.number != second_run.number
+    assert first_run.port == second_run.port == port
+    assert can_bind(port)
+
+
+def test_an_inner_cmdloop_starts_no_second_server_and_leaves_the_first_serving(sdk) -> None:
+    app = ProbeApp(mcp_port=0, stdin=io.StringIO("inner\nprobe\nquit\nprobe\nquit\n"))
+    app.cmdloop()
+    assert app.starts == 1
+    (inside_run, inside_url, inside), (after_run, after_url, after) = app.probes
+    assert inside is not None
+    assert after is not None
+    assert inside_run is after_run is app._mcp_run
+    assert inside_url == after_url == app._mcp_run.url
+
+
+def test_a_second_application_on_the_same_port_warns_and_runs_without_a_server(serving, capsys) -> None:
+    port = serving._mcp_run.port
+    capsys.readouterr()
+    second = RebuildApp(mcp_port=port)
+    second.mcp_start()
+    assert second.mcp_url is None
+    err = capsys.readouterr().err
+    assert err.count("MCP server not started") == 1
+    assert str(port) in err
+    assert ask(serving.mcp_url, "list_commands")["is_error"] is False
+    status = second.mcp_status()
+    assert status[0] == f"No MCP server: {second._mcp_run.problem}"
+    assert f"port {port}: OSError" in status[0]
+
+
+def test_a_replacement_binds_at_once_while_a_client_is_still_connected(sdk) -> None:
+    first = RebuildApp(mcp_port=0)
+    first.mcp_start()
+    assert first.mcp_url is not None, first.mcp_status()
+    port = first._mcp_run.port
+    with socket.create_connection(("127.0.0.1", port), timeout=10):
+        first.mcp_stop()
+        second = RebuildApp(mcp_port=port)
+        second.mcp_start()
+        try:
+            assert second.mcp_url == f"http://127.0.0.1:{port}/mcp", second.mcp_status()
+            assert ask(second.mcp_url, "list_commands")["is_error"] is False
+        finally:
+            second.mcp_stop()
+
+
+@pytest.mark.parametrize("port", [70000, -1])
+def test_a_port_which_is_not_a_port_is_a_warning(port: int, sdk, capsys) -> None:  # Review Focus 2
+    before = logging_state()
+    app = RebuildApp(mcp_port=port)
+    app.mcp_start()
+    assert app.mcp_url is None
+    err = capsys.readouterr().err
+    assert err.count("MCP server not started") == 1
+    assert f"port {port}:" in err
+    assert logging_state() == before
+
+
+def test_without_the_sdk_the_application_warns_and_carries_on() -> None:
+    done = run_without_sdk(
+        textwrap.dedent(
+            """
+            class App(ex.McpServerMixin, cmd2.Cmd):
+                pass
+
+
+            def state():
+                loggers = [logging.getLogger(name) for name in ("", "uvicorn", "mcp")]
+                return [(list(logger.handlers), logger.level, logger.propagate) for logger in loggers]
+
+
+            before = state()
+            app = App(mcp_port=0, allow_cli_args=False)
+            app.mcp_start()
+            found = {
+                "url": app.mcp_url,
+                "commands": len(app.mcp_snapshot.commands),
+                "status": app.mcp_status()[0],
+                "logging as it was": state() == before,
+            }
+            print(json.dumps(found))
+            """
+        )
+    )
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout.splitlines()[-1])
+    assert found["url"] is None
+    assert found["commands"] > 0
+    assert done.stderr.count("MCP server not started") == 1
+    assert "--group examples" in done.stderr
+    assert found["status"].startswith("No MCP server")
+    assert found["logging as it was"] is True
+
+
+@pytest.mark.parametrize("step", ["_mcp_asgi_app()", "uvicorn.Server", "threading.Thread.start"])
+def test_a_start_which_fails_part_of_the_way_is_undone(step: str, sdk, capsys, monkeypatch) -> None:
+    import uvicorn
+
+    part_way = RuntimeError("part way")
+    before = logging_state()
+    app = RebuildApp(mcp_port=0)
+    if step == "_mcp_asgi_app()":
+        monkeypatch.setattr(app, "_mcp_asgi_app", mock.Mock(side_effect=part_way))
+    elif step == "uvicorn.Server":
+        monkeypatch.setattr(uvicorn, "Server", mock.Mock(side_effect=part_way))
+    else:
+        start = threading.Thread.start
+
+        def start_any_but_a_worker(thread: threading.Thread) -> None:
+            if thread.name.startswith("mcp-server-"):
+                raise part_way
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", start_any_but_a_worker)
+    app.mcp_start()
+    run = app._mcp_run
+    assert run.port != 0  # the socket was bound before the step failed
+    assert can_bind(run.port)
+    assert ex._shared_logging.holds == 0
+    assert logging_state() == before
+    err = capsys.readouterr().err
+    assert err.count("MCP server not started") == 1
+    assert "part way" in err
+    assert app.mcp_url is None
+    status = app.mcp_status()
+    assert status[0].startswith("No MCP server")
+    assert "part way" in status[0]
+    assert run.worker is None
+
+
+def test_ctrl_c_part_of_the_way_through_a_start_is_undone_by_the_loop(sdk, monkeypatch) -> None:
+    before = logging_state()
+    app = RebuildApp(mcp_port=0)
+    monkeypatch.setattr(app, "_mcp_asgi_app", mock.Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        app.cmdloop()
+    assert app.stops == 1
+    assert app._mcp_run.port != 0  # the socket was bound before the interrupt
+    assert can_bind(app._mcp_run.port)
+    assert ex._shared_logging.holds == 0
+    assert logging_state() == before
+
+
+@needs_a_pipe_prompt
+def test_nothing_is_published_at_a_continuation_prompt_as_a_client_sees_it(sdk) -> None:
+    class AsksAtPrompts(LoopApp):
+        """Asks its own server for the list of commands at each prompt, as a client in another process."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.asked: list[dict[str, Any]] = []  # one for each entry of at_prompts
+
+        def pre_prompt(self) -> None:
+            super().pre_prompt()
+            self.asked.append(ask(self.mcp_url, "list_commands")["structured"])
+
+    app = AsksAtPrompts(mcp_port=0)
+    with piped(app) as pipe_input:
+        type_lines(pipe_input, "outer", "two;", "quit")
+        app.cmdloop()
+    began, before = app.seen["outer began"]
+    ended = app.seen["outer ended"]
+    assert ended == began + 1  # one prompt while outer ran: the continuation prompt of "multi one"
+    at_continuation, after_outer = app.asked[began], app.asked[ended]
+    assert at_continuation["generation"] == before
+    assert "gated" not in names_listed(at_continuation)
+    assert after_outer["generation"] > before
+    assert "gated" not in names_listed(after_outer)
+
+
+def test_status_lines(serving, monkeypatch) -> None:
+    snapshot = serving.mcp_snapshot
+    categories = {command.category for command in snapshot.commands}
+    status = serving.mcp_status()
+    assert status[0] == f"Serving http://127.0.0.1:{serving._mcp_run.port}/mcp"
+    [description] = [line for line in status if line.startswith(f"Description {snapshot.generation}, built ")]
+    assert re.fullmatch(rf"Description {snapshot.generation}, built \d\d:\d\d:\d\d: .*", description)
+    assert description.endswith(f": {len(snapshot.commands)} commands in {len(categories)} categories")
+    build = serving._mcp_build
+    monkeypatch.setattr(serving, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    serving.onecmd_plus_hooks("help")
+    failed = serving.mcp_status()
+    assert failed[0] == status[0]
+    [stale] = [line for line in failed if line.startswith("The description is out of date")]
+    assert "a defect" in stale
+    assert description in failed  # the generation shown is unchanged
+    monkeypatch.setattr(serving, "_mcp_build", build)
+    serving.onecmd_plus_hooks("help")
+    assert not any(line.startswith("The description is out of date") for line in serving.mcp_status())
+    serving.mcp_stop()
+    assert serving.mcp_status()[0] == "No MCP server: it was stopped"

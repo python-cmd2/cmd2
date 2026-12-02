@@ -5,12 +5,16 @@ This is a placeholder: the finished docstring is written in a later task. The ex
 
 import argparse
 import contextlib
+import importlib
 import inspect
+import itertools
 import json
 import logging
 import os
 import re
+import socket
 import threading
+import time
 from collections import deque
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
@@ -19,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from rich.console import Console, RenderableType
 
+import cmd2
 from cmd2 import Cmd, Cmd2ArgumentParser
 from cmd2.constants import INFINITY
 from cmd2.utils import DEFAULT_STR_SORT_KEY, strip_doc_annotations
@@ -570,12 +575,22 @@ def answer_tables(snapshot: Snapshot) -> Tables:
 # ---------------------------------------------------------------------------------------------------------------------
 # Part 2: Serving
 #
-# Keep the latest description of a cmd2 application, rebuilt on the main thread and never while a command is in progress.
+# Keep the latest description of a cmd2 application, rebuilt on the main thread and never while a command is in progress,
+# and serve it over MCP from a worker thread.
 # ---------------------------------------------------------------------------------------------------------------------
 
+HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 LIBRARY_LOGGERS = ("uvicorn", "mcp")  # the top-level logger of each library the server uses
 RECORDS_KEPT = 50
+RECORDS_SHOWN = 5  # by mcp_status()
+
+# What a client gives its model about this server.
+INSTRUCTIONS = (
+    "This server describes the commands of an interactive command-line application which a person is using. It cannot "
+    "run them. To help the person, answer with a command line for them to type. Call list_commands first, and "
+    "describe_command before giving a command's arguments. The description may be one command old."
+)
 
 
 class _KeepRecords(logging.Handler):
@@ -630,7 +645,7 @@ class _SharedLogging:
 
     def records(self) -> list[logging.LogRecord]:
         """The last RECORDS_KEPT records of the libraries, oldest first."""
-        with self._lock:
+        with self._handler.lock:  # emit() appends under the same lock, on a server's thread
             return list(self._handler.kept)
 
 
@@ -652,6 +667,61 @@ def _root_logger_left_alone() -> Iterator[None]:
         root.removeHandler(placeholder)
 
 
+_run_numbers = itertools.count(1)  # each run of a server in the process takes the next
+
+
+class _Run:
+    """One run of the server, and everything it owns. A worker touches its own run and nothing else."""
+
+    def __init__(self, port: int) -> None:
+        self.number = next(_run_numbers)
+        self.port = port  # the port asked for until the socket is bound; then the one read back from the socket
+        self.url = f"http://{HOST}:{port}/mcp"
+        self.sock: socket.socket | None = None
+        self.server: Any = None  # the uvicorn.Server
+        self.worker: threading.Thread | None = None  # a daemon, named f"mcp-server-{number}"; set once it has started
+        self.stop_requested = False  # mcp_stop() was called for it
+        self.abandoned = False  # the main thread gave up on its worker while the worker was still alive
+        self.outcome: str | None = None  # "stopped", "failed" or "cancelled", set by the worker when it ends
+        self.detail: str | None = None  # the error it ended with, as text
+        self.problem: str | None = None  # why this run is not serving, for the person
+        self._lock = threading.Lock()
+        self._holds_logging = False
+
+    def serving(self) -> bool:
+        """Whether the worker is alive and the server has started, and nobody has asked it to stop."""
+        return (
+            not self.stop_requested
+            and self.worker is not None
+            and self.worker.is_alive()
+            and self.server is not None
+            and bool(self.server.started)
+        )
+
+    def take_logging(self) -> None:
+        """Take this run's hold on the changes to the libraries' logging."""
+        with self._lock:
+            _shared_logging.take()
+            self._holds_logging = True
+
+    def release_logging(self) -> None:
+        """Let go of this run's hold once, whoever calls it and however often. Nothing for a run which took none."""
+        with self._lock:
+            if self._holds_logging:
+                self._holds_logging = False
+                _shared_logging.release()
+
+
+class _NotServingError(Exception):
+    """A start which did not end with the server serving. str() is the reason, for the person."""
+
+
+def _record_line(record: logging.LogRecord) -> str:
+    """A log record on one line of plain text: its time, its thread's name, its level and its message."""
+    when = time.strftime("%H:%M:%S", time.localtime(record.created))
+    return plain_text(f"{when} {record.threadName} {record.levelname}: {record.getMessage()}")
+
+
 if TYPE_CHECKING:  # pragma: no cover
     _Base = Cmd
 else:
@@ -668,7 +738,14 @@ class McpServerMixin(_Base):
     An application which overrides pre_prompt() changes its commands before it calls super().pre_prompt(), and one
     which overrides onecmd_plus_hooks() changes none after super() returns. A change made after the rebuild is not
     seen until the next one.
+
+    The outermost cmdloop() calls mcp_start(), which serves the description over MCP on 127.0.0.1 from a worker thread,
+    and mcp_stop() when the loop ends. An application which does not use cmdloop() calls the two itself.
     """
+
+    MCP_START_TIMEOUT = 5.0  # seconds to wait for the server to begin serving
+    MCP_STOP_TIMEOUT = 3.0  # seconds to wait for the worker to end
+    MCP_SHUTDOWN_TIMEOUT = 2  # uvicorn's timeout_graceful_shutdown
 
     mcp_snapshot: Snapshot  # the latest; replaced whole, never changed
     mcp_port: int | None
@@ -677,6 +754,7 @@ class McpServerMixin(_Base):
     mcp_build_error: str | None  # why the latest build failed as a whole; None once one has succeeded
     _mcp_depth: int  # calls of onecmd_plus_hooks() in progress
     _mcp_in_cmdloop: bool
+    _mcp_run: _Run | None  # the latest run of the server; it stays after it is stopped, to say what became of it
 
     def __init__(
         self,
@@ -700,6 +778,7 @@ class McpServerMixin(_Base):
         self.mcp_build_error = None
         self._mcp_depth = 0
         self._mcp_in_cmdloop = False
+        self._mcp_run = None
 
     def cmdloop(self, intro: RenderableType = "") -> int:
         """Build the first description before the loop starts, and stop when the loop ends, however it ends."""
@@ -729,14 +808,189 @@ class McpServerMixin(_Base):
             self._mcp_rebuild()  # never raises; does nothing unless the depth is zero
 
     def mcp_start(self) -> None:
-        """Build the first description. Never raises an Exception; safe to call when already started.
+        """Build the first description, then serve it from a worker thread. Never raises an Exception.
 
-        A KeyboardInterrupt is not caught: before cmdloop() has installed cmd2's handler, Ctrl-C cannot be held off.
+        Does no more than build when mcp_port is None or this application is serving already. Whatever goes wrong is one
+        warning, and the application carries on without a server. A KeyboardInterrupt is not caught: before cmdloop() has
+        installed cmd2's handler, Ctrl-C cannot be held off, and cmdloop()'s call of mcp_stop() undoes what was done.
         """
         self._mcp_rebuild()
+        if self.mcp_port is None or (self._mcp_run is not None and self._mcp_run.serving()):
+            return
+        # The attempt is recorded before anything can fail: from here on, whatever goes wrong, mcp_status() has a run to
+        # report and mcp_stop() has a run to undo.
+        run = self._mcp_run = _Run(self.mcp_port)
+        try:
+            self._mcp_start_serving(run)
+        except Exception as error:  # noqa: BLE001 - a start never raises
+            why = str(error) if isinstance(error, _NotServingError) else f"{type(error).__name__}: {error}"
+            run.problem = plain_text(f"MCP server not started on port {run.port}: {why.rstrip('.')}. Continuing without it.")
+            self.mcp_stop()
+            # A warning which cannot be written has nowhere else to go, and a start never raises.
+            with contextlib.suppress(Exception):
+                self.pwarning(run.problem)
+
+    def _mcp_start_serving(self, run: _Run) -> None:
+        """Take each step of a start in turn, recording in the run what it has done. Raise if the server is not serving."""
+        try:
+            # Neither is a dependency of cmd2, so neither is imported at the top of this file. The SDK comes first, so that
+            # a missing one is the one named; mcp.server.mcpserver is new in its version 2. _mcp_asgi_app() imports from it.
+            importlib.import_module("mcp.server.mcpserver")
+            import uvicorn
+        except ImportError as error:
+            raise _NotServingError(
+                f"the MCP SDK cannot be imported ({error}). Install it with: uv sync --group examples"
+            ) from error
+        run.take_logging()  # before anything of the server can log
+        run.sock = socket.create_server((HOST, run.port))
+        run.port = run.sock.getsockname()[1]  # the one the system chose, when 0 was asked for
+        run.url = f"http://{HOST}:{run.port}/mcp"
+        # Neither log_level nor access_log=False: each changes loggers which are not the server's to change.
+        config = uvicorn.Config(self._mcp_asgi_app(), log_config=None, timeout_graceful_shutdown=self.MCP_SHUTDOWN_TIMEOUT)
+        run.server = uvicorn.Server(config)
+        worker = threading.Thread(target=self._mcp_serve, args=(run,), name=f"mcp-server-{run.number}", daemon=True)
+        worker.start()
+        run.worker = worker  # only once it has started, so that a thread which could not be started is never joined
+        deadline = time.monotonic() + self.MCP_START_TIMEOUT
+        while not run.server.started and worker.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not run.serving():
+            if not worker.is_alive():
+                raise _NotServingError(f"the server ended before it began serving: {run.detail or run.outcome}")
+            raise _NotServingError(f"the server did not begin serving within {self.MCP_START_TIMEOUT} seconds")
+
+    @staticmethod
+    def _mcp_serve(run: _Run) -> None:
+        """The worker's target: serve until the server is told to stop, then record how it ended. Never prints.
+
+        It is given its run and touches nothing else, so a worker which outlives its command loop does no harm.
+        """
+        try:
+            run.server.run(sockets=[run.sock])
+        except BaseException as error:  # noqa: BLE001 - SystemExit too: nothing may reach threading.excepthook
+            run.detail = plain_text(f"{type(error).__name__}: {error}")
+            run.outcome = "cancelled" if run.abandoned else "failed"
+        else:
+            run.outcome = "cancelled" if run.abandoned else "stopped"
+        finally:
+            run.release_logging()  # its last act: a worker which was given up on can still log until it ends
 
     def mcp_stop(self) -> None:
-        """Stop serving. Never raises; does nothing when there is nothing to stop."""
+        """Stop serving: undo exactly what the start got done, in whatever state it finds it. Never raises an Exception.
+
+        Does nothing when there is no run, or when it has been stopped already. The run stays, so that mcp_status() can
+        say what became of it; the next start replaces it.
+        """
+        run = self._mcp_run
+        if run is None or run.stop_requested:
+            return
+        run.stop_requested = True
+        try:
+            if run.server is not None:
+                run.server.should_exit = True
+            if run.worker is not None:
+                run.worker.join(self.MCP_STOP_TIMEOUT)
+        finally:
+            # This happens even when Ctrl-C ends the wait: whatever the worker is doing, the port is let go of.
+            if run.worker is not None and run.worker.is_alive():
+                run.abandoned = True  # the one place a run is given up on; its worker lets go of the logging when it ends
+            if run.sock is not None:
+                with contextlib.suppress(OSError):
+                    run.sock.close()  # uvicorn closes it too, unless it never took it
+            if run.worker is None or not run.worker.is_alive():
+                run.release_logging()
+
+    @property
+    def mcp_url(self) -> str | None:
+        """The URL a client connects to while this application is serving; else None."""
+        run = self._mcp_run
+        return run.url if run is not None and run.serving() else None
+
+    def mcp_status(self) -> list[str]:
+        """Return lines which tell the person whether there is a server, and what it serves.
+
+        They are made from the current run and this application's own state. A log record never decides what they say:
+        the records are every run's in the process, so they are shown apart, under a heading which says so.
+        """
+        run = self._mcp_run
+        if run is not None and run.serving():
+            lines = [f"Serving {run.url}"]
+        elif run is not None and run.problem is not None:
+            lines = [f"No MCP server: {run.problem}"]
+        elif run is not None and run.stop_requested:
+            lines = ["No MCP server: it was stopped"]
+        elif run is not None:
+            lines = [f"No MCP server: it ended by itself ({run.detail or run.outcome})"]
+        elif self.mcp_port is None:
+            lines = ["No MCP server: --no-mcp was given"]
+        else:
+            lines = ["No MCP server: it has not been started"]
+        if run is not None and run.abandoned and run.worker is not None:
+            if run.worker.is_alive():
+                lines.append(f"The worker of run {run.number} was cancelled, and has not ended yet")
+            else:
+                ended = f"{run.outcome}: {run.detail}" if run.detail else run.outcome
+                lines.append(f"The worker of run {run.number} was cancelled, and has ended ({ended})")
+        snapshot = self.mcp_snapshot
+        built = datetime.fromisoformat(snapshot.built_at).strftime("%H:%M:%S")
+        count = f"{len(snapshot.commands)} commands in {len({command.category for command in snapshot.commands})} categories"
+        lines.append(f"Description {snapshot.generation}, built {built}: {count}")
+        failed = [command.name for command in snapshot.commands if command.error is not None]
+        if failed:
+            lines.append(f"{len(failed)} of them could not be described: {', '.join(failed)}")
+        if self.mcp_build_error is not None:
+            lines.append(f"The description is out of date: the last rebuild failed: {self.mcp_build_error}")
+        records = _shared_logging.records()[-RECORDS_SHOWN:]
+        if records:
+            lines.append("Recent log records from every MCP server this process has run:")
+            lines.extend(f"  {_record_line(record)}" for record in records)
+        return lines
+
+    def _mcp_asgi_app(self) -> Any:
+        """Return the SDK's application, which serves the three tools. A seam for tests.
+
+        Each tool reads the latest snapshot once, into a local, and answers from that alone: the main thread may publish a
+        new one at any moment, and a snapshot never changes once it has been published.
+        """
+        from mcp.server import MCPServer
+        from mcp.server.mcpserver.exceptions import ToolError
+        from mcp.types import ToolAnnotations
+
+        with _root_logger_left_alone():  # MCPServer() calls logging.basicConfig()
+            server = MCPServer(self.mcp_name, instructions=INSTRUCTIONS, version=getattr(cmd2, "__version__", ""))
+        read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+
+        @server.tool(annotations=read_only)
+        def list_commands() -> CommandList:
+            """List the application's commands by category, in the order its help shows them.
+
+            Each command comes with its summary, whether a parser checks its arguments, and the names of its subcommands.
+            Also listed: the help topics which are not commands, and the rules for typing a command line (which
+            characters end a command, which commands go on over several lines, and whether output can be redirected).
+            """
+            snapshot = self.mcp_snapshot
+            return answer_list_commands(snapshot)
+
+        @server.tool(annotations=read_only)
+        def describe_command(command: str) -> CommandDescription:
+            """Describe one command: its usage, its help, its arguments, and its subcommands by name.
+
+            command is a command's name, or a path with spaces, such as "server add", which names a subcommand. Each
+            subcommand is described by its own path.
+            """
+            snapshot = self.mcp_snapshot
+            try:
+                return answer_describe_command(snapshot, command)
+            except UnknownCommandError as error:
+                raise ToolError(str(error)) from error
+
+        @server.tool(annotations=read_only)
+        def list_shortcuts_aliases_macros() -> Tables:
+            """List the shortcuts, aliases and macros: other words the person can type, which stand for commands."""
+            snapshot = self.mcp_snapshot
+            return answer_tables(snapshot)
+
+        return server.streamable_http_app(host=HOST, json_response=True, stateless_http=True)
 
     def _mcp_rebuild(self) -> None:
         """Publish a new description, unless a command is in progress. Never raises an Exception.
