@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import functools
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -16,6 +17,9 @@ from rich.console import Group
 from rich.text import Text
 
 import cmd2
+from cmd2 import rich_utils as ru
+
+from .conftest import with_ansi_style
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "mcp_server.py"
 MODULE_NAME = "cmd2_example_mcp_server"
@@ -152,3 +156,158 @@ def test_argument_of_an_awkward_shape() -> None:  # Review Focus 5
     assert styled.default == "red"
     assert styled.help == "pick"
     assert_plain(styled)
+
+
+class ParserApp(cmd2.Cmd):
+    """An application whose commands exercise describe_parser()."""
+
+    server_parser = cmd2.Cmd2ArgumentParser(description="Manage servers.")
+    server_parser.add_subparsers(title="subcommands", required=True)
+
+    @cmd2.with_argparser(server_parser)
+    def do_server(self, ns: argparse.Namespace) -> None:
+        ns.cmd2_subcommand_func(ns)
+
+    server_list_parser = cmd2.Cmd2ArgumentParser(description="List the servers.")
+
+    @cmd2.as_subcommand_to("server", "list", server_list_parser, help="List the servers.", aliases=["ls"])
+    def server_list(self, _: argparse.Namespace) -> None:
+        pass
+
+    server_add_parser = cmd2.Cmd2ArgumentParser()
+    server_add_parser.add_argument("name")
+
+    @cmd2.as_subcommand_to("server", "add", server_add_parser, help="Add a server.")
+    def server_add(self, _: argparse.Namespace) -> None:
+        pass
+
+    server_tag_parser = cmd2.Cmd2ArgumentParser()
+    server_tag_parser.add_subparsers(title="subcommands")
+
+    @cmd2.as_subcommand_to("server", "tag", server_tag_parser, help="Change a server's tags.")
+    def server_tag(self, ns: argparse.Namespace) -> None:
+        ns.cmd2_subcommand_func(ns)
+
+    server_tag_add_parser = cmd2.Cmd2ArgumentParser()
+    server_tag_add_parser.add_argument("name")
+    server_tag_add_parser.add_argument("tag", nargs="+")
+
+    @cmd2.as_subcommand_to("server tag", "add", server_tag_add_parser, help="Add tags.")
+    def server_tag_add(self, _: argparse.Namespace) -> None:
+        pass
+
+    server_tag_remove_parser = cmd2.Cmd2ArgumentParser()
+    server_tag_remove_parser.add_argument("name")
+
+    @cmd2.as_subcommand_to("server tag", "remove", server_tag_remove_parser, help="Remove tags.")
+    def server_tag_remove(self, _: argparse.Namespace) -> None:
+        pass
+
+    logs_parser = cmd2.Cmd2ArgumentParser()
+    logs_parser.add_argument("service")
+    logs_group = logs_parser.add_mutually_exclusive_group()
+    logs_group.add_argument("--follow", action="store_true")
+    logs_group.add_argument("--since")
+
+    @cmd2.with_argparser(logs_parser)
+    def do_logs(self, _: argparse.Namespace) -> None:
+        pass
+
+    pick_parser = cmd2.Cmd2ArgumentParser()
+    pick_group = pick_parser.add_mutually_exclusive_group(required=True)
+    pick_group.add_argument("--first", action="store_true")
+    pick_group.add_argument("--last", action="store_true")
+
+    @cmd2.with_argparser(pick_parser)
+    def do_pick(self, _: argparse.Namespace) -> None:
+        pass
+
+    quiet_parser = cmd2.Cmd2ArgumentParser()
+    quiet_parser.add_argument("visible")
+    quiet_parser.add_argument("--internal", help=argparse.SUPPRESS)
+
+    @cmd2.with_argparser(quiet_parser)
+    def do_quiet(self, _: argparse.Namespace) -> None:
+        pass
+
+    rich_parser = cmd2.Cmd2ArgumentParser(description=Group(Text("Rich description.", style="bold"), "Second line."))
+
+    @cmd2.with_argparser(rich_parser)
+    def do_rich(self, _: argparse.Namespace) -> None:
+        pass
+
+
+def _descriptions(app: cmd2.Cmd, command: str) -> dict[str, Any]:
+    func = app.get_command_func(command)
+    assert func is not None
+    parser = app.command_parsers.get(func)
+    assert parser is not None
+    return ex.describe_parser(parser, command, "a summary")
+
+
+def test_parser_subcommands_three_deep_by_path() -> None:
+    found = _descriptions(ParserApp(), "server")
+    assert set(found) == {
+        "server",
+        "server list",
+        "server ls",
+        "server add",
+        "server tag",
+        "server tag add",
+        "server tag remove",
+    }
+    assert found["server ls"] is found["server list"]
+    assert found["server list"].path == "server list"
+    assert [argument.name for argument in found["server tag add"].arguments] == ["name", "tag"]  # no -h
+    assert found["server"].summary == "a summary"
+    assert found["server tag"].summary == "Change a server's tags."
+
+
+def test_parser_names_its_subcommands_and_says_whether_one_is_required() -> None:
+    found = _descriptions(ParserApp(), "server")
+    by_name = {subcommand.name: subcommand for subcommand in found["server"].subcommands}
+    assert set(by_name) == {"list", "add", "tag"}
+    assert by_name["list"].aliases == ("ls",)
+    assert by_name["list"].summary == "List the servers."
+    assert found["server"].subcommand_required is True
+    assert found["server tag"].subcommand_required is False
+    assert found["server add"].subcommands == ()
+
+
+def test_parser_exclusive_groups() -> None:
+    logs = _descriptions(ParserApp(), "logs")["logs"]
+    assert logs.exclusive_groups == (ex.ExclusiveGroup(arguments=("follow", "since"), required=False),)
+    pick = _descriptions(ParserApp(), "pick")["pick"]
+    assert pick.exclusive_groups == (ex.ExclusiveGroup(arguments=("first", "last"), required=True),)
+
+
+def test_parser_leaves_out_a_suppressed_argument() -> None:
+    quiet = _descriptions(ParserApp(), "quiet")["quiet"]
+    assert [argument.name for argument in quiet.arguments] == ["visible"]
+
+
+def test_parser_usage_and_help_are_plain_text() -> None:
+    add = _descriptions(ParserApp(), "server")["server tag add"]
+    assert "server tag add" in add.usage
+    assert "tag" in add.help.lower()
+    assert (add.has_parser, add.error) == (True, None)
+
+
+def test_parser_description_which_is_a_rich_renderable() -> None:
+    rich = _descriptions(ParserApp(), "rich")["rich"]
+    assert "Rich description." in rich.help
+    assert "Second line." in rich.help
+    assert_plain(rich)
+
+
+@with_ansi_style(ru.AllowStyle.ALWAYS)
+def test_parser_text_is_plain_when_styles_are_always_on() -> None:
+    for description in _descriptions(ParserApp(), "server").values():
+        assert_plain(description)
+
+
+def test_parser_help_does_not_follow_the_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((40, 24)))
+    narrow = _descriptions(ParserApp(), "logs")["logs"]
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((200, 24)))
+    assert _descriptions(ParserApp(), "logs")["logs"] == narrow

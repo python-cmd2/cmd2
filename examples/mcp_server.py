@@ -5,12 +5,14 @@ This is a placeholder: the finished docstring is written in a later task. The ex
 
 import argparse
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
 
 from rich.console import Console
 
+from cmd2 import Cmd2ArgumentParser
 from cmd2.constants import INFINITY
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -150,3 +152,131 @@ def describe_argument(action: argparse.Action) -> Argument:
         type=_describe_type(action),
         repeatable=isinstance(action, _REPEATABLE_ACTIONS),
     )
+
+
+@dataclass(frozen=True)
+class ExclusiveGroup:
+    """Arguments of which at most one may be given."""
+
+    arguments: tuple[str, ...]  # the names of the arguments which exclude each other
+    required: bool  # one of them must be given
+
+
+@dataclass(frozen=True)
+class Subcommand:
+    """One subcommand, as its parent lists it."""
+
+    name: str
+    aliases: tuple[str, ...]
+    summary: str
+
+
+@dataclass(frozen=True)
+class Description:
+    """One command or subcommand, as plain data."""
+
+    path: str  # as typed: "server tag add"
+    summary: str
+    usage: str
+    help: str
+    has_parser: bool  # False: the arguments are free-form text
+    arguments: tuple[Argument, ...]
+    exclusive_groups: tuple[ExclusiveGroup, ...]
+    subcommands: tuple[Subcommand, ...]
+    subcommand_required: bool
+    error: str | None  # why it could not be described; else None
+
+
+def _format_at_help_width(parser: Cmd2ArgumentParser) -> tuple[str, str]:
+    """Return the parser's usage and help as plain text, wrapped at HELP_WIDTH whatever the terminal reports.
+
+    The COLUMNS environment variable overrides the terminal's width, so it is set for the two calls. This is not
+    thread safe: call it on the main thread only.
+    """
+    saved = os.environ.get("COLUMNS")
+    os.environ["COLUMNS"] = str(HELP_WIDTH)
+    try:
+        return plain_text(parser.format_usage()), plain_text(parser.format_help())
+    finally:
+        if saved is None:
+            os.environ.pop("COLUMNS", None)
+        else:
+            os.environ["COLUMNS"] = saved
+
+
+def _first_line(value: object) -> str:
+    """Return the first non-blank line of a string or a Rich renderable as plain text."""
+    for line in plain_text(value).splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _is_described(action: argparse.Action) -> bool:
+    """Return whether the action is an argument of the command, not the help, the subcommands or a hidden one."""
+    if isinstance(action, (argparse._HelpAction, argparse._SubParsersAction)):
+        return False
+    return action.help != argparse.SUPPRESS
+
+
+def _describe_subcommands(
+    parser: Cmd2ArgumentParser,
+) -> tuple[bool, tuple[Subcommand, ...], list[tuple[str, Cmd2ArgumentParser]]]:
+    """Return whether a subcommand is required, the subcommands, and each one's primary name with its parser."""
+    try:
+        action = parser.get_subparsers_action()
+    except ValueError:
+        return False, (), []
+    # argparse has no public way to read the help a subcommand was added with: it keeps one pseudo action per
+    # subcommand, named for it, in _choices_actions (cmd2 reads it there too).
+    helps = {choice.dest: choice.help for choice in action._choices_actions}
+    by_parser: dict[int, list[str]] = {}
+    for name, subparser in action.choices.items():
+        by_parser.setdefault(id(subparser), []).append(name)
+    subcommands: list[Subcommand] = []
+    primaries: list[tuple[str, Cmd2ArgumentParser]] = []
+    for names in by_parser.values():
+        name, *aliases = names  # argparse adds the primary name before its aliases
+        subparser = action.choices[name]
+        summary = _first_line(helps.get(name)) or _first_line(subparser.description)
+        subcommands.append(Subcommand(name=plain_text(name), aliases=tuple(plain_text(a) for a in aliases), summary=summary))
+        primaries.append((name, subparser))
+    return bool(action.required), tuple(subcommands), primaries
+
+
+def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict[str, Description]:
+    """Describe a parser under its path, and every subcommand under it at every depth under its own path.
+
+    A subcommand's alias is a second key for the same object.
+    """
+    # argparse has no public way to list a parser's arguments or its mutually exclusive groups.
+    actions = [action for action in parser._actions if _is_described(action)]
+    described = {id(action): describe_argument(action) for action in actions}
+    groups: list[ExclusiveGroup] = []
+    for group in parser._mutually_exclusive_groups:  # private, as above
+        members = tuple(described[id(a)].name for a in group._group_actions if id(a) in described)
+        if len(members) >= 2:
+            groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
+    required, subcommands, children = _describe_subcommands(parser)
+    usage, help_text = _format_at_help_width(parser)
+    result = {
+        path: Description(
+            path=path,
+            summary=summary,
+            usage=usage,
+            help=help_text,
+            has_parser=True,
+            arguments=tuple(described.values()),
+            exclusive_groups=tuple(groups),
+            subcommands=subcommands,
+            subcommand_required=required,
+            error=None,
+        )
+    }
+    for (name, subparser), subcommand in zip(children, subcommands, strict=True):
+        child_path = f"{path} {name}"
+        found = describe_parser(subparser, child_path, subcommand.summary)
+        result.update(found)
+        for alias in subcommand.aliases:
+            result[f"{path} {alias}"] = found[child_path]
+    return result
