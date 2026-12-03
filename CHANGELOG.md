@@ -1,6 +1,9 @@
 ## 4.5.0 (TBD)
 
 - Bug Fixes
+    - Tab completion now works when a `choices_provider` or `completer` is a module-level lambda.
+      `get_defining_class()` also handles functions whose module cannot be found and unbound methods
+      of nested classes without raising `AttributeError`.
     - `history /` and `History.regex_search("/")` now return only history entries containing a
       forward slash. Previously, a lone slash was treated as an empty regex and matched every entry.
     - Macros now expand `{1}` correctly when it is followed by an escaped `{{1}}`. For example,
