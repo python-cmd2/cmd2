@@ -637,19 +637,36 @@ def test_describing_a_long_unknown_line_looks_up_no_further_than_the_path_which_
         assert all(len(key.split()) <= known + 1 for key in looked_up)
 
 
+def _recorded(subcommands: Any, name: str, summary: str, **kwargs: Any) -> cmd2.Cmd2ArgumentParser:
+    """Add a subcommand which, when it runs, records its summary in the namespace as "ran"."""
+    parser = subcommands.add_parser(name, help=summary, **kwargs)
+    parser.set_defaults(ran=summary)
+    return parser
+
+
 class SpacedApp(cmd2.Cmd):
-    """An application with subcommands whose names have in them what the prompt splits a line at, or reads as syntax."""
+    """An application with subcommands whose names have in them what the prompt splits a line at, or reads as syntax.
+
+    Running report records the summary of the subcommand which ran in ran.
+    """
 
     report_parser = cmd2.Cmd2ArgumentParser()
-    report_subcommands = report_parser.add_subparsers(title="subcommands")
-    report_subcommands.add_parser("list all", aliases=["every one"], help="List every report.")
-    report_subcommands.add_parser("per|site", help="Report per site.")
-    report_subcommands.add_parser("a;b", help="Report on a, then on b.")
-    report_subcommands.add_parser("this&that", help="Report on this and that.")
-    report_subcommands.add_parser("tab\there", help="Report with a tab.")
-    report_subcommands.add_parser("show", help="Show one report.")
-    report_list = report_subcommands.add_parser("list", help="List some reports.")
-    report_list.add_subparsers(title="subcommands").add_parser("all", help="List all of some reports.")
+    # The metavar keeps the usage on one line. On Python 3.11 and 3.12, argparse fails an assertion wrapping a usage
+    # line whose choices have a tab or a run of spaces in them.
+    report_subcommands = report_parser.add_subparsers(title="subcommands", metavar="SUBCOMMAND")
+    _recorded(report_subcommands, "list all", "List every report.", aliases=["every one"])
+    _recorded(report_subcommands, "per|site", "Report per site.")
+    _recorded(report_subcommands, "a;b", "Report on a, then on b.")
+    _recorded(report_subcommands, "this&that", "Report on this and that.")
+    _recorded(report_subcommands, "tab\there", "Report with a tab.")
+    _recorded(report_subcommands, "tab      here", "Report with six spaces.")
+    _recorded(report_subcommands, "today's", "Report on today.")
+    _recorded(report_subcommands, "a'b\"c", "Report on a, b and c.")
+    _recorded(report_subcommands, "", "Report with no name.")
+    _recorded(report_subcommands, "a' \"b", "Report which the prompt cannot take.")
+    _recorded(report_subcommands, "show", "Show one report.")
+    report_list = _recorded(report_subcommands, "list", "List some reports.")
+    _recorded(report_list.add_subparsers(title="subcommands"), "all", "List all of some reports.")
 
     owner_parser = cmd2.Cmd2ArgumentParser()
     owner_parser.add_argument("name")
@@ -659,10 +676,11 @@ class SpacedApp(cmd2.Cmd):
 
     def __init__(self) -> None:
         super().__init__(terminators=[";", "&"])
+        self.ran: str | None = None
 
     @cmd2.with_argparser(report_parser)
-    def do_report(self, _: argparse.Namespace) -> None:
-        pass
+    def do_report(self, args: argparse.Namespace) -> None:
+        self.ran = getattr(args, "ran", None)
 
     @cmd2.with_argparser(owner_parser)
     def do_owner(self, _: argparse.Namespace) -> None:
@@ -688,6 +706,10 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
         'report "a;b"',
         'report "this&that"',
         'report "tab\there"',
+        'report "tab      here"',
+        "report today's",  # a quotation mark inside a word is part of it, as at the prompt
+        "report a'b\"c",
+        'report ""',  # the empty name, which the prompt takes only quoted
         "report show",
         "report list",
         "report list all",
@@ -698,7 +720,48 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
     for unquoted in ("report per|site", "report a;b", "report this&that", "report tab\there"):
         with pytest.raises(ex.UnknownCommandError) as raised:
             ex.answer_describe_command(snapshot, unquoted)
-        assert '"report" has: "list all", "per|site", "a;b", "this&that", "tab\there", show, list.' in str(raised.value)
+        assert (
+            '"report" has: "list all", "per|site", "a;b", "this&that", "tab\there", "tab      here", today\'s, a\'b"c, "", '
+            "show, list." in str(raised.value)
+        )
+
+
+def test_every_path_served_runs_at_the_prompt_the_subcommand_which_it_describes() -> None:
+    app = SpacedApp()
+    snapshot = ex.build_snapshot(app, 1)
+    for path, description in snapshot.descriptions.items():
+        if path.startswith("report "):
+            app.ran = None
+            app.onecmd_plus_hooks(path)
+            assert app.ran == description.summary, path
+            assert ex.answer_describe_command(snapshot, path).description is description
+
+
+def test_a_name_with_quotation_marks_in_it_is_found_as_the_prompt_takes_it() -> None:
+    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    for typed, path in (
+        ("report today's", "report today's"),
+        ('report "today\'s"', "report today's"),  # quoted, which the prompt takes too
+        ("report a'b\"c", "report a'b\"c"),
+        ("report ''", 'report ""'),
+    ):
+        assert ex.answer_describe_command(snapshot, typed).description.path == path
+    # At the prompt this is the word 'a' and then the word b"c'.
+    with pytest.raises(ex.UnknownCommandError):
+        ex.answer_describe_command(snapshot, "report 'a'b\"c'")
+
+
+def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:
+    app = SpacedApp()
+    snapshot = ex.build_snapshot(app, 1)
+    # Its name has both quotation marks and a space: the prompt splits every spelling of it.
+    name, summary = "a' \"b", "Report which the prompt cannot take."
+    for typed in (name, f'"{name}"', f"'{name}'"):
+        app.ran = None
+        app.onecmd_plus_hooks(f"report {typed}")
+        assert app.ran != summary
+    assert name not in {subcommand.name for subcommand in snapshot.descriptions["report"].subcommands}
+    assert not [d for d in snapshot.descriptions.values() if d.summary == summary]
 
 
 def test_usage_and_help_name_each_subcommand_as_it_is_typed() -> None:
@@ -709,6 +772,13 @@ def test_usage_and_help_name_each_subcommand_as_it_is_typed() -> None:
     assert spaced.help.startswith(spaced.usage)
     assert snapshot.descriptions["report list all"].usage == "Usage: report list all [-h]"  # the other one
     assert snapshot.descriptions['report "per|site"'].usage == 'Usage: report "per|site" [-h]'
+    # Help would make the tab spaces, as many as reach the next tab stop: here, the name of the sibling with six.
+    tabbed = snapshot.descriptions['report "tab\there"']
+    assert tabbed.usage == 'Usage: report "tab\there" [-h]'
+    assert tabbed.help.startswith(tabbed.usage)
+    assert snapshot.descriptions['report "tab      here"'].usage == 'Usage: report "tab      here" [-h]'
+    assert snapshot.descriptions['report ""'].usage == 'Usage: report "" [-h]'
+    assert snapshot.descriptions["report today's"].usage == "Usage: report today's [-h]"
     # A positional before the subcommands stays where argparse puts it, at every depth.
     assert snapshot.descriptions['owner "list all"'].usage == 'Usage: owner name "list all" [-h] {x y} ...'
     assert snapshot.descriptions['owner "list all" "x y"'].usage == 'Usage: owner name "list all" "x y" [-h]'
