@@ -3,6 +3,9 @@
 - Bug Fixes
     - `history /` and `History.regex_search("/")` now return only history entries containing a
       forward slash. Previously, a lone slash was treated as an empty regex and matched every entry.
+    - Macros now expand `{1}` correctly when it is followed by an escaped `{{1}}`. For example,
+      after `macro create fake {1} "{{1}}"`, running `fake help` calls `help` with the literal
+      argument `{1}`. Placeholder text in a supplied argument is also preserved.
 - Enhancements
     - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
       It was the private `_get_command_category()`.
