@@ -427,6 +427,17 @@ def register_argparse_argument_parameter(
     _CUSTOM_ACTION_ATTRIBS.add(param_name)
 
 
+class _CompletionSource(weakref.ref[functools.partial[Any]]):
+    """Track a partial's live class identity across parser copies."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_CompletionSource":
+        return self
+
+    def __reduce__(self) -> tuple[type, tuple[()]]:
+        # Ownership belongs to classes in this process. A deserialized action resolves its own callback.
+        return type(None), ()
+
+
 def _validate_completion_callable(self: argparse.Action, value: Any, *, source_attr: str) -> Any:
     """Validate choices_provider and completer values for potential conflicts."""
     if value is None:
@@ -442,14 +453,15 @@ def _validate_completion_callable(self: argparse.Action, value: Any, *, source_a
         raise ValueError(err_msg)
     # deepcopy creates a new partial (and copies its bound arguments). Keep the
     # original identity for receiver lookup while invoking the parser's own copy.
-    setattr(self, source_attr, weakref.ref(value) if isinstance(value, functools.partial) else None)
+    setattr(self, source_attr, _CompletionSource(value) if isinstance(value, functools.partial) else None)
     return value
 
 
 # Add new attributes to argparse.Action.
 # See _ActionsContainer_add_argument() for details on these attributes.
-_CHOICES_PROVIDER_SOURCE = constants.cmd2_private_attr_name("choices_provider_source")
-_COMPLETER_SOURCE = constants.cmd2_private_attr_name("completer_source")
+# Custom parameter names must be Python identifiers, so they cannot collide with these dotted names.
+_CHOICES_PROVIDER_SOURCE = constants.cmd2_private_attr_name("choices_provider.source")
+_COMPLETER_SOURCE = constants.cmd2_private_attr_name("completer.source")
 register_argparse_argument_parameter(
     "choices_provider", validator=functools.partial(_validate_completion_callable, source_attr=_CHOICES_PROVIDER_SOURCE)
 )

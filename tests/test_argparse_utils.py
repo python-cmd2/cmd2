@@ -1,6 +1,8 @@
 """Unit/functional testing for argparse customizations in cmd2"""
 
 import argparse
+import functools
+import pickle
 import sys
 
 import pytest
@@ -333,6 +335,41 @@ def test_register_argparse_argument_parameter() -> None:
             register_argparse_argument_parameter("internal_collision")
     finally:
         delattr(argparse.Action, attr_name)
+
+
+def _palette_callback(receiver, *args, color):
+    return cmd2.Completions.from_values([color])
+
+
+@pytest.mark.parametrize("parameter", ["completer", "choices_provider"])
+def test_custom_callback_source_parameter(parameter) -> None:
+    source = f"{parameter}_source"
+    register_argparse_argument_parameter(source)
+    try:
+        parser = Cmd2ArgumentParser()
+        callback = functools.partial(_palette_callback, color="purple")
+        action = parser.add_argument("color", **{parameter: callback, source: "custom"})
+
+        class App(cmd2.Cmd):
+            @cmd2.with_argparser(parser)
+            def do_palette(self, ns: argparse.Namespace) -> None:
+                pass
+
+        app = App(auto_load_commands=False)
+        line = "palette "
+        assert app.complete("", line, len(line), len(line)).to_strings() == ("purple",)
+        assert getattr(action, f"get_{source}")() == "custom"
+    finally:
+        argparse_utils._CUSTOM_ACTION_ATTRIBS.remove(source)
+        delattr(argparse.Action, f"get_{source}")
+        delattr(argparse.Action, f"set_{source}")
+
+
+def test_pickle_action_with_partial_provider() -> None:
+    action = argparse.Action(option_strings=[], dest="color")
+    action.set_choices_provider(functools.partial(_palette_callback, color="purple"))
+    restored = pickle.loads(pickle.dumps(action))
+    assert restored.get_choices_provider()(None).to_strings() == ("purple",)
 
 
 def test_subcommand_attachment() -> None:

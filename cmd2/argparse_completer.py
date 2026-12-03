@@ -33,7 +33,10 @@ from .completion import (
     CompletionItem,
     Completions,
 )
-from .constants import INFINITY
+from .constants import (
+    INFINITY,
+    PARSER_ATTR_OWNER_ID,
+)
 from .exceptions import CompletionError
 from .rich_utils import Cmd2SimpleTable
 from .types import (
@@ -368,6 +371,12 @@ class ArgparseCompleter:
                                 parent_tokens[action.dest] = [token]
 
                             parser = self._subcommand_action.choices[token]
+                            # An attached subcommand may belong to a different set or to the app itself.
+                            owner_id = getattr(parser, PARSER_ATTR_OWNER_ID, None)
+                            if owner_id is not None:
+                                cmd_set = next(
+                                    (owner for owner in self._cmd_app._installed_command_sets if id(owner) == owner_id), None
+                                )
                             completer = parser.completer_class(parser, self._cmd_app, parent_tokens=parent_tokens)
                             return completer.complete(text, line, begidx, endidx, tokens[token_index + 1 :], cmd_set=cmd_set)
 
@@ -734,7 +743,8 @@ class ArgparseCompleter:
         # Resolve the 'self' instance for the method
         source_ref = getattr(arg_state.action, source_attr, None)
         original = source_ref() if source_ref is not None else None
-        self_arg = self._cmd_app._resolve_func_self(original if original is not None else to_call, cmd_set)
+        receiver = self._cmd_app if cmd_set is None else cmd_set
+        self_arg = self._cmd_app._resolve_func_self(original if original is not None else to_call, receiver)
         if self_arg is None:
             raise CompletionError("Could not find CommandSet instance matching defining type")
 

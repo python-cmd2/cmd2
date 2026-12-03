@@ -6596,11 +6596,12 @@ class Cmd:
         :param cmd_support_func: command support function. This could be a completer or namespace provider
         :param cmd_self: The `self` associated with the command or subcommand
         """
-        owners = tuple(cls for cls in _get_defining_classes(cmd_support_func) if issubclass(cls, CommandSet))
-        if not owners:
-            return self
+        owners = _get_defining_classes(cmd_support_func)
         if isinstance(cmd_self, owners):
             return cmd_self
+        owners = tuple(cls for cls in owners if issubclass(cls, CommandSet))
+        if not owners:
+            return self
 
         # Prefer a registered instance of an installing class over one that inherits the provider.
         matches = [cmd_set for cmd_set in self._installed_command_sets if isinstance(cmd_set, owners)]

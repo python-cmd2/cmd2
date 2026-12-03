@@ -868,6 +868,58 @@ def test_shared_factory_callback_receivers(manual_command_sets_app) -> None:
     assert app._resolve_func_self(shared_choices, app) is None
 
 
+class PaletteApp(SharedChoiceFactory, cmd2.Cmd):
+    choices = shared_choices
+    colors = ("purple",)
+
+    @cmd2.with_argparser(WarmPalette.parser)
+    def do_palette(self, ns: argparse.Namespace) -> None:
+        self.poutput(ns.color)
+
+
+@pytest.mark.parametrize("sets", [[], [WarmPalette(["red"])]])
+def test_app_owns_shared_choices(sets) -> None:
+    app = PaletteApp(command_sets=sets, auto_load_commands=False)
+    line = "palette "
+    assert app.complete("", line, len(line), len(line)).to_strings() == ("purple",)
+
+
+def test_attached_subcommand_owns_shared_choices() -> None:
+    class Parent(WarmPalette):
+        group_parser = cmd2.Cmd2ArgumentParser()
+        group_parser.add_subparsers()
+
+        @cmd2.with_argparser(group_parser)
+        def do_group(self, ns: argparse.Namespace) -> None:
+            pass
+
+    class Child(CoolPalette):
+        @cmd2.as_subcommand_to("group", "child", WarmPalette.parser)
+        def child(self, ns: argparse.Namespace) -> None:
+            pass
+
+        @cmd2.as_subcommand_to("app_group", "child", WarmPalette.parser)
+        def child_of_app(self, ns: argparse.Namespace) -> None:
+            pass
+
+    class App(PaletteApp):
+        @cmd2.with_argparser(Parent.group_parser)
+        def do_app_group(self, ns: argparse.Namespace) -> None:
+            pass
+
+        @cmd2.as_subcommand_to("app_group", "app_child", WarmPalette.parser)
+        def app_child(self, ns: argparse.Namespace) -> None:
+            pass
+
+    app = App(command_sets=[Parent(["red"]), Child(["blue"])], auto_load_commands=False)
+    line = "group child "
+    assert app.complete("", line, len(line), len(line)).to_strings() == ("blue",)
+    line = "app_group child "
+    assert app.complete("", line, len(line), len(line)).to_strings() == ("blue",)
+    line = "app_group app_child "
+    assert app.complete("", line, len(line), len(line)).to_strings() == ("purple",)
+
+
 complete_states_expected_self = None
 
 
