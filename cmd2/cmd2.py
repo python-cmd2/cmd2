@@ -3395,8 +3395,11 @@ class Cmd:
                 to_replace = "{" + macro_arg.number_str + "}"
                 replacement = statement.argv[int(macro_arg.number_str)]
 
-            parts = resolved.rsplit(to_replace, maxsplit=1)
-            resolved = parts[0] + replacement + parts[1]
+            # Replace the occurrence at the recorded index instead of searching for the last
+            # one. A replacement's text can contain what looks like another placeholder (such
+            # as an unescaped one), which would fool a search and resolve the wrong instance.
+            end_index = macro_arg.start_index + len(to_replace)
+            resolved = resolved[: macro_arg.start_index] + replacement + resolved[end_index:]
 
         # Append extra arguments and use statement.arg_list since these arguments need their quotes preserved
         for stmt_arg in statement.arg_list[macro.minimum_arg_count :]:
