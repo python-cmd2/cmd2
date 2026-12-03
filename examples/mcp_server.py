@@ -125,7 +125,8 @@ class Argument:
     max_values: int | None  # None when unbounded
     takes_rest_of_line: bool  # nargs=argparse.REMAINDER, or argparse.PARSER, which takes one value first
     default: Any  # None when there is none worth stating
-    choices: tuple[str, ...] | None  # None unless choices= was given
+    choices: tuple[str, ...] | None  # None unless choices= was given; no more than MAX_CHOICES of them
+    more_choices: bool  # choices which are not listed: past the first MAX_CHOICES, or all of them, which are an iterator
     dynamic_choices: bool  # a choices_provider or a completer; never called
     type: str | None
     repeatable: bool  # append, append_const, count, extend
@@ -194,6 +195,7 @@ def _describe_type(action: argparse.Action) -> str | None:
 def describe_argument(action: argparse.Action) -> Argument:
     """Describe one argument of a parser, without calling a choices provider or a completer."""
     low, high = _value_range(action)
+    choices, more_choices = _listed_choices(action.choices)
     is_option = bool(action.option_strings)
     metavar = action.metavar
     if isinstance(metavar, tuple):
@@ -209,14 +211,31 @@ def describe_argument(action: argparse.Action) -> Argument:
         max_values=high,
         takes_rest_of_line=action.nargs in (argparse.REMAINDER, argparse.PARSER),
         default=_describe_default(action),
-        # Choices which are an iterator are not listed: listing them would use up what argparse checks values against.
-        choices=None
-        if action.choices is None or isinstance(action.choices, Iterator)
-        else tuple(plain_text(str(choice)) for choice in action.choices),
+        choices=choices,
+        more_choices=more_choices,
         dynamic_choices=action.get_choices_provider() is not None or action.get_completer() is not None,
         type=_describe_type(action),
         repeatable=isinstance(action, _REPEATABLE_ACTIONS),
     )
+
+
+# The most of an argument's choices which are listed. argparse checks a value against range(2**32) at once, but listing
+# all of it would take minutes and gigabytes, on the main thread, before the first prompt.
+MAX_CHOICES = 1000
+
+
+def _listed_choices(choices: Any) -> tuple[tuple[str, ...] | None, bool]:
+    """Return the first MAX_CHOICES of an argument's choices as plain text, or None for none, and whether there are more.
+
+    No more of them are read than that. Choices which are an iterator are not listed at all: listing them would use up
+    what argparse checks each value against.
+    """
+    if choices is None:
+        return None, False
+    if isinstance(choices, Iterator):
+        return None, True
+    first = list(itertools.islice(choices, MAX_CHOICES + 1))
+    return tuple(plain_text(str(choice)) for choice in first[:MAX_CHOICES]), len(first) > MAX_CHOICES
 
 
 @dataclass(frozen=True)
@@ -296,16 +315,16 @@ def _to_render(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand]) ->
     """Return the parser, or a copy to render whose usage and help name only the subcommands shown, by the names shown.
 
     argparse would list every subcommand by every name: usage among the choices, and help with ==SUPPRESS== for the help
-    of a hidden one. It would also read choices which are an iterator, to list them or to expand %(choices)s in a help,
-    and use them up, though argparse reads them again to check each value given: an argument whose choices are an
-    iterator is rendered as one without choices.
+    of a hidden one. It would also read all of an argument's choices, to list them or to expand %(choices)s in a help,
+    which uses up choices which are an iterator, though argparse reads them again to check each value given, and could
+    take minutes for range(2**32). An argument with choices which are not all listed is rendered as one without choices.
 
     The parser itself is never changed. The copy is shallow: its lists of actions and of groups are its own, and name a
     copy of each action which is rendered differently.
     """
     replaced = _shown_subcommands(parser, shown)
     for action in parser._actions:
-        if isinstance(action.choices, Iterator):
+        if _listed_choices(action.choices)[1]:
             unlisted = replaced[id(action)] = copy.copy(action)
             unlisted.choices = None
     if not replaced:
@@ -408,16 +427,21 @@ def _refuse(message: str) -> NoReturn:
     raise _NotASubcommandError(message)
 
 
-def _reaches_subcommands(parser: Cmd2ArgumentParser, name: str) -> bool:
+def _reaches_subcommands(parser: Cmd2ArgumentParser, name: str, file_prefixes: str) -> bool:
     """Whether argparse, given the name where the parser's subcommand goes, takes it for the subcommand's name.
 
     argparse takes a word which begins with one of its prefix characters as an option, such as -h, or --ver beside
     --verbose and --version, unless it is that character alone, looks like a negative number, or has a space in it. It
-    takes "--" for the end of the options, and a word which begins with one of its fromfile prefix characters for a file
-    of arguments. Whether a word is an option is decided by _parse_optional(), which is private, and is asked of a
-    shallow copy: on Python 3.11 an ambiguous abbreviation is reported with error(), which prints and exits.
+    takes "--" for the end of the options. Whether a word is an option is decided by _parse_optional(), which is private,
+    and is asked of a shallow copy: on Python 3.11 an ambiguous abbreviation is reported with error(), which prints and
+    exits.
+
+    A word which begins with a fromfile prefix character is read as a file of arguments, whether the character is the
+    parser's or that of a parser above it: each reads the files in every word it is given, before it passes on the words
+    after its subcommand's name. file_prefixes are those of the parsers above it.
     """
-    if parser.fromfile_prefix_chars and name.startswith(tuple(parser.fromfile_prefix_chars)):
+    prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
+    if prefixes and name.startswith(tuple(prefixes)):
         return False
     asked = copy.copy(parser)
     asked.error = _refuse  # the copy's own: the parser which the prompt uses is never changed
@@ -434,10 +458,13 @@ def _keeps_quotes(app: Cmd, name: str) -> bool:
     return spec is not None and spec.preserve_quotes
 
 
-def _describe_subcommands(parser: Cmd2ArgumentParser, reading: _Reading) -> tuple[bool, list[_ShownSubcommand]]:
+def _describe_subcommands(
+    parser: Cmd2ArgumentParser, reading: _Reading, file_prefixes: str
+) -> tuple[bool, list[_ShownSubcommand]]:
     """Return whether a subcommand is required, and each subcommand as its parent's description shows it.
 
-    A subcommand added with help=argparse.SUPPRESS is left out, since help leaves it out of its list. So is one which
+    Subcommands added with add_subparsers(help=argparse.SUPPRESS) are all left out, since help and usage leave all of them
+    out. A subcommand added with help=argparse.SUPPRESS is left out, since help leaves it out of its list. So is one which
     cannot be typed by any of its names, since no path to it could be typed. A name can be typed where it is served as
     it is, without what plain_text() takes out of it, the prompt takes it whole, and argparse takes it for the name of
     a subcommand, not an option. Of the others, a name which cannot be typed is left out; where that is the primary
@@ -447,6 +474,8 @@ def _describe_subcommands(parser: Cmd2ArgumentParser, reading: _Reading) -> tupl
         action = parser.get_subparsers_action()
     except ValueError:
         return False, []
+    if action.help == argparse.SUPPRESS:
+        return bool(action.required), []
     # argparse has no public way to read the help a subcommand was added with: it keeps one pseudo action per
     # subcommand, named for it, in _choices_actions (cmd2 reads it there too).
     helps = {choice.dest: choice.help for choice in action._choices_actions}
@@ -462,7 +491,7 @@ def _describe_subcommands(parser: Cmd2ArgumentParser, reading: _Reading) -> tupl
             (name, typed)
             for name in names
             if plain_text(name) == name  # else it would be served as another name, perhaps a sibling's
-            and _reaches_subcommands(parser, name)
+            and _reaches_subcommands(parser, name, file_prefixes)
             and (typed := reading.as_typed(name)) is not None
         ]
         if not typable:
@@ -539,13 +568,13 @@ def describe_parser(
     another's function under a second name, as do_orate = do_speak makes it, the other's parser, prog and all.
     """
     reading = _Reading(StatementParser(terminators=terminators), keeps_quotes)
-    return _describe_parser_as(parser, path, summary, reading, path)
+    return _describe_parser_as(parser, path, summary, reading, path, "")
 
 
 def _describe_parser_as(
-    parser: Cmd2ArgumentParser, path: str, summary: str, reading: _Reading, prog: str
+    parser: Cmd2ArgumentParser, path: str, summary: str, reading: _Reading, prog: str, file_prefixes: str
 ) -> dict[str, Description]:
-    """describe_parser(), for a parser whose prog is rendered as the one given."""
+    """describe_parser(), for a parser whose prog is rendered as the one given, under parsers with those file prefixes."""
     # argparse has no public way to list a parser's arguments or its mutually exclusive groups.
     actions = [action for action in parser._actions if _is_described(action)]
     described = {id(action): describe_argument(action) for action in actions}
@@ -555,7 +584,7 @@ def _describe_parser_as(
         # A required group whose other members are hidden still requires its one visible member, as argparse does.
         if len(members) >= 2 or (group.required and members):
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
-    required, shown = _describe_subcommands(parser, reading)
+    required, shown = _describe_subcommands(parser, reading, file_prefixes)
     usage, help_text = _usage_and_help(parser, prog, shown)
     result = {
         path: Description(
@@ -573,7 +602,11 @@ def _describe_parser_as(
     }
     for each in shown:
         child_prog = _typed_prog(parser, prog, each.parser, each.names[0], each.typed)
-        result.update(_describe_parser_as(each.parser, f"{path} {each.typed}", each.subcommand.summary, reading, child_prog))
+        inner_prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
+        child_path = f"{path} {each.typed}"
+        result.update(
+            _describe_parser_as(each.parser, child_path, each.subcommand.summary, reading, child_prog, inner_prefixes)
+        )
     return result
 
 
@@ -793,7 +826,7 @@ class CommandList:
     categories: tuple[Category, ...]  # in the order help shows them
     help_topics: tuple[str, ...]
     typing: TypingRules
-    error: str | None
+    error: str | None  # why there is no description to answer from: none has been built yet, or a build failed
 
 
 @dataclass(frozen=True)
@@ -814,10 +847,15 @@ class Tables:
     shortcuts: tuple[Shortcut, ...]
     aliases: tuple[Alias, ...]
     macros: tuple[Macro, ...]
+    error: str | None  # why there is no description to answer from: none has been built yet, or a build failed
 
 
 class UnknownCommandError(LookupError):
     """No such command or subcommand. str() says what is missing and names what exists."""
+
+
+class DescriptionUnavailableError(LookupError):
+    """No description to answer from: none has been built yet, or a build failed. str() says which."""
 
 
 def answer_list_commands(snapshot: Snapshot) -> CommandList:
@@ -839,10 +877,14 @@ def answer_list_commands(snapshot: Snapshot) -> CommandList:
 def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescription:
     """Describe a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError.
 
+    Where the snapshot holds no description, raise DescriptionUnavailableError, which says why.
+
     The path is split into words as the prompt splits a command line. The first is a command's name, which the prompt
     never takes quoted. Each word after it is a subcommand's name if the prompt would take it as that name: as it is
     served, or quoted.
     """
+    if snapshot.error is not None:
+        raise DescriptionUnavailableError(f"No command can be described: {snapshot.error}")
     try:
         words = shlex_split(command)  # with their quotes, as the prompt keeps them
     except ValueError as error:  # a quotation which is never closed
@@ -878,6 +920,7 @@ def answer_tables(snapshot: Snapshot) -> Tables:
         shortcuts=snapshot.shortcuts,
         aliases=snapshot.aliases,
         macros=snapshot.macros,
+        error=snapshot.error,
     )
 
 
@@ -1113,7 +1156,7 @@ class McpServerMixin(_Base):
     mcp_leave_out: frozenset[str]  # commands which are never described
     mcp_build_error: str | None  # why the latest build failed as a whole; None once one has succeeded
     _mcp_depth: int  # calls of onecmd_plus_hooks() in progress
-    _mcp_in_cmdloop: bool
+    _mcp_loops: int  # calls of cmdloop() in progress
     _mcp_starting: bool  # from the start of the outermost cmdloop() until preloop() has returned: nothing is built
     _mcp_run: _Run | None  # the latest run of the server; it stays after it is stopped, to say what became of it
 
@@ -1138,7 +1181,7 @@ class McpServerMixin(_Base):
         self.mcp_snapshot = failed_snapshot(0, _NOT_BUILT)
         self.mcp_build_error = None
         self._mcp_depth = 0
-        self._mcp_in_cmdloop = False
+        self._mcp_loops = 0
         self._mcp_starting = False
         self._mcp_run = None
 
@@ -1149,8 +1192,8 @@ class McpServerMixin(_Base):
         before then is served, a description left from an earlier loop included: the server answers that the
         description has not been built yet. _cmdloop() builds the first one.
         """
-        outermost = not self._mcp_in_cmdloop  # False for a call made from inside a command
-        self._mcp_in_cmdloop = True
+        outermost = self._mcp_loops == 0  # False for a call made from inside a command, or from inside preloop()
+        self._mcp_loops += 1
         try:
             if outermost:
                 self._mcp_starting = True
@@ -1159,8 +1202,8 @@ class McpServerMixin(_Base):
                 self.mcp_start()  # the server, which serves no description until _cmdloop() builds the first
             return super().cmdloop(intro)
         finally:
+            self._mcp_loops -= 1
             if outermost:
-                self._mcp_in_cmdloop = False
                 self._mcp_starting = False
                 self.mcp_stop()  # safe to call twice, and after a start which failed
 
@@ -1170,9 +1213,10 @@ class McpServerMixin(_Base):
         cmd2 has no public method there. Its cmdloop() runs the preloop hooks and preloop(), prints the intro and calls
         this private one, which runs the startup commands and then reads each line. pre_prompt() runs only when input
         is a terminal, so it cannot be the moment: with input from a pipe, nothing would be described until a command
-        had run. A loop run inside a command calls this too, and builds nothing.
+        had run. A loop run inside a command, or inside preloop(), calls this too, and builds nothing: only the outermost
+        loop's call ends the start.
         """
-        if self._mcp_starting:
+        if self._mcp_starting and self._mcp_loops == 1:
             self._mcp_starting = False
             self._mcp_rebuild()
         super()._cmdloop()
@@ -1424,7 +1468,7 @@ class McpServerMixin(_Base):
             snapshot = self.mcp_snapshot
             try:
                 return answer_describe_command(snapshot, command)
-            except UnknownCommandError as error:
+            except (UnknownCommandError, DescriptionUnavailableError) as error:
                 raise ToolError(str(error)) from error
 
         @server.tool(annotations=read_only)

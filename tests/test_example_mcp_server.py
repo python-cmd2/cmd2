@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import importlib.util
 import io
+import itertools
 import json
 import logging
 import os
@@ -700,6 +701,11 @@ class SpacedApp(cmd2.Cmd):
     _recorded(odd_subcommands, "ab", "Report on ab.")
     _recorded(odd_subcommands, "a\rb", "Report on a, a carriage return and b.")
 
+    # The root parser reads a word which begins with @ as a file of arguments, before group's parser is given it.
+    files_parser = cmd2.Cmd2ArgumentParser(fromfile_prefix_chars="@")
+    files_group = _recorded(files_parser.add_subparsers(title="subcommands"), "group", "Report on a group.")
+    _recorded(files_group.add_subparsers(title="subcommands"), "@all", "Report on all of the group.", aliases=["all"])
+
     def __init__(self) -> None:
         super().__init__(terminators=[";", "&"])
         self.ran: str | None = None
@@ -718,6 +724,10 @@ class SpacedApp(cmd2.Cmd):
 
     @cmd2.with_argparser(odd_parser)
     def do_odd(self, args: argparse.Namespace) -> None:
+        self.ran = getattr(args, "ran", None)
+
+    @cmd2.with_argparser(files_parser)
+    def do_files(self, args: argparse.Namespace) -> None:
         self.ran = getattr(args, "ran", None)
 
 
@@ -767,7 +777,7 @@ def test_every_path_served_runs_at_the_prompt_the_subcommand_which_it_describes(
     app = SpacedApp()
     snapshot = ex.build_snapshot(app, 1)
     for path, description in snapshot.descriptions.items():
-        if path.startswith(("report ", "kept ", "odd ")):
+        if path.startswith(("report ", "kept ", "odd ", "files ")):
             app.ran = None
             app.onecmd_plus_hooks(path)
             assert app.ran == description.summary, path
@@ -866,6 +876,85 @@ def test_a_subcommand_name_which_is_not_served_as_it_is_is_left_out() -> None:
     assert "carriage return" not in odd.help
 
 
+def test_a_subcommand_name_which_an_ancestor_reads_from_a_file_is_left_out() -> None:
+    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    # files has a from-file prefix, and group none, but files reads every word after it first.
+    assert [(each.name, each.aliases) for each in snapshot.descriptions["files group"].subcommands] == [("all", ())]
+
+
+class HiddenSubcommandsApp(cmd2.Cmd):
+    """Has vault, whose subcommands were added with help=argparse.SUPPRESS: help and usage leave out all of them."""
+
+    vault_parser = cmd2.Cmd2ArgumentParser()
+    vault_parser.add_argument("--all", action="store_true")
+    vault_subcommands = vault_parser.add_subparsers(help=argparse.SUPPRESS)
+    vault_subcommands.add_parser("secret", help="Show the secret.").add_argument("--token", default="s3cr3t")
+
+    @cmd2.with_argparser(vault_parser)
+    def do_vault(self, _: argparse.Namespace) -> None:
+        pass
+
+
+def test_subcommands_whose_help_is_suppressed_together_are_left_out() -> None:
+    snapshot = ex.build_snapshot(HiddenSubcommandsApp(), 1)
+    vault = snapshot.descriptions["vault"]
+    assert vault.subcommands == ()
+    assert [path for path in snapshot.descriptions if path.startswith("vault")] == ["vault"]
+    assert vault.usage == "Usage: vault [-h] [--all]"
+    assert "secret" not in vault.help
+    assert [command.subcommands for command in snapshot.commands if command.name == "vault"] == [()]
+    with pytest.raises(ex.UnknownCommandError):
+        ex.answer_describe_command(snapshot, "vault secret")
+
+
+class EveryNumber:
+    """Choices of every whole number from 0. A value is checked at once, but they never end, unlike range(2**32)."""
+
+    def __contains__(self, value: object) -> bool:
+        return isinstance(value, int) and value >= 0
+
+    def __iter__(self) -> Iterator[int]:
+        for number in itertools.count():
+            if number == 100_000:
+                raise AssertionError("far more choices were read than are ever listed")
+            yield number
+
+
+def _id_parser() -> cmd2.Cmd2ArgumentParser:
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument("id", type=int, choices=EveryNumber(), metavar="ID")
+    page = parser.add_argument("--page", type=int, choices=EveryNumber(), metavar="PAGE")
+    page.help = "one of %(choices)s"  # which help would read to expand; given after, since add_argument() reads it on 3.14
+    parser.add_argument("--color", choices=["red", "green"])
+    return parser
+
+
+class IdApp(cmd2.Cmd):
+    """Has get, whose choices never end, and records the arguments it was given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.given: argparse.Namespace | None = None
+
+    @cmd2.with_argparser(_id_parser)
+    def do_get(self, args: argparse.Namespace) -> None:
+        self.given = args
+
+
+def test_no_more_choices_are_read_than_are_listed() -> None:
+    app = IdApp()
+    get = ex.build_snapshot(app, 1).descriptions["get"]
+    assert get.error is None
+    arguments = {each.name: each for each in get.arguments}
+    assert arguments["id"].choices == tuple(str(number) for number in range(ex.MAX_CHOICES))
+    assert arguments["id"].more_choices is True
+    assert arguments["page"].more_choices is True
+    assert (arguments["color"].choices, arguments["color"].more_choices) == (("red", "green"), False)
+    app.onecmd_plus_hooks("get 4000000000 --page 7")
+    assert app.given is not None
+    assert (app.given.id, app.given.page) == (4000000000, 7)
+
+
 class SynonymApp(cmd2.Cmd):
     """Has orate, the function of speak under a second name, which cmd2 gives the parser of speak, prog and all."""
 
@@ -926,8 +1015,20 @@ def test_describing_choices_which_are_an_iterator_leaves_them_to_argparse() -> N
     assert app.given is not None
     assert (app.given.mode, app.given.fan) == ("off", "fast")
     power = snapshot.descriptions["power"]
-    assert [(each.name, each.choices) for each in power.arguments] == [("mode", None), ("fan", None)]
+    assert [(each.name, each.choices, each.more_choices) for each in power.arguments] == [
+        ("mode", None, True),
+        ("fan", None, True),
+    ]
     assert power.usage == "Usage: power [-h] [--fan SPEED] MODE"
+
+
+def test_every_answer_says_when_there_is_no_description() -> None:
+    snapshot = ex.failed_snapshot(1, "RuntimeError: a defect")
+    assert ex.answer_list_commands(snapshot).error == "RuntimeError: a defect"
+    assert ex.answer_tables(snapshot).error == "RuntimeError: a defect"
+    with pytest.raises(ex.DescriptionUnavailableError, match="RuntimeError: a defect"):
+        ex.answer_describe_command(snapshot, "help")
+    assert ex.answer_tables(ex.build_snapshot(cmd2.Cmd(), 1)).error is None
 
 
 def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:
@@ -1153,7 +1254,7 @@ def test_a_keyboard_interrupt_from_the_first_build_leaves_the_loop_and_still_sto
     monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         app.cmdloop()  # the first build is in _cmdloop(), after cmd2's cmdloop() has installed its handlers
-    assert (app.starts, app.stops, app._mcp_in_cmdloop, app._mcp_starting) == (1, 1, False, False)
+    assert (app.starts, app.stops, app._mcp_loops, app._mcp_starting) == (1, 1, 0, False)
 
 
 def test_a_build_which_fails_keeps_the_previous_snapshot_and_is_reported_once(monkeypatch, capsys) -> None:
@@ -1253,7 +1354,7 @@ class LoopApp(PromptApp):
     def do_inner(self, _: cmd2.Statement) -> None:
         """Run a command loop inside this command."""
         self.cmdloop()
-        self.seen["inner loop returned"] = (self._mcp_in_cmdloop, frozenset(_listed(self)))
+        self.seen["inner loop returned"] = (self._mcp_loops, frozenset(_listed(self)))
 
 
 class PreloopApp(LoopApp):
@@ -1440,6 +1541,32 @@ class StartsUp(PreloopApp):
         self.at_preloop_ends.append(self.mcp_snapshot)
 
 
+class LoopsInPreloop(RebuildApp):
+    """Runs a command loop of its own in its first preloop(), then disables shell, recording what was served then."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.preloops = 0
+        self.served_after_the_inner_loop: ex.Snapshot | None = None
+
+    def preloop(self) -> None:
+        self.preloops += 1
+        if self.preloops == 1:
+            self.cmdloop()  # an inner loop, while the outer one starts
+            self.served_after_the_inner_loop = self.mcp_snapshot
+            self.disable_command("shell", "not now")
+
+
+def test_a_loop_run_inside_preloop_does_not_end_the_start() -> None:
+    app = LoopsInPreloop(stdin=io.StringIO("help\nquit\nquit\n"))  # the inner loop runs help and quit
+    app.cmdloop()
+    during = app.served_after_the_inner_loop
+    assert during is not None
+    assert (during.commands, during.error) == ((), "The description has not been built yet.")
+    assert "shell" not in _listed(app)
+    assert (app.starts, app.stops, app._mcp_loops, app._mcp_starting) == (1, 1, 0, False)
+
+
 def test_nothing_is_described_until_preloop_has_returned_when_input_is_not_a_terminal() -> None:
     stdin = ReadsRecorded("help -v\nquit\n")
     app = StartsUp(stdin=stdin)
@@ -1492,7 +1619,7 @@ def test_an_exception_which_escapes_the_loop_still_stops_once() -> None:
     with pytest.raises(RuntimeError, match="in preloop"):
         app.cmdloop()
     assert (app.starts, app.stops) == (1, 1)
-    assert app._mcp_in_cmdloop is False
+    assert app._mcp_loops == 0
     app.mcp_stop()  # again: nothing is raised
     RebuildApp().mcp_stop()  # with no start: nothing is raised
 
@@ -1501,8 +1628,8 @@ def test_only_the_outermost_cmdloop_starts_and_stops() -> None:
     app = LoopApp(stdin=io.StringIO("inner\nload\nquit\nquit\n"))
     app.cmdloop()
     assert (app.starts, app.stops) == (1, 1)
-    in_cmdloop, listed_then = app.seen["inner loop returned"]
-    assert in_cmdloop is True
+    loops, listed_then = app.seen["inner loop returned"]
+    assert loops == 1  # the outer loop's, which is still running
     assert "extra" not in listed_then  # nothing is published while inner is in progress
     line, _, names = app.at_ends[0]
     assert line == "inner"
@@ -1905,6 +2032,15 @@ def test_describe_command_preserves_a_nonfinite_default_over_mcp(sdk) -> None:
         assert (argument["name"], argument["default"]) == ("limit", "inf")
     finally:
         app.mcp_stop()
+
+
+def test_every_tool_says_when_there_is_no_description(serving) -> None:
+    serving.mcp_snapshot = ex.failed_snapshot(serving.mcp_snapshot.generation + 1, "RuntimeError: a defect")
+    assert ask(serving.mcp_url, "list_commands")["structured"]["error"] == "RuntimeError: a defect"
+    described = ask(serving.mcp_url, "describe_command", {"command": "help"})
+    assert described["is_error"] is True
+    assert "RuntimeError: a defect" in described["text"][0]
+    assert ask(serving.mcp_url, "list_shortcuts_aliases_macros")["structured"]["error"] == "RuntimeError: a defect"
 
 
 def test_describing_an_unknown_command_is_a_tool_error_which_names_what_exists(serving) -> None:

@@ -226,20 +226,27 @@ The server has three tools. Each one is marked read-only, and each answer carrie
 - `list_shortcuts_aliases_macros` lists the shortcuts, the aliases and the macros, since each one
   changes what can be typed.
 
+Until the first description has been built, or when a build fails and there is none, the answers of
+`list_commands` and `list_shortcuts_aliases_macros` have an `error` which says why, and
+`describe_command` is an error which says why.
+
 The server's instructions, which a client gives its model, say that the server describes the
 commands of an application which a person is using, that it can't run them, and that the answer is a
 command line for the person to type.
 
 The snapshot holds the commands which `help` lists: hidden and disabled commands are left out, and
 the built-in commands, such as `shell` and `history`, are described like any other, since they can
-be typed too. A command's description holds its summary, its usage and help as plain text wrapped at
-100 columns without any escape sequence, its subcommands and whether one of them must be given,
-which of its arguments exclude each other, and for each argument:
+be typed too. Subcommands which `help` leaves out are left out too: one added with
+`help=argparse.SUPPRESS`, and all of a command's subcommands where they were added with
+`add_subparsers(help=argparse.SUPPRESS)`. A command's description holds its summary, its usage and
+help as plain text wrapped at 100 columns without any escape sequence, its subcommands and whether
+one of them must be given, which of its arguments exclude each other, and for each argument:
 
 - its name, its metavar and its flags, such as `-n` and `--lines`, and its help
 - whether it is required, and the fewest and the most values it takes
 - whether it takes the rest of the line, as the last argument of `shell` does
-- its default, its choices and the name of its type
+- its default, its choices, no more than the first 1000 of them, and the name of its type
+- whether it has choices which aren't listed
 - whether its choices come from a choices provider or a completer, which is never called
 - whether it may be given more than once
 
@@ -364,6 +371,11 @@ The mixin asks a few things of your application:
 - **Dynamic choices.** An argument whose choices come from a choices provider or a completer is
   marked as having dynamic choices, but its choices aren't listed. The provider is your
   application's code, and the describing code never calls it.
+- **Long lists of choices.** No more than the first 1000 of an argument's choices are listed, so
+  that `choices=range(2**32)` costs no more to describe than a short list, and an argument with more
+  is marked as having choices which aren't listed. Choices which are an iterator aren't listed at
+  all, since listing them would use up what `argparse` checks each value against, and are marked the
+  same way.
 - **Commands with no parser.** A command with no parser is described by its docstring alone.
 - **The cost of rebuilding.** Rebuilding takes time in proportion to the number of parsers, and in a
   terminal session it happens twice for each command: when the command ends, and before the next
