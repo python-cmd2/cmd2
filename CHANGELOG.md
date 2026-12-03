@@ -6,6 +6,12 @@
 - Enhancements
     - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
       It was the private `_get_command_category()`.
+    - Added `Cmd.get_argparse_command_spec()`, which returns what `@with_argparser` or
+      `@with_annotated` recorded for a command: the source of its parser, and whether argparse is
+      given its arguments with their quotes. `ArgparseCommandSpec` is now frozen, so its fields
+      cannot be reassigned. A parser given to `@with_argparser` is the spec's `parser_source`
+      itself, shared by every application which has not built the command's parser yet: to change
+      one application's parser, change the one which `self.command_parsers.get(func)` returns.
 
 ## 4.4.5 (2026-12-02)
 
