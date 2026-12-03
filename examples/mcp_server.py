@@ -46,6 +46,7 @@ The page which documents the example: https://cmd2.readthedocs.io/en/latest/exam
 
 import argparse
 import contextlib
+import copy
 import importlib
 import inspect
 import itertools
@@ -120,7 +121,7 @@ class Argument:
     required: bool
     min_values: int
     max_values: int | None  # None when unbounded
-    takes_rest_of_line: bool  # nargs=argparse.REMAINDER
+    takes_rest_of_line: bool  # nargs=argparse.REMAINDER, or argparse.PARSER, which takes one value first
     default: Any  # None when there is none worth stating
     choices: tuple[str, ...] | None  # None unless choices= was given
     dynamic_choices: bool  # a choices_provider or a completer; never called
@@ -151,7 +152,7 @@ def _value_range(action: argparse.Action) -> tuple[int, int | None]:
         return 0, 1
     if nargs in (argparse.ZERO_OR_MORE, argparse.REMAINDER):
         return 0, None
-    if nargs == argparse.ONE_OR_MORE:
+    if nargs in (argparse.ONE_OR_MORE, argparse.PARSER):  # PARSER: one value, then the rest of the line
         return 1, None
     return int(nargs), int(nargs)
 
@@ -204,7 +205,7 @@ def describe_argument(action: argparse.Action) -> Argument:
         required=bool(action.required) if is_option else low >= 1,
         min_values=low,
         max_values=high,
-        takes_rest_of_line=action.nargs == argparse.REMAINDER,
+        takes_rest_of_line=action.nargs in (argparse.REMAINDER, argparse.PARSER),
         default=_describe_default(action),
         choices=None if action.choices is None else tuple(plain_text(str(choice)) for choice in action.choices),
         dynamic_choices=action.get_choices_provider() is not None or action.get_completer() is not None,
@@ -217,7 +218,9 @@ def describe_argument(action: argparse.Action) -> Argument:
 class ExclusiveGroup:
     """Arguments of which at most one may be given."""
 
-    arguments: tuple[str, ...]  # the names of the arguments which exclude each other
+    # The arguments which exclude each other: an option by its first flag ("--follow"), a positional by its name. Two
+    # options may share a destination, and so a name, but never a flag.
+    arguments: tuple[str, ...]
     required: bool  # one of them must be given
 
 
@@ -244,6 +247,37 @@ class Description:
     subcommands: tuple[Subcommand, ...]
     subcommand_required: bool
     error: str | None  # why it could not be described; else None
+
+
+def _without_hidden_subcommands(parser: Cmd2ArgumentParser) -> Cmd2ArgumentParser:
+    """Return the parser, or a copy to render whose usage and help leave out the subcommands added with help=SUPPRESS.
+
+    argparse leaves no such subcommand out: usage lists it among the choices, and help lists it with ==SUPPRESS== for its
+    help. The parser itself is never changed. The copy is shallow; its lists of actions and the group which holds the
+    subcommands are its own, and name a copy of the subcommands' action which knows only the subcommands help shows.
+    """
+    try:
+        action = parser.get_subparsers_action()
+    except ValueError:
+        return parser
+    # As in _describe_subcommands(), each subcommand added with help= has a pseudo action, named for it, here.
+    hidden = {id(action.choices[choice.dest]) for choice in action._choices_actions if choice.help == argparse.SUPPRESS}
+    if not hidden:
+        return parser
+    shown = copy.copy(action)
+    shown.choices = {name: subparser for name, subparser in action.choices.items() if id(subparser) not in hidden}
+    shown._choices_actions = [choice for choice in action._choices_actions if choice.help != argparse.SUPPRESS]
+    rendered = copy.copy(parser)
+    rendered._actions = [shown if each is action else each for each in parser._actions]
+    rendered._action_groups = []
+    for group in parser._action_groups:
+        if any(each is action for each in group._group_actions):
+            own = copy.copy(group)
+            own._group_actions = [shown if each is action else each for each in group._group_actions]
+            rendered._action_groups.append(own)
+        else:
+            rendered._action_groups.append(group)
+    return rendered
 
 
 def _format_at_help_width(parser: Cmd2ArgumentParser) -> tuple[str, str]:
@@ -276,6 +310,11 @@ def _is_described(action: argparse.Action) -> bool:
     if isinstance(action, (argparse._HelpAction, argparse._SubParsersAction)):
         return False
     return action.help != argparse.SUPPRESS
+
+
+def _exclusive_name(argument: Argument) -> str:
+    """Name an argument as an exclusive group does: an option by its first flag, a positional by its name."""
+    return argument.flags[0] if argument.flags else argument.name
 
 
 def _describe_subcommands(
@@ -312,18 +351,18 @@ def _describe_subcommands(
 def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict[str, Description]:
     """Describe a parser under its path, and every subcommand under it at every depth under its own path.
 
-    A subcommand's alias is a second key for the same object.
+    A subcommand is there once, under its name: answer_describe_command() finds one by an alias through its parent.
     """
     # argparse has no public way to list a parser's arguments or its mutually exclusive groups.
     actions = [action for action in parser._actions if _is_described(action)]
     described = {id(action): describe_argument(action) for action in actions}
     groups: list[ExclusiveGroup] = []
     for group in parser._mutually_exclusive_groups:  # private, as above
-        members = tuple(described[id(a)].name for a in group._group_actions if id(a) in described)
+        members = tuple(_exclusive_name(described[id(a)]) for a in group._group_actions if id(a) in described)
         if len(members) >= 2:
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
     required, subcommands, children = _describe_subcommands(parser)
-    usage, help_text = _format_at_help_width(parser)
+    usage, help_text = _format_at_help_width(_without_hidden_subcommands(parser))
     result = {
         path: Description(
             path=path,
@@ -340,10 +379,7 @@ def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict
     }
     for (name, subparser), subcommand in zip(children, subcommands, strict=True):
         child_path = f"{path} {name}"
-        found = describe_parser(subparser, child_path, subcommand.summary)
-        result.update(found)
-        for alias in subcommand.aliases:
-            result[f"{path} {alias}"] = found[child_path]
+        result.update(describe_parser(subparser, child_path, subcommand.summary))
     return result
 
 
@@ -400,7 +436,7 @@ class Snapshot:
     generation: int
     built_at: str  # local time with its offset, ISO 8601, to the second
     commands: tuple[Command, ...]  # in the order help sorts them
-    descriptions: Mapping[str, Description]  # by path, every depth, alias paths included
+    descriptions: Mapping[str, Description]  # by path, every depth, each subcommand by its name and not its aliases
     help_topics: tuple[str, ...]  # the topics which are not commands
     shortcuts: tuple[Shortcut, ...]
     aliases: tuple[Alias, ...]
@@ -598,18 +634,21 @@ def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescript
     """Describe a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError."""
     words = command.split()
     path = " ".join(words)
-    description = snapshot.descriptions.get(path)
+    description = snapshot.descriptions.get(words[0]) if words else None
     if description is None:
-        # The longest part of the path which exists says what could have followed it.
-        for count in range(len(words) - 1, 0, -1):
-            parent = snapshot.descriptions.get(" ".join(words[:count]))
-            if parent is not None:
-                names = ", ".join(subcommand.name for subcommand in parent.subcommands)
-                if names:
-                    raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
-                raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
         names = ", ".join(listed.name for listed in snapshot.commands)
         raise UnknownCommandError(f'There is no command "{path}". The commands are: {names}.')
+    # Each word after the first is a subcommand of the one before it, by its name or by an alias, as argparse takes it.
+    # The walk stops at the first word which is not, and that word's parent says what could have followed it.
+    for word in words[1:]:
+        parent = description
+        found = next((sub for sub in parent.subcommands if word == sub.name or word in sub.aliases), None)
+        description = None if found is None else snapshot.descriptions.get(f"{parent.path} {found.name}")
+        if description is None:
+            names = ", ".join(subcommand.name for subcommand in parent.subcommands)
+            if names:
+                raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
+            raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
     return CommandDescription(generation=snapshot.generation, built_at=snapshot.built_at, description=description)
 
 
@@ -770,6 +809,7 @@ class _Run:
         self.server: Any = None  # the uvicorn.Server
         self.worker: threading.Thread | None = None  # a daemon, named f"mcp-server-{number}"; set once it has started
         self.stop_requested = False  # mcp_stop() was called for it
+        self.stop_finished = False  # a call of mcp_stop() did all it does; Ctrl-C can cut one short before then
         self.abandoned = False  # mcp_stop()'s wait ended before the worker had recorded its outcome
         self.outcome: str | None = None  # "stopped", "failed" or "cancelled", set by the worker when it ends
         self.detail: str | None = None  # the error it ended with, as text
@@ -1011,21 +1051,22 @@ class McpServerMixin(_Base):
     def mcp_stop(self) -> None:
         """Stop serving: undo what the start got done, in whatever state it finds the run.
 
-        Does nothing when there is no run, or when it has been stopped already. Otherwise it asks the server to stop, and
-        waits a while for the worker. Whether the worker has ended or not, it then closes the socket, and lets go of the
-        logging, or leaves that to a worker which is still alive. Ctrl-C during the wait does not prevent that; it is
-        raised once it is done. The run stays, so that mcp_status() can say what became of it; the next start replaces it.
+        Does nothing when there is no run, or when a stop of it has finished already. A stop which Ctrl-C cut short before
+        it had finished is finished by the next one, so stopping again is always enough. Otherwise it asks the server to
+        stop, and waits a while for the worker. Whether the worker has ended or not, it then closes the socket, and lets go
+        of the logging, or leaves that to a worker which is still alive. Ctrl-C during the wait does not prevent that; it
+        is raised once it is done. The run stays, so that mcp_status() can say what became of it; the next start replaces it.
         """
         run = self._mcp_run
         if run is None:
             return
         with run.lock:
-            if run.stop_requested:
+            if run.stop_finished:
                 return
             run.stop_requested = True  # from now on run.serving() is false and mcp_url is None
-        try:
             if run.server is not None:
                 run.server.should_exit = True
+        try:
             if run.worker is not None:
                 run.worker.join(self.MCP_STOP_TIMEOUT)  # never with the lock held: the worker takes it to record its outcome
         finally:
@@ -1041,6 +1082,8 @@ class McpServerMixin(_Base):
                     run.sock.close()  # uvicorn closes it too, unless it never took it
             if worker is None or not worker.is_alive():
                 run.release_logging()
+            with run.lock:
+                run.stop_finished = True  # only now: a stop which an interrupt ended before this line is done again
 
     @property
     def mcp_url(self) -> str | None:
@@ -1376,12 +1419,12 @@ class FleetConsole(McpServerMixin, cmd2.Cmd):
     @cmd2.as_subcommand_to("plugin", "load", plugin_load_parser, help="load a plugin")
     def plugin_load(self, _: argparse.Namespace) -> None:
         """Load the backups plugin, which adds "backup" and "restore"."""
-        try:
-            self.register_command_set(self.backups)
-        except ValueError:  # it is registered already
+        # Asked first, so that any error which registering raises is a real one, and reaches cmd2's handler as it is.
+        if self.backups in self.find_commandsets(BackupCommands):
             self.pwarning("The backups plugin is loaded already.")
-        else:
-            self.poutput("Loaded the backups plugin: backup, restore.")
+            return
+        self.register_command_set(self.backups)
+        self.poutput("Loaded the backups plugin: backup, restore.")
 
     plugin_unload_parser = Cmd2ArgumentParser(description="Unload a plugin, which removes its commands.")
     plugin_unload_parser.add_argument("name", choices=["backups"], help="the plugin to unload")
@@ -1389,12 +1432,12 @@ class FleetConsole(McpServerMixin, cmd2.Cmd):
     @cmd2.as_subcommand_to("plugin", "unload", plugin_unload_parser, help="unload a plugin")
     def plugin_unload(self, _: argparse.Namespace) -> None:
         """Unload the backups plugin."""
-        try:
-            self.unregister_command_set(self.backups)
-        except ValueError:  # it is not registered
+        # Asked first: unregistering a command set which is not registered does nothing, and says nothing.
+        if self.backups not in self.find_commandsets(BackupCommands):
             self.pwarning("The backups plugin is not loaded.")
-        else:
-            self.poutput("Unloaded the backups plugin.")
+            return
+        self.unregister_command_set(self.backups)
+        self.poutput("Unloaded the backups plugin.")
 
     maintenance_parser = Cmd2ArgumentParser(description="Turn maintenance on, which disables the deployment commands.")
     maintenance_parser.add_argument("state", choices=["on", "off"], help="on disables the Deployments category")

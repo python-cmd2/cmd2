@@ -109,6 +109,7 @@ def _argument(*flags: str, **kwargs: Any) -> Any:
         (("names",), {"nargs": (1, 3)}, 1, 3, False, True),
         (("names",), {"nargs": (2,)}, 2, None, False, True),
         (("rest",), {"nargs": argparse.REMAINDER}, 0, None, True, False),
+        (("words",), {"nargs": argparse.PARSER}, 1, None, True, True),  # one value, then the rest of the line, flags too
         (("--dry-run",), {"action": "store_true"}, 0, 0, False, False),
         (("--version",), {"required": True}, 1, 1, False, True),
         (("--env",), {}, 1, 1, False, False),
@@ -208,7 +209,7 @@ class ParserApp(cmd2.Cmd):
     server_tag_parser = cmd2.Cmd2ArgumentParser()
     server_tag_parser.add_subparsers(title="subcommands")
 
-    @cmd2.as_subcommand_to("server", "tag", server_tag_parser, help="Change a server's tags.")
+    @cmd2.as_subcommand_to("server", "tag", server_tag_parser, help="Change a server's tags.", aliases=["t"])
     def server_tag(self, ns: argparse.Namespace) -> None:
         ns.cmd2_subcommand_func(ns)
 
@@ -293,14 +294,12 @@ def test_parser_subcommands_three_deep_by_path() -> None:
     assert set(found) == {
         "server",
         "server list",
-        "server ls",
         "server add",
         "server tag",
         "server tag add",
         "server tag remove",
     }
-    assert found["server ls"] is found["server list"]
-    assert found["server list"].path == "server list"
+    assert found["server list"].path == "server list"  # each subcommand once, by its name: not by "ls" or "t"
     assert [argument.name for argument in found["server tag add"].arguments] == ["name", "tag"]  # no -h
     assert found["server"].summary == "a summary"
     assert found["server tag"].summary == "Change a server's tags."
@@ -329,11 +328,47 @@ def test_parser_leaves_out_a_suppressed_subcommand_with_its_alias() -> None:
     assert argparse.SUPPRESS not in summaries
 
 
+def test_parser_usage_and_help_leave_out_a_suppressed_subcommand_without_changing_the_parser() -> None:
+    app = ParserApp()
+    account = _descriptions(app, "account")["account"]
+    for text in (account.usage, account.help):
+        assert "purge" not in text
+        assert "wipe" not in text
+        assert argparse.SUPPRESS not in text  # argparse itself shows "purge (wipe)  ==SUPPRESS==" in help
+    assert "{list,show}" in account.usage
+    assert "List the accounts." in account.help  # the subcommands which help lists are still there
+    func = app.get_command_func("account")
+    assert func is not None
+    parser = app.command_parsers.get(func)
+    assert parser is not None
+    assert "{list,purge,wipe,show}" in parser.format_usage()  # the parser which "help account" uses is as it was
+    assert "purge" in parser.get_subparsers_action().choices
+
+
 def test_parser_exclusive_groups() -> None:
     logs = _descriptions(ParserApp(), "logs")["logs"]
-    assert logs.exclusive_groups == (ex.ExclusiveGroup(arguments=("follow", "since"), required=False),)
+    assert logs.exclusive_groups == (ex.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
     pick = _descriptions(ParserApp(), "pick")["pick"]
-    assert pick.exclusive_groups == (ex.ExclusiveGroup(arguments=("first", "last"), required=True),)
+    assert pick.exclusive_groups == (ex.ExclusiveGroup(arguments=("--first", "--last"), required=True),)
+
+
+def test_parser_exclusive_groups_name_options_which_share_a_destination_apart() -> None:
+    parser = cmd2.Cmd2ArgumentParser()
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("-a", "--add", dest="mode", action="store_const", const="add")
+    group.add_argument("--remove", dest="mode", action="store_const", const="remove")
+    either = parser.add_mutually_exclusive_group()
+    either.add_argument("target", nargs="?")
+    either.add_argument("--all", action="store_true")
+    mode = ex.describe_parser(parser, "mode", "a summary")["mode"]
+    assert mode.exclusive_groups == (
+        ex.ExclusiveGroup(arguments=("-a", "--remove"), required=True),  # not ("mode", "mode")
+        ex.ExclusiveGroup(arguments=("target", "--all"), required=False),  # a positional by its name
+    )
+    # Each one names exactly one argument: a flag of it, or the name of a positional.
+    for named in (name for group in mode.exclusive_groups for name in group.arguments):
+        matches = [argument for argument in mode.arguments if named in argument.flags or named == argument.name]
+        assert len(matches) == 1
 
 
 def test_parser_leaves_out_a_suppressed_argument() -> None:
@@ -544,6 +579,10 @@ def test_answer_describe_command() -> None:  # Review Focus 1
     answer = ex.answer_describe_command(snapshot, "  server   tag  add ")
     assert (answer.generation, answer.description.path) == (3, "server tag add")
     assert ex.answer_describe_command(snapshot, "server ls").description.path == "server list"
+    assert ex.answer_describe_command(snapshot, "server t").description.path == "server tag"
+    assert ex.answer_describe_command(snapshot, "server t add").description.path == "server tag add"  # an alias at any depth
+    with pytest.raises(ex.UnknownCommandError, match='"server tag" has: add, remove'):
+        ex.answer_describe_command(snapshot, "server t nonesuch")
     for missing in ("nonesuch", "", "gated", "secret"):
         with pytest.raises(ex.UnknownCommandError) as raised:
             ex.answer_describe_command(snapshot, missing)
@@ -552,6 +591,29 @@ def test_answer_describe_command() -> None:  # Review Focus 1
     with pytest.raises(ex.UnknownCommandError) as raised:
         ex.answer_describe_command(snapshot, "server nonesuch")
     assert {"list", "add", "tag"} <= set(re.findall(r"\w+", str(raised.value)))
+
+
+def test_describing_a_long_unknown_line_looks_up_no_further_than_the_path_which_exists() -> None:
+    snapshot = ex.build_snapshot(SnapshotApp(), 3)
+    looked_up: list[str] = []
+
+    class Noting(dict):
+        def get(self, key: str, default: Any = None) -> Any:
+            looked_up.append(key)
+            return super().get(key, default)
+
+        def __getitem__(self, key: str) -> Any:
+            looked_up.append(key)
+            return super().__getitem__(key)
+
+    snapshot = dataclasses.replace(snapshot, descriptions=Noting(snapshot.descriptions))
+    pasted = " word" * 5000  # a whole script, say, given in place of a command
+    for line, known in (("server tag nonesuch" + pasted, 2), ("nonesuch" + pasted, 0)):
+        looked_up.clear()
+        with pytest.raises(ex.UnknownCommandError):
+            ex.answer_describe_command(snapshot, line)
+        assert len(looked_up) <= known + 1  # one for each word of the path which exists, and one more at most
+        assert all(len(key.split()) <= known + 1 for key in looked_up)
 
 
 def test_describing_a_suppressed_subcommand_is_an_error_as_for_a_hidden_command() -> None:
@@ -1183,16 +1245,38 @@ def test_shared_logging_records_are_copied_under_the_handlers_lock() -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-@pytest.fixture
-def sdk() -> None:
-    """Skip a test where the MCP SDK is not installed, unless this run exists to run it."""
+def _require_sdk() -> None:
+    """Skip the test where version 2 of the MCP SDK is not installed, unless this run exists to run it.
+
+    mcp.server.mcpserver is new in version 2, and the example imports it, so it is what is asked for: "mcp" alone would
+    let version 1 through, and the test would fail when the server started instead of being skipped.
+    """
     if os.environ.get("CMD2_EXAMPLE_TESTS_NEED_SDK"):
-        import mcp  # noqa: F401  (a failure here fails the test: the CI job of Task 10 sets the variable)
+        import mcp.server.mcpserver  # noqa: F401  (a failure here fails the test: the CI job of Task 10 sets the variable)
         import uvicorn  # noqa: F401
 
         return
-    pytest.importorskip("mcp")
+    pytest.importorskip("mcp.server.mcpserver")
     pytest.importorskip("uvicorn")
+
+
+@pytest.fixture
+def sdk() -> None:
+    _require_sdk()
+
+
+def test_the_sdk_check_wants_version_2_of_the_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Where version 1 of the SDK is installed, "mcp" and "uvicorn" import, but "mcp.server.mcpserver", which the example
+    # imports, does not. Empty modules stand in for the two, and None in sys.modules makes the third fail to import.
+    monkeypatch.setitem(sys.modules, "mcp", ModuleType("mcp"))
+    monkeypatch.setitem(sys.modules, "uvicorn", ModuleType("uvicorn"))
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
+    monkeypatch.delenv("CMD2_EXAMPLE_TESTS_NEED_SDK", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        _require_sdk()
+    monkeypatch.setenv("CMD2_EXAMPLE_TESTS_NEED_SDK", "1")
+    with pytest.raises(ImportError):
+        _require_sdk()
 
 
 CLIENT = """
@@ -1742,6 +1826,49 @@ def test_status_prefers_a_problem_then_a_failure_then_a_stop_then_how_the_worker
     assert app.mcp_status()[0] == "No MCP server: it failed (RuntimeError: a defect)"
     run.problem = "MCP server not started on port 0: the reason. Continuing without it."
     assert app.mcp_status()[0] == f"No MCP server: {run.problem}"
+
+
+def test_a_stop_which_ctrl_c_cut_short_is_finished_by_the_next_stop() -> None:
+    app = RebuildApp(mcp_port=0)
+    run = app._mcp_run = ex._Run(0)  # a run whose fields are set here as a start would set them
+    told = threading.Event()
+
+    class Server:
+        """Stands in for uvicorn's: Ctrl-C arrives just as the first stop tells it to exit."""
+
+        started = True
+        interrupted = False
+
+        @property
+        def should_exit(self) -> bool:
+            return told.is_set()
+
+        @should_exit.setter
+        def should_exit(self, value: bool) -> None:
+            if not self.interrupted:
+                self.interrupted = True
+                raise KeyboardInterrupt
+            told.set()
+
+    run.server = Server()
+    run.sock = socket.socket()
+    run.take_logging()
+    run.worker = threading.Thread(target=told.wait, args=(30,), name="mcp-server-test", daemon=True)  # ends once told
+    run.worker.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            app.mcp_stop()
+        app.mcp_stop()  # not "stopped already": the first stop did not get as far as telling the server
+        assert told.is_set()
+        run.worker.join(30)
+        assert not run.worker.is_alive()
+        assert run.sock.fileno() == -1
+        assert (run.abandoned, run._holds_logging) == (False, False)
+        assert app.mcp_url is None
+    finally:
+        told.set()
+        run.sock.close()
+        run.release_logging()
 
 
 def test_status_shows_a_library_record_whose_arguments_do_not_fit_its_format() -> None:
@@ -2571,7 +2698,7 @@ def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
     assert deploy["dry_run"].max_values == 0
     lines = next(argument for argument in found["logs"].arguments if argument.name == "lines")
     assert (lines.type, lines.flags) == ("int", ("-n", "--lines"))
-    assert found["logs"].exclusive_groups == (ex.ExclusiveGroup(arguments=("follow", "since"), required=False),)
+    assert found["logs"].exclusive_groups == (ex.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
     restart = found["restart"].arguments[0]
     assert (restart.min_values, restart.max_values) == (1, 3)
     assert any(argument.dynamic_choices for description in found.values() for argument in description.arguments)
@@ -2588,6 +2715,14 @@ def test_the_demonstration_loads_and_unloads_a_command_set(fleet) -> None:
     assert loaded > before
     fleet.onecmd_plus_hooks("plugin unload backups")
     assert {command.name for command in fleet.mcp_snapshot.commands} == before
+
+
+def test_the_demonstration_says_when_the_plugin_is_loaded_already_or_is_not_loaded(fleet) -> None:
+    assert run_cmd(fleet, "plugin unload backups") == ([], ["The backups plugin is not loaded."])
+    assert run_cmd(fleet, "plugin load backups") == (["Loaded the backups plugin: backup, restore."], [])
+    assert run_cmd(fleet, "plugin load backups") == ([], ["The backups plugin is loaded already."])
+    assert run_cmd(fleet, "plugin unload backups") == (["Unloaded the backups plugin."], [])
+    assert run_cmd(fleet, "plugin unload backups") == ([], ["The backups plugin is not loaded."])
 
 
 def test_the_demonstration_disables_and_enables_a_category(fleet) -> None:
