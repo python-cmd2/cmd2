@@ -754,6 +754,30 @@ def test_static_subcommands(static_subcommands_app) -> None:
     assert completions.to_strings() == Completions.from_values(["diced", "quartered"]).to_strings()
 
 
+class ColorPlugin:
+    class Commands(cmd2.CommandSet):
+        def __init__(self, colors: list[str]) -> None:
+            super().__init__()
+            self.colors = colors
+
+        def complete_color(self, text: str, line: str, begidx: int, endidx: int) -> Completions:
+            return self._cmd.basic_complete(text, line, begidx, endidx, self.colors)
+
+        paint_parser = cmd2.Cmd2ArgumentParser()
+        paint_parser.add_argument("color", completer=complete_color)
+
+        @cmd2.with_argparser(paint_parser)
+        def do_paint(self, ns: argparse.Namespace) -> None:
+            self._cmd.poutput(ns.color)
+
+
+def test_nested_command_set_completer(manual_command_sets_app) -> None:
+    manual_command_sets_app.register_command_set(ColorPlugin.Commands(["blue", "green"]))
+    line = "paint "
+    completions = manual_command_sets_app.complete("", line, len(line), len(line))
+    assert completions.to_strings() == ("blue", "green")
+
+
 complete_states_expected_self = None
 
 

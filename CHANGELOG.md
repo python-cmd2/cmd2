@@ -4,6 +4,8 @@
     - Tab completion now works when a `choices_provider` or `completer` is a module-level lambda.
       `get_defining_class()` also handles functions whose module cannot be found and unbound methods
       of nested classes without raising `AttributeError`.
+    - Unbound completers defined on a nested `CommandSet` now receive the registered command set as
+      `self`. Previously, they received the application, which could cause tab completion to fail.
     - `history /` and `History.regex_search("/")` now return only history entries containing a
       forward slash. Previously, a lone slash was treated as an empty regex and matched every entry.
     - Macros now expand `{1}` correctly when it is followed by an escaped `{{1}}`. For example,

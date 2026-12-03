@@ -89,3 +89,20 @@ def test_get_defining_class_module_level_lambda() -> None:
     # A module-level lambda's __qualname__ is "<lambda>", which isn't an attribute of its module
     assert cu.get_defining_class(module_level_lambda) is None
     assert cu.get_defining_class(functools.partial(module_level_lambda)) is None
+
+
+class Outer:
+    class Inner(ParentClass):
+        def method(self) -> None:
+            pass
+
+
+def test_get_defining_class_nested_class() -> None:
+    assert cu.get_defining_class(Outer.Inner.method) is Outer.Inner
+    assert cu.get_defining_class(functools.partial(Outer.Inner.method)) is Outer.Inner
+    assert cu.get_defining_class(Outer.Inner.parent_only_func) is ParentClass
+
+
+def test_get_defining_class_nested_class_in_unknown_module(monkeypatch) -> None:
+    monkeypatch.setattr(Outer.Inner.method, "__module__", "missing_cmd2_test_module")
+    assert cu.get_defining_class(Outer.Inner.method) is None
