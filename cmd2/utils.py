@@ -1589,9 +1589,10 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
                 return cls
         meth = getattr(meth, "__func__", meth)  # fallback to __qualname__ parsing
     if inspect.isfunction(meth):
-        cls = getattr(inspect.getmodule(meth), meth.__qualname__.split(".<locals>", 1)[0].rsplit(".", 1)[0])
-        if isinstance(cls, type):
-            return cls
+        # The name isn't necessarily in the module, as with a module-level lambda whose __qualname__ is "<lambda>"
+        owner = getattr(inspect.getmodule(meth), meth.__qualname__.split(".<locals>", 1)[0].rsplit(".", 1)[0], None)
+        if isinstance(owner, type):
+            return owner
     return cast(type, getattr(meth, "__objclass__", None))  # handle special descriptor objects
 
 
