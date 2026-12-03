@@ -3684,14 +3684,16 @@ class Cmd:
 
         [@with_argparser][cmd2.with_argparser] and [@with_annotated][cmd2.with_annotated] record
         the source of the command's parser and whether argparse is given the command's arguments
-        with their quotes (``preserve_quotes``). The parser which the command uses is
-        ``self.command_parsers.get(func)``.
+        with their quotes (``preserve_quotes``). The spec's fields cannot be reassigned, but its
+        ``parser_source`` is what the decorator was given, which every application shares. The
+        parser which this application's command uses is ``self.command_parsers.get(func)``, and is
+        the one to change.
 
         :param func: the bound ``do_*`` method of the command, as returned by
                      [get_command_func()][cmd2.Cmd.get_command_func]. While a command is disabled,
                      the function which stands in for it carries its spec.
-        :return: the command's spec, which is frozen, or None for a command which neither decorator
-                 made, such as one made with [@with_argument_list][cmd2.with_argument_list]
+        :return: the command's spec, or None for a command which neither decorator made, such as one
+                 made with [@with_argument_list][cmd2.with_argument_list]
         """
         spec: ArgparseCommandSpec | None = getattr(func, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
         return spec
