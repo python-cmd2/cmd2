@@ -305,11 +305,17 @@ class ArgparseCompleter:
                 flag_arg_state = None
                 action = None
 
+                # A flag can carry its value in the same token (--flag=value)
+                flag_name = token
+                explicit_arg: str | None = None
+                if token not in self._flag_to_action and "=" in token:
+                    flag_name, _, explicit_arg = token.partition("=")
+
                 # Does the token match a known flag?
-                if token in self._flag_to_action:
-                    action = self._flag_to_action[token]
+                if flag_name in self._flag_to_action:
+                    action = self._flag_to_action[flag_name]
                 elif self._parser.allow_abbrev:
-                    candidates_flags = [flag for flag in self._flag_to_action if flag.startswith(token)]
+                    candidates_flags = [flag for flag in self._flag_to_action if flag.startswith(flag_name)]
                     if len(candidates_flags) == 1:
                         action = self._flag_to_action[candidates_flags[0]]
 
@@ -339,8 +345,12 @@ class ArgparseCompleter:
 
                     # Keep track of this flag if it can receive arguments
                     if new_arg_state.max > 0:
-                        flag_arg_state = new_arg_state
-                        skip_remaining_flags = flag_arg_state.is_remainder
+                        if explicit_arg is not None:
+                            # The value was in the same token, so the flag is finished
+                            consume_argument(new_arg_state, explicit_arg)
+                        else:
+                            flag_arg_state = new_arg_state
+                            skip_remaining_flags = flag_arg_state.is_remainder
 
             # Check if token is a flag's argument
             elif flag_arg_state is not None:

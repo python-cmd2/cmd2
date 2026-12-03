@@ -1071,6 +1071,33 @@ def test_complete_mutex_group(ac_app, command_and_args, text, output_contains, f
     assert output_contains in completions.error
 
 
+@pytest.mark.parametrize(
+    ("command_and_args", "text", "output_contains", "first_match"),
+    [
+        # A flag with its value attached completes the mutex group, so no other flag name will complete.
+        ("mutex --flag=flag_val", "--oth", "", None),
+        # The flag name is abbreviated.
+        ("mutex --fl=flag_val", "--oth", "", None),
+        # The other flag is rejected as it is with a separate value.
+        ("mutex --flag=flag_val --other", "", "-o/--other_flag: not allowed with argument -f/--flag", None),
+        # The attached value finishes the flag, so the optional positional is skipped and last_arg shows its hint.
+        ("mutex --flag=flag_val", "", "the last arg", None),
+    ],
+)
+def test_complete_flag_with_equals_value(ac_app, command_and_args, text, output_contains, first_match) -> None:
+    line = f"{command_and_args} {text}"
+    endidx = len(line)
+    begidx = endidx - len(text)
+
+    completions = ac_app.complete(text, line, begidx, endidx)
+    if first_match is None:
+        assert not completions
+    else:
+        assert first_match == completions[0].text
+
+    assert output_contains in completions.error or output_contains in completions.hint
+
+
 def test_single_prefix_char() -> None:
     from cmd2.argparse_completer import (
         _single_prefix_char,
