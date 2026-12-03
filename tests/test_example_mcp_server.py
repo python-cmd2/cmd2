@@ -677,6 +677,13 @@ class SpacedApp(cmd2.Cmd):
     owner_list = owner_subcommands.add_parser("list all", help="List all of an owner's reports.")
     owner_list.add_subparsers(title="subcommands").add_parser("x y", help="Go deeper.")
 
+    # argparse is given each word of kept with its quotation marks.
+    kept_parser = cmd2.Cmd2ArgumentParser()
+    kept_subcommands = kept_parser.add_subparsers(title="subcommands")
+    _recorded(kept_subcommands, '"list all"', "List all, by a name with quotation marks in it.")
+    _recorded(kept_subcommands, "list all", "List all, by a name without them.")
+    _recorded(kept_subcommands, "show", "Show one.")
+
     def __init__(self) -> None:
         super().__init__(terminators=[";", "&"])
         self.ran: str | None = None
@@ -688,6 +695,10 @@ class SpacedApp(cmd2.Cmd):
     @cmd2.with_argparser(owner_parser)
     def do_owner(self, _: argparse.Namespace) -> None:
         pass
+
+    @cmd2.with_argparser(kept_parser, preserve_quotes=True)
+    def do_kept(self, args: argparse.Namespace) -> None:
+        self.ran = getattr(args, "ran", None)
 
 
 def test_describing_a_subcommand_whose_name_has_a_space_takes_it_quoted_as_the_prompt_does() -> None:
@@ -736,7 +747,7 @@ def test_every_path_served_runs_at_the_prompt_the_subcommand_which_it_describes(
     app = SpacedApp()
     snapshot = ex.build_snapshot(app, 1)
     for path, description in snapshot.descriptions.items():
-        if path.startswith("report "):
+        if path.startswith(("report ", "kept ")):
             app.ran = None
             app.onecmd_plus_hooks(path)
             assert app.ran == description.summary, path
@@ -782,6 +793,21 @@ def test_usage_help_and_aliases_name_a_subcommand_only_by_the_names_which_can_be
     assert re.search(r"weekly \(wk\) +Report weekly\.", report.help)
     # The parser which the prompt uses is as it was.
     assert list(parser.get_subparsers_action().choices) == ["show", "a' \"b", "d' \"y", "daily", "weekly", "w' \"k", "wk"]
+
+
+def test_the_subcommands_of_a_command_which_keeps_its_quotes_are_typed_as_argparse_is_given_them() -> None:
+    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    # argparse is given "list all" with its quotation marks, so that is the name it is typed for. No word reaches the
+    # subcommand named list all without them.
+    assert {path for path in snapshot.descriptions if path.startswith("kept ")} == {'kept "list all"', "kept show"}
+    assert [each.name for each in snapshot.descriptions["kept"].subcommands] == ['"list all"', "show"]
+    assert snapshot.descriptions["kept"].usage == 'Usage: kept [-h] {"list all",show} ...'
+    quoted = ex.answer_describe_command(snapshot, 'kept "list all"').description
+    assert (quoted.summary, quoted.usage) == ("List all, by a name with quotation marks in it.", 'Usage: kept "list all" [-h]')
+    with pytest.raises(ex.UnknownCommandError):
+        ex.answer_describe_command(snapshot, "kept 'list all'")  # argparse is given 'list all', with these quotes
+    # A command which takes its quotes off is read as before.
+    assert ex.answer_describe_command(snapshot, "report 'list all'").description.path == 'report "list all"'
 
 
 def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:

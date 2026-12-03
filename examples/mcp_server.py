@@ -338,7 +338,44 @@ def _exclusive_name(argument: Argument) -> str:
     return argument.flags[0] if argument.flags else argument.name
 
 
-def _describe_subcommands(parser: Cmd2ArgumentParser, statements: StatementParser) -> tuple[bool, list[_ShownSubcommand]]:
+@dataclass(frozen=True)
+class _Reading:
+    """How the prompt reads the words typed after a command's name, and gives them to its parser."""
+
+    statements: StatementParser  # with the application's terminators, which is all that such a word depends on
+    keeps_quotes: bool  # the command's preserve_quotes: argparse is given each word with its quotation marks
+
+    def argument_for(self, word: str) -> str | None:
+        """The argument which argparse is given for a word typed after the command, or None where it is not one whole.
+
+        The prompt splits a word where it is not quoted at whitespace, a redirection character or a terminator. It
+        takes off the quotation marks around the word, not those inside it, unless the command keeps them.
+        """
+        try:
+            statement = self.statements.parse(f"command {word}")
+        except Cmd2ShlexError:  # a quotation which is never closed
+            return None
+        if statement.args != word or len(statement.argv) != 2:
+            return None
+        return statement.arg_list[0] if self.keeps_quotes else statement.argv[1]
+
+    def as_typed(self, name: str) -> str | None:
+        """A subcommand's name as it is typed at the prompt, or None where the prompt cannot take it whole.
+
+        It is typed as it is where the prompt takes it so, and otherwise quoted. A name with both quotation marks in
+        it and, say, a space cannot be typed at all, nor can a name with a space if the command keeps its quotes.
+        """
+        return next((typed for typed in (name, f'"{name}"', f"'{name}'") if self.argument_for(typed) == name), None)
+
+
+def _keeps_quotes(app: Cmd, name: str) -> bool:
+    """Whether argparse is given the command's arguments with their quotation marks: its preserve_quotes."""
+    func = app.get_command_func(name)
+    spec = None if func is None else app.get_argparse_command_spec(func)
+    return spec is not None and spec.preserve_quotes
+
+
+def _describe_subcommands(parser: Cmd2ArgumentParser, reading: _Reading) -> tuple[bool, list[_ShownSubcommand]]:
     """Return whether a subcommand is required, and each subcommand as its parent's description shows it.
 
     A subcommand added with help=argparse.SUPPRESS is left out, since help leaves it out of its list. So is one which
@@ -361,7 +398,7 @@ def _describe_subcommands(parser: Cmd2ArgumentParser, statements: StatementParse
         help_text = helps.get(names[0])  # argparse adds the primary name before its aliases
         if isinstance(help_text, str) and help_text == argparse.SUPPRESS:
             continue  # with its aliases, as a hidden command is left out
-        typable = [(name, typed) for name in names if (typed := _as_typed(plain_text(name), statements)) is not None]
+        typable = [(name, typed) for name in names if (typed := reading.as_typed(plain_text(name))) is not None]
         if not typable:
             continue
         subparser = action.choices[names[0]]
@@ -378,29 +415,6 @@ def _describe_subcommands(parser: Cmd2ArgumentParser, statements: StatementParse
             )
         )
     return bool(action.required), shown
-
-
-def _taken_as(word: str, statements: StatementParser) -> str | None:
-    """The argument which argparse is given for a word typed after a command, or None where the word is not one whole.
-
-    The prompt splits a word where it is not quoted at whitespace, a redirection character or a terminator, and takes
-    off the quotation marks around it, not those inside it. The statements are parsed with the application's
-    terminators, which is all that a word after the command depends on.
-    """
-    try:
-        statement = statements.parse(f"command {word}")
-    except Cmd2ShlexError:  # a quotation which is never closed
-        return None
-    return statement.argv[1] if statement.args == word and len(statement.argv) == 2 else None
-
-
-def _as_typed(name: str, statements: StatementParser) -> str | None:
-    """A subcommand's name as it is typed at the prompt, or None where the prompt cannot take it whole.
-
-    It is typed as it is where the prompt takes it so, and otherwise quoted. A name with both quotation marks in it
-    and, say, a space cannot be typed at all.
-    """
-    return next((typed for typed in (name, f'"{name}"', f"'{name}'") if _taken_as(typed, statements) == name), None)
 
 
 def _typed_prog(parent: Cmd2ArgumentParser, typed_parent_prog: str, child: Cmd2ArgumentParser, name: str, typed: str) -> str:
@@ -439,21 +453,28 @@ def _usage_and_help(parser: Cmd2ArgumentParser, prog: str, shown: Sequence[_Show
 
 
 def describe_parser(
-    parser: Cmd2ArgumentParser, path: str, summary: str, terminators: Collection[str] = (MULTILINE_TERMINATOR,)
+    parser: Cmd2ArgumentParser,
+    path: str,
+    summary: str,
+    terminators: Collection[str] = (MULTILINE_TERMINATOR,),
+    *,
+    keeps_quotes: bool = False,
 ) -> dict[str, Description]:
     """Describe a parser under its path, and every subcommand under it at every depth under its own path.
 
     A subcommand is there once, under its path as it is typed: its parent's, then its name, as it is where the prompt
-    takes it whole and otherwise quoted, which the application's terminators help decide. Its usage and help name it
+    takes it whole and otherwise quoted, which the application's terminators and the command's preserve_quotes
+    (keeps_quotes) help decide. Its usage and help name it
     the same way. A name which the prompt cannot take whole has no path which can be typed, and is left out wherever
     it would be named, as a hidden subcommand is: an alias which can be typed stands for a subcommand whose name
     cannot. answer_describe_command() finds one by an alias through its parent.
     """
-    return _describe_parser_as(parser, path, summary, StatementParser(terminators=terminators), parser.prog)
+    reading = _Reading(StatementParser(terminators=terminators), keeps_quotes)
+    return _describe_parser_as(parser, path, summary, reading, parser.prog)
 
 
 def _describe_parser_as(
-    parser: Cmd2ArgumentParser, path: str, summary: str, statements: StatementParser, prog: str
+    parser: Cmd2ArgumentParser, path: str, summary: str, reading: _Reading, prog: str
 ) -> dict[str, Description]:
     """describe_parser(), for a parser whose prog is rendered as the one given."""
     # argparse has no public way to list a parser's arguments or its mutually exclusive groups.
@@ -465,7 +486,7 @@ def _describe_parser_as(
         # A required group whose other members are hidden still requires its one visible member, as argparse does.
         if len(members) >= 2 or (group.required and members):
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
-    required, shown = _describe_subcommands(parser, statements)
+    required, shown = _describe_subcommands(parser, reading)
     usage, help_text = _usage_and_help(parser, prog, shown)
     result = {
         path: Description(
@@ -483,9 +504,7 @@ def _describe_parser_as(
     }
     for each in shown:
         child_prog = _typed_prog(parser, prog, each.parser, each.names[0], each.typed)
-        result.update(
-            _describe_parser_as(each.parser, f"{path} {each.typed}", each.subcommand.summary, statements, child_prog)
-        )
+        result.update(_describe_parser_as(each.parser, f"{path} {each.typed}", each.subcommand.summary, reading, child_prog))
     return result
 
 
@@ -548,6 +567,7 @@ class Snapshot:
     aliases: tuple[Alias, ...]
     macros: tuple[Macro, ...]
     typing: TypingRules
+    quotes_kept: frozenset[str]  # the commands whose preserve_quotes is set; not served, but used to find a path
     error: str | None  # why the whole build failed; else None
 
 
@@ -597,7 +617,8 @@ def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Descripti
         text = plain_text(inspect.cleandoc(func.__doc__)) if func.__doc__ else ""
         descriptions = {name: _unparsed_description(name, summary, text, None)}
     else:
-        descriptions = describe_parser(parser, name, summary, app.statement_parser.terminators)
+        terminators = app.statement_parser.terminators
+        descriptions = describe_parser(parser, name, summary, terminators, keeps_quotes=_keeps_quotes(app, name))
     top = descriptions[name]
     command = Command(
         name=plain_text(name),
@@ -626,6 +647,7 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
     """Describe the whole application. Call it on the main thread only: it asks cmd2 for every command's parser."""
     commands: list[Command] = []
     descriptions: dict[str, Description] = {}
+    quotes_kept: set[str] = set()
     visible = sorted(app.get_visible_commands(), key=DEFAULT_STR_SORT_KEY)
     for name in visible:
         if name in leave_out:
@@ -634,6 +656,9 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
             command, found = _describe_command(app, name)
         except Exception as exc:  # noqa: BLE001 - one command's failure is its own
             command, found = _failed_command(app, name, exc)
+        else:
+            if _keeps_quotes(app, name):
+                quotes_kept.add(command.name)
         commands.append(command)
         descriptions.update(found)
     parser = app.statement_parser
@@ -656,6 +681,7 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
             terminators=tuple(plain_text(t) for t in parser.terminators),
             multiline_commands=tuple(plain_text(c) for c in parser.multiline_commands),
         ),
+        quotes_kept=frozenset(quotes_kept),
         error=None,
     )
 
@@ -672,6 +698,7 @@ def failed_snapshot(generation: int, error: str) -> Snapshot:
         aliases=(),
         macros=(),
         typing=TypingRules(allow_redirection=False, terminators=(), multiline_commands=()),
+        quotes_kept=frozenset(),
         error=plain_text(error),
     )
 
@@ -748,22 +775,22 @@ def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescript
     except ValueError as error:  # a quotation which is never closed
         raise UnknownCommandError(f'"{command.strip()}" cannot be split into words as the prompt would: {error}.') from error
     path = " ".join(words)
-    statements = StatementParser(terminators=snapshot.typing.terminators)
     commands = {listed.name for listed in snapshot.commands}
     description = snapshot.descriptions.get(words[0]) if words and words[0] in commands else None
     if description is None:
         names = ", ".join(listed.name for listed in snapshot.commands)
         raise UnknownCommandError(f'There is no command "{path}". The commands are: {names}.')
+    reading = _Reading(StatementParser(terminators=snapshot.typing.terminators), words[0] in snapshot.quotes_kept)
     # Each word after the first is a subcommand of the one before it, by its name or by an alias, as argparse takes it.
     # The walk stops at the first word which is not, and that word's parent says what could have followed it.
     for word in words[1:]:
         parent = description
-        taken = _taken_as(word, statements)
+        taken = reading.argument_for(word)
         found = next((sub for sub in parent.subcommands if taken in (sub.name, *sub.aliases)), None)
-        typed = None if found is None else _as_typed(found.name, statements)
+        typed = None if found is None else reading.as_typed(found.name)
         description = None if typed is None else snapshot.descriptions.get(f"{parent.path} {typed}")
         if description is None:
-            names = ", ".join(filter(None, (_as_typed(subcommand.name, statements) for subcommand in parent.subcommands)))
+            names = ", ".join(filter(None, (reading.as_typed(subcommand.name) for subcommand in parent.subcommands)))
             if names:
                 raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
             raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')

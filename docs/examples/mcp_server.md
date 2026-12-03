@@ -20,7 +20,8 @@ command or creating an alias changes what the assistant is told.
 
 ## Running the Example
 
-The example needs `cmd2` 4.5.0 or later, which added [cmd2.Cmd.get_command_category][], and the
+The example needs `cmd2` 4.5.0 or later, which added [cmd2.Cmd.get_command_category][] and
+[cmd2.Cmd.get_argparse_command_spec][], and the
 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk), version 2 or later. The SDK is
 not a dependency of `cmd2`. In a `cmd2` checkout it is in the `examples` dependency group, which is
 not installed by default, so run:
@@ -264,6 +265,8 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
 
 `_describe_command()` finds each command's function, help category and parser with
 [cmd2.Cmd.get_command_func][], [cmd2.Cmd.get_command_category][] and `command_parsers.get()`, and
+whether argparse is given its arguments with their quotes with
+[cmd2.Cmd.get_argparse_command_spec][], since that decides how a subcommand's name is typed. Then
 `describe_parser()` walks the parser and its subcommands, describing each argument with
 `describe_argument()`. All of it is in
 [mcp_server.py](https://github.com/python-cmd2/cmd2/blob/main/examples/mcp_server.py).
