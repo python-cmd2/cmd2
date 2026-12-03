@@ -1570,6 +1570,32 @@ def categorize(func: Callable[..., Any] | Iterable[Callable[..., Any]], category
             setattr(cur_func, constants.COMMAND_ATTR_HELP_CATEGORY, category)
 
 
+def _factory_method_owner(factory_class: type[Any], func: Callable[..., Any], *, is_partial: bool) -> type[Any] | None:
+    """Find the class in the factory's hierarchy that installed this particular callback."""
+    pending = [factory_class]
+    visited: set[type[Any]] = set()
+    owner = None
+    while pending:
+        cls = pending.pop()
+        if cls in visited:
+            continue
+        visited.add(cls)
+        for member in vars(cls).values():
+            target = member.__func__ if isinstance(member, (staticmethod, classmethod)) else member
+            # Parser copies can hold distinct partials around the same function.
+            while is_partial and isinstance(target, functools.partial):
+                target = target.func
+            if target is func:
+                if cls is factory_class or owner is not None:
+                    # A callback shared by multiple branches can use the factory's receiver type.
+                    return factory_class
+                owner = cls
+                break
+        else:
+            pending.extend(type.__subclasses__(cls))
+    return owner
+
+
 def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
     """Attempt to resolve the class that defined a method.
 
@@ -1579,8 +1605,9 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
     :param meth: method to inspect
     :return: class type in which the supplied method was defined. None if it couldn't be resolved.
     """
-    if isinstance(meth, functools.partial):
-        return get_defining_class(meth.func)
+    is_partial = isinstance(meth, functools.partial)
+    while isinstance(meth, functools.partial):
+        meth = meth.func
     if inspect.ismethod(meth) or (
         inspect.isbuiltin(meth) and hasattr(meth, "__self__") and hasattr(meth.__self__, "__class__")
     ):
@@ -1599,12 +1626,9 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
         if isinstance(owner, type):
             if not local_scope:
                 return owner
-            # Two calls to the same factory produce functions with the same qualified name.
-            # Only the function installed on the class should receive the command set.
-            for member in vars(owner).values():
-                func = member.__func__ if isinstance(member, (staticmethod, classmethod)) else member
-                if func is meth:
-                    return owner
+            factory_owner = _factory_method_owner(owner, meth, is_partial=is_partial)
+            if factory_owner is not None:
+                return factory_owner
     return cast(type, getattr(meth, "__objclass__", None))  # handle special descriptor objects
 
 

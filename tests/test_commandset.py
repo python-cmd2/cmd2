@@ -1,6 +1,7 @@
 """Test CommandSet"""
 
 import argparse
+import functools
 import signal
 
 import pytest
@@ -765,12 +766,14 @@ class ColorPlugin:
 
         @staticmethod
         def make_color_choices():
-            return lambda cmd_set: Completions.from_values(cmd_set.colors)
+            return lambda cmd_set, limit=None: Completions.from_values(cmd_set.colors[:limit])
 
         color_choices = make_color_choices()
+        first_color = functools.partial(make_color_choices(), limit=1)
         paint_parser = cmd2.Cmd2ArgumentParser()
         paint_parser.add_argument("color", completer=complete_color)
         paint_parser.add_argument("--accent", choices_provider=color_choices)
+        paint_parser.add_argument("--first", choices_provider=first_color)
 
         @cmd2.with_argparser(paint_parser)
         def do_paint(self, ns: argparse.Namespace) -> None:
@@ -784,11 +787,29 @@ def test_nested_command_set_completer(manual_command_sets_app) -> None:
     assert completions.to_strings() == ("blue", "green")
 
 
-def test_nested_command_set_factory_choices_provider(manual_command_sets_app) -> None:
+@pytest.mark.parametrize(("option", "expected"), [("--accent", ("blue", "green")), ("--first", ("blue",))])
+def test_nested_command_set_factory_choices_provider(manual_command_sets_app, option, expected) -> None:
     manual_command_sets_app.register_command_set(ColorPlugin.Commands(["blue", "green"]))
-    line = "paint blue --accent "
+    line = f"paint blue {option} "
     completions = manual_command_sets_app.complete("", line, len(line), len(line))
-    assert completions.to_strings() == ("blue", "green")
+    assert completions.to_strings() == expected
+
+
+class PaletteCommands(ColorPlugin.Commands):
+    palette_choices = ColorPlugin.Commands.make_color_choices()
+    palette_parser = cmd2.Cmd2ArgumentParser()
+    palette_parser.add_argument("color", choices_provider=palette_choices)
+
+    @cmd2.with_argparser(palette_parser)
+    def do_palette(self, ns: argparse.Namespace) -> None:
+        self._cmd.poutput(ns.color)
+
+
+def test_subclass_installed_factory_choices_provider(manual_command_sets_app) -> None:
+    manual_command_sets_app.register_command_set(PaletteCommands(["red", "yellow"]))
+    line = "palette "
+    completions = manual_command_sets_app.complete("", line, len(line), len(line))
+    assert completions.to_strings() == ("red", "yellow")
 
 
 complete_states_expected_self = None
