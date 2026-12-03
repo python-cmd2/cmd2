@@ -48,8 +48,9 @@ prints a warning which says why, and carries on without a server. Its intro then
 a server, and which description it serves: its number, when it was built, and how many commands it
 describes.
 
-The example has been tried by hand on macOS, with the MCP Inspector, Claude Code and Claude Desktop,
-and on Linux, with the MCP SDK's own client. It has not been tried by hand on Windows.
+The example has been tried by hand on macOS, with the MCP Inspector, Claude Code and Claude Desktop;
+on Windows 11, in Windows Terminal, with the MCP Inspector, Claude Code and the MCP SDK's own
+client; and on Linux, with the SDK's own client.
 
 ## Connecting an Assistant
 
@@ -58,7 +59,8 @@ Start the example first, since a client connects to the running application. Wri
 `localhost` can resolve to the IPv6 address first, where nothing is listening.
 
 Three clients have been tried with the example, on macOS: Claude Code, Claude Desktop through the
-`mcp-remote` bridge, and the MCP Inspector.
+`mcp-remote` bridge, and the MCP Inspector. Claude Code and the Inspector have also been tried on
+Windows.
 
 A client which stays connected while you quit the application and start it again works again without
 being told anything. The server keeps no session for a client, so there is nothing to lose.
