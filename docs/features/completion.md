@@ -182,6 +182,11 @@ example for a demonstration of how to use the `choices_provider` parameter. See 
 [argparse_completion](https://github.com/python-cmd2/cmd2/blob/main/examples/argparse_completion.py)
 example for a demonstration of how to use the `completer` parameter.
 
+For tab completion, separate a flag from its value with a space. For example, type `fsize --unit K`
+and press Tab to complete `KB`. Argparse accepts `--unit=KB` when the command runs. The built-in
+argparse completer recognizes only the space-separated form when completing the value and when
+tracking the flag for later suggestions.
+
 When tab completing flags or argument values for a `cmd2` command using the `@with_argparser`
 decorator, `cmd2` keeps track of state so that once a flag has already previously been provided, it
 won't attempt to tab complete it again. When no completion results exist, a hint for the current
