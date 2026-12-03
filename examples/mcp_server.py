@@ -70,9 +70,9 @@ from rich.console import Console, RenderableType
 
 import cmd2
 from cmd2 import Choices, Cmd, Cmd2ArgumentParser
-from cmd2.constants import INFINITY
+from cmd2.constants import INFINITY, MULTILINE_TERMINATOR, QUOTES, REDIRECTION_CHARS
 from cmd2.parsing import shlex_split
-from cmd2.string_utils import quote_if_needed, strip_quotes
+from cmd2.string_utils import is_quoted, quote, strip_quotes
 from cmd2.utils import DEFAULT_STR_SORT_KEY, strip_doc_annotations
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -350,16 +350,60 @@ def _describe_subcommands(
     return bool(action.required), tuple(subcommands), primaries
 
 
-def _subcommand_path(path: str, name: str) -> str:
-    """A subcommand's path as it is typed: its parent's, then its name, quoted if it has a space in it."""
-    return f"{path} {quote_if_needed(name)}"
+def _as_typed(name: str, terminators: Collection[str]) -> str:
+    """A subcommand's name as it is typed at the prompt: quoted where the prompt would split it, or read part of it as syntax.
+
+    That is a name with whitespace, a quotation mark, a redirection character or one of the application's terminators.
+    """
+    marks = (*QUOTES, *REDIRECTION_CHARS, *terminators)
+    if any(char.isspace() for char in name) or any(mark in name for mark in marks):
+        return quote(name)
+    return name
 
 
-def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict[str, Description]:
+def _is_typed_as(word: str, name: str, terminators: Collection[str]) -> bool:
+    """Whether a word of a command line, as the prompt splits it, is the name: as it is typed, or in quotes of any kind."""
+    return word == _as_typed(name, terminators) or (is_quoted(word) and strip_quotes(word) == name)
+
+
+def _typed_prog(parent: Cmd2ArgumentParser, typed_parent_prog: str, child: Cmd2ArgumentParser, name: str, typed: str) -> str:
+    """The prog of a subcommand's parser, for its usage and help, with each name in it as it is typed.
+
+    cmd2 makes a subcommand's prog its parent's prog, then the positionals before the subcommands, then its name, none
+    of it quoted (Cmd2ArgumentParser.update_prog()). A prog which was made some other way is left as it is.
+    """
+    prog = child.prog
+    if prog.startswith(parent.prog) and prog.endswith(f" {name}"):
+        return typed_parent_prog + prog[len(parent.prog) : len(prog) - len(name)] + typed
+    return prog
+
+
+def _for_rendering(parser: Cmd2ArgumentParser, prog: str) -> Cmd2ArgumentParser:
+    """Return the parser, or a copy of it to render: with that prog, and without the subcommands which help hides."""
+    rendered = _without_hidden_subcommands(parser)
+    if rendered.prog != prog:
+        if rendered is parser:
+            rendered = copy.copy(parser)  # never a change to the parser which the prompt uses
+        rendered.prog = prog
+    return rendered
+
+
+def describe_parser(
+    parser: Cmd2ArgumentParser, path: str, summary: str, terminators: Collection[str] = (MULTILINE_TERMINATOR,)
+) -> dict[str, Description]:
     """Describe a parser under its path, and every subcommand under it at every depth under its own path.
 
-    A subcommand is there once, under its name: answer_describe_command() finds one by an alias through its parent.
+    A subcommand is there once, under its path as it is typed: its parent's, then its name, quoted where the prompt
+    would split it or read it as syntax, which the application's terminators help decide. Its usage and help name it
+    the same way. answer_describe_command() finds one by an alias through its parent.
     """
+    return _describe_parser_as(parser, path, summary, terminators, parser.prog)
+
+
+def _describe_parser_as(
+    parser: Cmd2ArgumentParser, path: str, summary: str, terminators: Collection[str], prog: str
+) -> dict[str, Description]:
+    """describe_parser(), for a parser whose prog is rendered as the one given."""
     # argparse has no public way to list a parser's arguments or its mutually exclusive groups.
     actions = [action for action in parser._actions if _is_described(action)]
     described = {id(action): describe_argument(action) for action in actions}
@@ -370,7 +414,7 @@ def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict
         if len(members) >= 2 or (group.required and members):
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
     required, subcommands, children = _describe_subcommands(parser)
-    usage, help_text = _format_at_help_width(_without_hidden_subcommands(parser))
+    usage, help_text = _format_at_help_width(_for_rendering(parser, prog))
     result = {
         path: Description(
             path=path,
@@ -385,8 +429,10 @@ def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict
             error=None,
         )
     }
-    for (_, subparser), subcommand in zip(children, subcommands, strict=True):
-        result.update(describe_parser(subparser, _subcommand_path(path, subcommand.name), subcommand.summary))
+    for (name, subparser), subcommand in zip(children, subcommands, strict=True):
+        typed = _as_typed(subcommand.name, terminators)
+        child_prog = _typed_prog(parser, prog, subparser, name, typed)
+        result.update(_describe_parser_as(subparser, f"{path} {typed}", subcommand.summary, terminators, child_prog))
     return result
 
 
@@ -498,7 +544,7 @@ def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Descripti
         text = plain_text(inspect.cleandoc(func.__doc__)) if func.__doc__ else ""
         descriptions = {name: _unparsed_description(name, summary, text, None)}
     else:
-        descriptions = describe_parser(parser, name, summary)
+        descriptions = describe_parser(parser, name, summary, app.statement_parser.terminators)
     top = descriptions[name]
     command = Command(
         name=plain_text(name),
@@ -640,14 +686,18 @@ def answer_list_commands(snapshot: Snapshot) -> CommandList:
 def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescription:
     """Describe a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError.
 
-    The path is split into words as the prompt splits a command line, so a name with a space in it is typed quoted.
+    The path is split into words as the prompt splits a command line. The first is a command's name, which the prompt
+    never takes quoted. A subcommand's name which the prompt would split, or read as syntax, is typed quoted, as the
+    paths served are.
     """
     try:
-        words = [strip_quotes(word) for word in shlex_split(command)]
+        words = shlex_split(command)  # with their quotes, as the prompt keeps them
     except ValueError as error:  # a quotation which is never closed
         raise UnknownCommandError(f'"{command.strip()}" cannot be split into words as the prompt would: {error}.') from error
-    path = " ".join(quote_if_needed(word) for word in words)
-    description = snapshot.descriptions.get(words[0]) if words else None
+    path = " ".join(words)
+    terminators = snapshot.typing.terminators
+    commands = {listed.name for listed in snapshot.commands}
+    description = snapshot.descriptions.get(words[0]) if words and words[0] in commands else None
     if description is None:
         names = ", ".join(listed.name for listed in snapshot.commands)
         raise UnknownCommandError(f'There is no command "{path}". The commands are: {names}.')
@@ -655,10 +705,15 @@ def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescript
     # The walk stops at the first word which is not, and that word's parent says what could have followed it.
     for word in words[1:]:
         parent = description
-        found = next((sub for sub in parent.subcommands if word == sub.name or word in sub.aliases), None)
-        description = None if found is None else snapshot.descriptions.get(_subcommand_path(parent.path, found.name))
+        found = next(
+            (sub for sub in parent.subcommands if any(_is_typed_as(word, n, terminators) for n in (sub.name, *sub.aliases))),
+            None,
+        )
+        description = (
+            None if found is None else snapshot.descriptions.get(f"{parent.path} {_as_typed(found.name, terminators)}")
+        )
         if description is None:
-            names = ", ".join(quote_if_needed(subcommand.name) for subcommand in parent.subcommands)
+            names = ", ".join(_as_typed(subcommand.name, terminators) for subcommand in parent.subcommands)
             if names:
                 raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
             raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
