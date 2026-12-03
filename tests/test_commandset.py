@@ -878,6 +878,10 @@ class PaletteApp(SharedChoiceFactory, cmd2.Cmd):
         self.poutput(ns.color)
 
 
+def _add_color_option(parser, provider) -> None:
+    parser.add_argument("--helper", choices_provider=provider)
+
+
 class ParserFactoryPalette(cmd2.CommandSet):
     def __init__(self, colors) -> None:
         super().__init__()
@@ -887,6 +891,9 @@ class ParserFactoryPalette(cmd2.CommandSet):
     def build_parser():
         parser = cmd2.Cmd2ArgumentParser()
         parser.add_argument("color", choices_provider=lambda receiver: Completions.from_values(receiver.colors))
+        parser.add_argument("--setter").set_choices_provider(lambda receiver: Completions.from_values(receiver.colors))
+        parser.add_argument("--completer").set_completer(lambda receiver, *args: Completions.from_values(receiver.colors))
+        _add_color_option(parser, lambda receiver: Completions.from_values(receiver.colors))
         return parser
 
     @cmd2.with_argparser(build_parser)
@@ -897,12 +904,36 @@ class ParserFactoryPalette(cmd2.CommandSet):
     def do_prebuilt_palette(self, ns: argparse.Namespace) -> None:
         pass
 
+    @staticmethod
+    def command_with_colors(annotated=False):
+        def namespace(receiver):
+            return argparse.Namespace(color=receiver.colors[0])
+
+        if annotated:
+            return cmd2.with_annotated(ns_provider=namespace)
+        return cmd2.with_argparser(cmd2.Cmd2ArgumentParser(), ns_provider=namespace)
+
+    @command_with_colors()
+    def do_namespace_palette(self, ns: argparse.Namespace) -> None:
+        self._cmd.poutput(ns.color)
+
+    @command_with_colors(annotated=True)
+    def do_annotated_palette(self, color: str = "default") -> None:
+        self._cmd.poutput(color)
+
 
 @pytest.mark.parametrize("command", ["factory_palette", "prebuilt_palette"])
-def test_inline_parser_factory_provider(command) -> None:
+@pytest.mark.parametrize("option", ["", "value --setter ", "value --helper ", "value --completer "])
+def test_inline_parser_factory_provider(command, option) -> None:
     app = PaletteApp(command_sets=[ParserFactoryPalette(["green"])], auto_load_commands=False)
-    line = f"{command} "
+    line = f"{command} {option}"
     assert app.complete("", line, len(line), len(line)).to_strings() == ("green",)
+
+
+@pytest.mark.parametrize("command", ["namespace_palette", "annotated_palette"])
+def test_inline_namespace_provider(command) -> None:
+    app = PaletteApp(command_sets=[ParserFactoryPalette(["green"])], auto_load_commands=False)
+    assert run_cmd(app, command) == (["green"], [])
 
 
 class ProtocolPalette(Protocol):

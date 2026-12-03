@@ -6586,7 +6586,7 @@ class Cmd:
         cmd_support_func: Callable[..., Any],
         cmd_self: CmdOrSet | None,
         *,
-        declaration_scope: tuple[str, str] | None = None,
+        include_enclosing_class: bool = False,
     ) -> object | None:
         """Attempt to resolve a candidate instance to pass as 'self'.
 
@@ -6597,9 +6597,9 @@ class Cmd:
 
         :param cmd_support_func: command support function. This could be a completer or namespace provider
         :param cmd_self: The `self` associated with the command or subcommand
-        :param declaration_scope: module and qualified name of the scope that added the argument
+        :param include_enclosing_class: whether the enclosing factory registered this callback
         """
-        owners = _get_defining_classes(cmd_support_func, declaration_scope=declaration_scope)
+        owners = _get_defining_classes(cmd_support_func, include_enclosing_class=include_enclosing_class)
         owner_ids = {id(owner) for owner in owners}
 
         def matches_owner(receiver: object) -> bool:

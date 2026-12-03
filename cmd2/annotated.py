@@ -301,6 +301,7 @@ from .argparse_utils import (
     ArgparseCommandSpec,
     Cmd2ArgumentParser,
     SubcommandSpec,
+    _registered_in_enclosing_factory,
 )
 from .completion import CompletionItem
 from .decorators import _parse_positionals
@@ -3087,6 +3088,7 @@ def with_annotated(
                 "Configure these behaviors on the base command instead."
             )
 
+    inline_ns_provider = _registered_in_enclosing_factory(ns_provider)
     options = _ParserBuildOptions(
         groups=groups,
         mutually_exclusive_groups=mutually_exclusive_groups,
@@ -3167,7 +3169,7 @@ def with_annotated(
             if ns_provider is None:
                 namespace = None
             else:
-                provider_self = cmd_app._resolve_func_self(ns_provider, args[0])
+                provider_self = cmd_app._resolve_func_self(ns_provider, owner, include_enclosing_class=inline_ns_provider)
                 namespace = ns_provider(provider_self if provider_self is not None else cmd_app)
 
             try:

@@ -23,6 +23,7 @@ from .argparse_utils import (
     NoParamParserFactory,
     ParserSource,
     SubcommandSpec,
+    _registered_in_enclosing_factory,
 )
 from .command_set import CommandSet
 from .exceptions import Cmd2ArgparseError
@@ -301,6 +302,7 @@ def with_argparser(
     ```
 
     """
+    inline_ns_provider = _registered_in_enclosing_factory(ns_provider)
 
     def arg_decorator(func: ArgparseCommandFunc[CmdOrSetT]) -> RawCommandFunc[CmdOrSetT]:
         """Decorate function that ingests an Argparse Command Function and returns a raw command function.
@@ -339,7 +341,7 @@ def with_argparser(
                 # The namespace provider may or may not be defined in the same class as the command. Since provider
                 # functions are registered with the command argparser before anything is instantiated, we
                 # need to find an instance at runtime that matches the types during declaration
-                provider_self = cmd_app._resolve_func_self(ns_provider, args[0])
+                provider_self = cmd_app._resolve_func_self(ns_provider, args[0], include_enclosing_class=inline_ns_provider)
                 initial_namespace = ns_provider(provider_self if provider_self is not None else cmd_app)
 
             try:

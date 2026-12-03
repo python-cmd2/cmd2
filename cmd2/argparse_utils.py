@@ -227,6 +227,7 @@ available on the resulting ``Action`` object to access its underlying attribute:
 import argparse
 import contextlib
 import functools
+import inspect
 import re
 import sys
 import threading
@@ -438,6 +439,23 @@ class _CompletionSource(weakref.ref[functools.partial[Any]]):
         return type(None), ()
 
 
+def _registered_in_enclosing_factory(callback: Callable[..., Any] | None) -> bool:
+    """Check at registration whether a local callback's enclosing factory is active."""
+    while isinstance(callback, functools.partial):
+        callback = callback.func
+    if not inspect.isfunction(callback):
+        return False
+    factory, local_scope, _ = callback.__qualname__.partition(".<locals>.")
+    if local_scope:
+        # Helpers and public action setters may sit between the factory and registration.
+        frame = sys._getframe().f_back
+        while frame is not None:
+            if frame.f_globals is callback.__globals__ and frame.f_code.co_qualname == factory:
+                return True
+            frame = frame.f_back
+    return False
+
+
 def _validate_completion_callable(self: argparse.Action, value: Any, *, source_attr: str) -> Any:
     """Validate choices_provider and completer values for potential conflicts."""
     if value is None:
@@ -454,6 +472,7 @@ def _validate_completion_callable(self: argparse.Action, value: Any, *, source_a
     # deepcopy creates a new partial (and copies its bound arguments). Keep the
     # original identity for receiver lookup while invoking the parser's own copy.
     setattr(self, source_attr, _CompletionSource(value) if isinstance(value, functools.partial) else None)
+    setattr(self, f"{source_attr}.inline", _registered_in_enclosing_factory(value))
     return value
 
 
@@ -462,7 +481,6 @@ def _validate_completion_callable(self: argparse.Action, value: Any, *, source_a
 # Custom parameter names must be Python identifiers, so they cannot collide with these dotted names.
 _CHOICES_PROVIDER_SOURCE = constants.cmd2_private_attr_name("choices_provider.source")
 _COMPLETER_SOURCE = constants.cmd2_private_attr_name("completer.source")
-_CALLBACK_DECLARATION_SCOPE = constants.cmd2_private_attr_name("callback.declaration_scope")
 register_argparse_argument_parameter(
     "choices_provider", validator=functools.partial(_validate_completion_callable, source_attr=_CHOICES_PROVIDER_SOURCE)
 )
@@ -586,12 +604,6 @@ def _ActionsContainer_add_argument(  # noqa: N802
 
     # Create the argument using the original add_argument function
     new_arg = orig_actions_container_add_argument(self, *args, **kwargs)
-
-    if choices_provider is not None or completer is not None:
-        # An inline callback belongs to the parser factory that declares the argument.
-        # Keep the scope names only, so parser copies and pickles do not retain the calling frame.
-        caller = sys._getframe(1)
-        setattr(new_arg, _CALLBACK_DECLARATION_SCOPE, (caller.f_globals.get("__name__"), caller.f_code.co_qualname))
 
     # Set the cmd2-specific attributes
     new_arg.set_nargs_range(nargs_range)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]

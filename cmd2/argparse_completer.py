@@ -23,7 +23,6 @@ from rich.table import Column
 from rich.text import Text
 
 from .argparse_utils import (
-    _CALLBACK_DECLARATION_SCOPE,
     _CHOICES_PROVIDER_SOURCE,
     _COMPLETER_SOURCE,
     Cmd2ArgumentParser,
@@ -748,7 +747,7 @@ class ArgparseCompleter:
         self_arg = self._cmd_app._resolve_func_self(
             original if original is not None else to_call,
             receiver,
-            declaration_scope=getattr(arg_state.action, _CALLBACK_DECLARATION_SCOPE, None),
+            include_enclosing_class=getattr(arg_state.action, f"{source_attr}.inline", False),
         )
         if self_arg is None:
             raise CompletionError("Could not find CommandSet instance matching defining type")
