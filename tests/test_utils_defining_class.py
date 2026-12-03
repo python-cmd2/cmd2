@@ -96,11 +96,18 @@ class Outer:
         def method(self) -> None:
             pass
 
+        def make_choices(self):
+            return lambda app: app.get_all_commands()
+
 
 def test_get_defining_class_nested_class() -> None:
     assert cu.get_defining_class(Outer.Inner.method) is Outer.Inner
     assert cu.get_defining_class(functools.partial(Outer.Inner.method)) is Outer.Inner
     assert cu.get_defining_class(Outer.Inner.parent_only_func) is ParentClass
+
+
+def test_get_defining_class_factory_callback() -> None:
+    assert cu.get_defining_class(Outer.Inner().make_choices()) is None
 
 
 def test_get_defining_class_nested_class_in_unknown_module(monkeypatch) -> None:

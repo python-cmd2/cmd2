@@ -1588,10 +1588,10 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
             if meth.__name__ in cls.__dict__:
                 return cls
         meth = getattr(meth, "__func__", meth)  # fallback to __qualname__ parsing
-    if inspect.isfunction(meth):
-        # Outer.Inner.method belongs to Outer.Inner. Only the part before a local scope is reachable from the module.
+    if inspect.isfunction(meth) and ".<locals>." not in meth.__qualname__:
+        # Walk the enclosing classes for a module-reachable method such as Outer.Inner.method.
         owner: object = inspect.getmodule(meth)
-        for name in meth.__qualname__.partition(".<locals>")[0].split(".")[:-1]:
+        for name in meth.__qualname__.split(".")[:-1]:
             if owner is None:
                 break
             owner = getattr(owner, name, None)
