@@ -355,7 +355,8 @@ class History(list[HistoryItem]):
                  or an empty dictionary if the regex was not matched
         """
         regex = regex.strip()
-        if regex.startswith(r"/") and regex.endswith(r"/"):
+        # A lone "/" is a search for a slash, not an empty pattern wrapped in delimiters
+        if len(regex) > 1 and regex.startswith(r"/") and regex.endswith(r"/"):
             regex = regex[1:-1]
         finder = re.compile(regex, re.DOTALL | re.MULTILINE)
 
