@@ -226,6 +226,8 @@ available on the resulting ``Action`` object to access its underlying attribute:
 
 import argparse
 import contextlib
+import copy
+import itertools
 import re
 import sys
 import threading
@@ -234,6 +236,7 @@ from collections.abc import (
     Callable,
     Generator,
     Iterable,
+    Iterator,
     Sequence,
 )
 from dataclasses import dataclass
@@ -836,8 +839,28 @@ class Cmd2ArgumentParser(argparse.ArgumentParser):
         )
 
         # Inject the current positional state so add_subparsers() has the right context
-        temp_parser._actions = positionals
-        temp_parser._mutually_exclusive_groups = self._mutually_exclusive_groups
+        # Formatting a prefix can otherwise exhaust an iterator used for validation or enumerate
+        # billions of choices just to name a child parser. Bound the formatter's input without
+        # changing the actions used to parse commands.
+        max_prefix_choices = 1000
+        replacements = {}
+        for action in positionals:
+            if action.metavar is not None or action.choices is None:
+                continue
+            display = copy.copy(action)
+            display.choices = None  # let the formatter choose its usual metavar
+            if not isinstance(action.choices, Iterator):
+                sample = tuple(itertools.islice(action.choices, max_prefix_choices + 1))
+                if len(sample) <= max_prefix_choices:
+                    display.choices = sample
+            replacements[id(action)] = display
+
+        temp_parser._actions = [replacements.get(id(action), action) for action in positionals]
+        for group in self._mutually_exclusive_groups:
+            # argparse matches group members by action identity.
+            display_group = copy.copy(group)
+            display_group._group_actions = [replacements.get(id(action), action) for action in group._group_actions]
+            temp_parser._mutually_exclusive_groups.append(display_group)
 
         # Call add_subparsers() to build _prog_prefix
         return temp_parser.add_subparsers()._prog_prefix

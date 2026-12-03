@@ -74,7 +74,7 @@ from cmd2.constants import INFINITY, MULTILINE_TERMINATOR
 from cmd2.exceptions import Cmd2ShlexError
 from cmd2.parsing import StatementParser, shlex_split
 from cmd2.rich_utils import HelpFormatterRenderable
-from cmd2.utils import DEFAULT_STR_SORT_KEY, strip_doc_annotations
+from cmd2.utils import strip_doc_annotations
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Part 1: Describing
@@ -126,7 +126,7 @@ class Argument:
     min_values: int
     max_values: int | None  # None when unbounded
     takes_rest_of_line: bool  # nargs=argparse.REMAINDER, or argparse.PARSER, which takes one value first
-    default: Any  # None when there is none worth stating
+    parser_default: Any  # declared on the action; a namespace provider can supply a different value
     choices: tuple[str, ...] | None  # None unless choices= was given; no more than MAX_CHOICES of them
     more_choices: bool  # choices which are not listed: past the first MAX_CHOICES, or all of them, which are an iterator
     dynamic_choices: bool  # a choices_provider or a completer; never called
@@ -212,7 +212,7 @@ def describe_argument(action: argparse.Action) -> Argument:
         min_values=low,
         max_values=high,
         takes_rest_of_line=action.nargs in (argparse.REMAINDER, argparse.PARSER),
-        default=_describe_default(action),
+        parser_default=_describe_default(action),
         choices=choices,
         more_choices=more_choices,
         dynamic_choices=action.get_choices_provider() is not None or action.get_completer() is not None,
@@ -530,20 +530,23 @@ def _describe_subcommands(
 
 
 def _child_prog_prefix(parser: Cmd2ArgumentParser, rendered: Cmd2ArgumentParser, omitted: Sequence[argparse.Action]) -> str:
-    """Use the displayed parent and positionals for the prefix shared by its child parsers."""
+    """Show the parent arguments needed before the child, using their display actions."""
     prefix = parser.get_subparsers_action()._prog_prefix
-    if prefix == parser.prog:
-        return rendered.prog
-    # argparse may wrap the first positional onto the next line when its choices are long.
-    if not prefix.startswith(parser.prog) or not prefix[len(parser.prog)].isspace():
+    # Rich may have expanded a tab in the cached name or wrapped the first positional onto a new line.
+    cached_prog = parser.prog if prefix.startswith(parser.prog) else parser.prog.expandtabs()
+    if prefix != cached_prog and (not prefix.startswith(cached_prog) or not prefix[len(cached_prog)].isspace()):
         return prefix  # an application-supplied prefix
-    if omitted:
-        positionals = _preceding_positionals(parser)
-        if any(action in positionals or (action.option_strings and action.required) for action in omitted):
-            # Newer argparse also includes required options when add_subparsers() builds the prefix.
-            required = [action for action in rendered._actions if action.option_strings and action.required]
-            return rendered._build_subparsers_prog_prefix([*required, *_preceding_positionals(rendered)])
-    return rendered.prog + prefix[len(parser.prog) :]
+    groups = rendered._mutually_exclusive_groups
+    group_members = {id(action) for group in groups if group.required for action in group._group_actions}
+    required = [a for a in rendered._actions if a.option_strings and (a.required or id(a) in group_members)]
+    if required or any(action in omitted for action in _preceding_positionals(parser)):
+        prog = rendered.prog
+        rendering = prog if _TAB_STAND_IN in prog else prog.replace("\t", _TAB_STAND_IN)
+        formatter = rendered.formatter_class(prog=rendering)
+        formatter.add_usage(None, [*required, *_preceding_positionals(rendered)], groups, prefix="")
+        usage = plain_text(formatter.format_help()).strip()
+        return usage if rendering == prog else usage.replace(_TAB_STAND_IN, "\t")
+    return rendered.prog + prefix[len(cached_prog) :]
 
 
 # A noncharacter: Unicode keeps these for a program's own use, out of text written for people, such as help.
@@ -651,6 +654,14 @@ class Command:
 
 
 @dataclass(frozen=True)
+class Category:
+    """The commands of one help category."""
+
+    name: str
+    commands: tuple[Command, ...]
+
+
+@dataclass(frozen=True)
 class Shortcut:
     """A shortcut, such as "?" for "help"."""
 
@@ -691,6 +702,7 @@ class Snapshot:
     generation: int
     built_at: str  # local time with its offset, ISO 8601, to the second
     commands: tuple[Command, ...]  # in the order help sorts them
+    categories: tuple[Category, ...]  # grouped and ordered with the same help sort key
     descriptions: Mapping[str, Description]  # by path, every depth, each subcommand by its name and not its aliases
     help_topics: tuple[str, ...]  # the topics which are not commands
     shortcuts: tuple[Shortcut, ...]
@@ -703,10 +715,6 @@ class Snapshot:
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _by_name(item: tuple[str, Any]) -> Any:
-    return DEFAULT_STR_SORT_KEY(item[0])
 
 
 def _command_summary(doc: str | None, parser: Cmd2ArgumentParser | None) -> str:
@@ -778,7 +786,9 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
     commands: list[Command] = []
     descriptions: dict[str, Description] = {}
     quotes_kept: set[str] = set()
-    visible = sorted(app.get_visible_commands(), key=DEFAULT_STR_SORT_KEY)
+    sort_key = cmd2.utils.DEFAULT_STR_SORT_KEY
+    visible = sorted(app.get_visible_commands(), key=sort_key)
+    by_category: dict[str, list[Command]] = {}
     for name in visible:
         if name in leave_out:
             continue
@@ -790,21 +800,27 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
             if _keeps_quotes(app, name):
                 quotes_kept.add(command.name)
         commands.append(command)
+        by_category.setdefault(command.category, []).append(command)
         descriptions.update(found)
     parser = app.statement_parser
-    topics = sorted((topic for topic in app.get_help_topics() if topic not in visible), key=DEFAULT_STR_SORT_KEY)
+    topics = sorted((topic for topic in app.get_help_topics() if topic not in visible), key=sort_key)
+
+    def by_name(item: tuple[str, Any]) -> Any:
+        return sort_key(item[0])
+
     return Snapshot(
         generation=generation,
         built_at=_now(),
         commands=tuple(commands),
+        categories=tuple(Category(name, tuple(by_category[name])) for name in sorted(by_category, key=sort_key)),
         descriptions=descriptions,
         help_topics=tuple(plain_text(topic) for topic in topics),
         shortcuts=tuple(
-            Shortcut(plain_text(shortcut), plain_text(command)) for shortcut, command in sorted(parser.shortcuts, key=_by_name)
+            Shortcut(plain_text(shortcut), plain_text(command)) for shortcut, command in sorted(parser.shortcuts, key=by_name)
         ),
-        aliases=tuple(Alias(plain_text(n), plain_text(v)) for n, v in sorted(app.aliases.items(), key=_by_name)),
+        aliases=tuple(Alias(plain_text(n), plain_text(v)) for n, v in sorted(app.aliases.items(), key=by_name)),
         macros=tuple(
-            Macro(plain_text(n), plain_text(m.value), m.minimum_arg_count) for n, m in sorted(app.macros.items(), key=_by_name)
+            Macro(plain_text(n), plain_text(m.value), m.minimum_arg_count) for n, m in sorted(app.macros.items(), key=by_name)
         ),
         typing=TypingRules(
             allow_redirection=bool(app.allow_redirection),
@@ -826,6 +842,7 @@ def failed_snapshot(generation: int, error: str) -> Snapshot:
         generation=generation,
         built_at=_now(),
         commands=(),
+        categories=(),
         descriptions={},
         help_topics=(),
         shortcuts=(),
@@ -835,14 +852,6 @@ def failed_snapshot(generation: int, error: str) -> Snapshot:
         quotes_kept=frozenset(),
         error=plain_text(error),
     )
-
-
-@dataclass(frozen=True)
-class Category:
-    """The commands of one help category."""
-
-    name: str
-    commands: tuple[Command, ...]
 
 
 @dataclass(frozen=True)
@@ -888,14 +897,10 @@ class DescriptionUnavailableError(LookupError):
 
 def answer_list_commands(snapshot: Snapshot) -> CommandList:
     """List the commands by category, in the order help shows them."""
-    by_category: dict[str, list[Command]] = {}
-    for command in snapshot.commands:
-        by_category.setdefault(command.category, []).append(command)
-    categories = tuple(Category(name, tuple(by_category[name])) for name in sorted(by_category, key=DEFAULT_STR_SORT_KEY))
     return CommandList(
         generation=snapshot.generation,
         built_at=snapshot.built_at,
-        categories=categories,
+        categories=snapshot.categories,
         help_topics=snapshot.help_topics,
         typing=snapshot.typing,
         error=snapshot.error,
@@ -1230,8 +1235,9 @@ class McpServerMixin(_Base):
         try:
             if outermost:
                 self._mcp_starting = True
-                if self.mcp_snapshot.error is None:
+                if self.mcp_snapshot.error != _NOT_BUILT:
                     self.mcp_snapshot = failed_snapshot(self.mcp_snapshot.generation + 1, _NOT_BUILT)
+                self.mcp_build_error = None
                 self.mcp_start()  # the server, which serves no description until _cmdloop() builds the first
             return super().cmdloop(intro)
         finally:
@@ -1453,7 +1459,7 @@ class McpServerMixin(_Base):
                 lines.append(f"The worker of run {run.number} was cancelled, and has ended ({ended})")
         snapshot = self.mcp_snapshot
         built = datetime.fromisoformat(snapshot.built_at).strftime("%H:%M:%S")
-        count = f"{len(snapshot.commands)} commands in {len({command.category for command in snapshot.commands})} categories"
+        count = f"{len(snapshot.commands)} commands in {len(snapshot.categories)} categories"
         lines.append(f"Description {snapshot.generation}, built {built}: {count}")
         failed = [command.name for command in snapshot.commands if command.error is not None]
         if failed:
@@ -1498,6 +1504,8 @@ class McpServerMixin(_Base):
             command is a command's name, or a path with spaces, such as "server add", which names a subcommand. Each
             subcommand's typed field is the spelling to append to this path for the next lookup. See usage for arguments
             or an end-of-options marker needed to run the command at the prompt.
+            Each argument's parser_default is declared by argparse. The application can supply a different value
+            when the argument is omitted.
             """
             snapshot = self.mcp_snapshot
             try:

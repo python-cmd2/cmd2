@@ -126,27 +126,27 @@ def test_argument_values(flags, kwargs, low, high, rest, required) -> None:
 def test_argument_names_flags_type_and_default() -> None:
     argument = _argument("-n", "--lines", type=int, default=10, metavar="COUNT", help="how many")
     assert (argument.name, argument.metavar, argument.flags) == ("lines", "COUNT", ("-n", "--lines"))
-    assert (argument.type, argument.default, argument.help) == ("int", 10, "how many")
+    assert (argument.type, argument.parser_default, argument.help) == ("int", 10, "how many")
     assert _argument("name").flags == ()
-    assert _argument("name").default is None  # none worth stating
+    assert _argument("name").parser_default is None  # none worth stating
     assert _argument("pair", nargs=2, metavar=("A", "B")).metavar == "A B"
 
 
 def test_argument_default_which_json_cannot_hold() -> None:
-    assert _argument("--out", default=Path("out")).default == repr(Path("out"))
+    assert _argument("--out", default=Path("out")).parser_default == repr(Path("out"))
 
 
 def test_argument_default_is_a_copy_which_later_changes_do_not_reach() -> None:
     default = {"tags": ["a", "\x1b[31mred\x1b[0m"]}
     argument = _argument("--meta", default=default)
     default["tags"].append("later")
-    assert argument.default == {"tags": ["a", "red"]}
+    assert argument.parser_default == {"tags": ["a", "red"]}
     assert_plain(argument)
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan"), {"limits": [float("inf")]}])
 def test_argument_nonfinite_default_uses_plain_repr(value: Any) -> None:
-    assert _argument("--limit", default=value).default == repr(value)
+    assert _argument("--limit", default=value).parser_default == repr(value)
 
 
 def test_argument_choices_are_strings() -> None:
@@ -186,7 +186,7 @@ def test_argument_of_an_awkward_shape() -> None:  # Review Focus 5
     )
     assert styled.name == "color"
     assert styled.choices == ("red",)  # Review Focus 3
-    assert styled.default == "red"
+    assert styled.parser_default == "red"
     assert styled.help == "pick"
     assert_plain(styled)
 
@@ -397,15 +397,30 @@ def test_child_help_reuses_the_bounded_parent_positionals() -> None:
     assert child.prog == original
 
 
-def test_child_help_bounds_required_options_when_argparse_includes_them_in_prog() -> None:
+@pytest.mark.parametrize("positional", [False, True])
+def test_child_help_includes_required_parent_options(positional: bool) -> None:
     parser = cmd2.Cmd2ArgumentParser(prog="pick")
     parser.add_argument("--id", type=int, choices=range(1010), required=True)
-    parser.add_argument("group")
-    child = parser.add_subparsers().add_parser("show")
+    if positional:
+        parser.add_argument("group")
+    parser.add_subparsers().add_parser("show")
+    parser.update_prog("pick")
     description = ex.describe_parser(parser, "pick", "")["pick show"]
-    expected = "pick --id ID group show" if "--id" in child.prog else "pick group show"
+    expected = "pick --id ID group show" if positional else "pick --id ID show"
     assert description.usage == f"Usage: {expected} [-h]"
     assert description.help.startswith(description.usage)
+
+
+def test_nested_child_usage_preserves_tabs_and_required_parent_group() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="pick")
+    parent = parser.add_subparsers().add_parser("has\ttab")
+    group = parent.add_mutually_exclusive_group(required=True)
+    group.add_argument("--id")
+    group.add_argument("--name")
+    parent.add_subparsers().add_parser("show")
+    parser.update_prog("pick")
+    child = ex.describe_parser(parser, "pick", "")['pick "has\ttab" show']
+    assert child.usage == 'Usage: pick "has\ttab" (--id ID | --name NAME) show [-h]'
 
 
 @pytest.mark.parametrize("name", ["-x", "--"])
@@ -687,6 +702,31 @@ def test_answer_list_commands() -> None:
     server = next(command for category in answer.categories for command in category.commands if command.name == "server")
     assert set(server.subcommands) == {"list", "add", "tag"}
     assert (answer.help_topics, answer.typing) == (snapshot.help_topics, snapshot.typing)
+
+
+def test_snapshot_preserves_the_configured_help_sort_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Tasks(cmd2.Cmd):
+        @cmd2.with_category("Group10")
+        def do_task2(self, _: cmd2.Statement) -> None:
+            pass
+
+        @cmd2.with_category("Group2")
+        def do_task10(self, _: cmd2.Statement) -> None:
+            pass
+
+        def help_topic2(self) -> None:
+            pass
+
+        def help_topic10(self) -> None:
+            pass
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cmd2.utils, "DEFAULT_STR_SORT_KEY", cmd2.utils.NATURAL_SORT_KEY)
+        snapshot = ex.build_snapshot(Tasks(), 1)
+    assert [c.name for c in snapshot.commands if c.name.startswith("task")] == ["task2", "task10"]
+    assert snapshot.help_topics == ("topic2", "topic10")
+    categories = ex.answer_list_commands(snapshot).categories
+    assert [c.name for c in categories if c.name.startswith("Group")] == ["Group2", "Group10"]
 
 
 def test_answer_describe_command() -> None:  # Review Focus 1
@@ -1055,6 +1095,25 @@ def test_no_more_choices_are_read_than_are_listed() -> None:
     app.onecmd_plus_hooks("get 4000000000 --page 7")
     assert app.given is not None
     assert (app.given.id, app.given.page) == (4000000000, 7)
+
+
+def test_first_snapshot_bounds_choices_before_a_subcommand() -> None:
+    class PickApp(cmd2.Cmd):
+        parser = cmd2.Cmd2ArgumentParser()
+        item = parser.add_argument("item", type=int)
+        parser.add_subparsers().add_parser("show")
+        item.choices = EveryNumber()
+
+        @cmd2.with_argparser(parser)
+        def do_pick(self, args: argparse.Namespace) -> None:
+            self.poutput(args.item)
+
+    app = PickApp()
+    first = ex.build_snapshot(app, 1)
+    assert first.descriptions["pick"].error is None
+    assert first.descriptions["pick"].arguments[0].more_choices
+    assert first.descriptions["pick show"].usage == "Usage: pick item show [-h]"
+    assert run_cmd(app, "pick 4000000000 show") == (["4000000000"], [])
 
 
 class SynonymApp(cmd2.Cmd):
@@ -1707,6 +1766,22 @@ def test_a_second_loop_serves_nothing_from_before_its_own_preloop() -> None:
     assert second.generation == last.generation + 1
 
 
+def test_new_loop_clears_the_previous_loops_build_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = StartsUp(stdin=io.StringIO("quit\nquit\n"))
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("previous failure")))
+        app.cmdloop()
+    last = app.mcp_snapshot
+    assert last.error == "RuntimeError: previous failure"
+    observed = []
+    monkeypatch.setattr(app, "preloop", lambda: observed.append((app.mcp_snapshot, app.mcp_build_error)))
+    app.cmdloop()
+    [(during, build_error)] = observed
+    assert (during.error, build_error) == ("The description has not been built yet.", None)
+    assert during.generation == last.generation + 1
+    assert app.mcp_snapshot.error is None
+
+
 def test_a_second_loop_whose_first_build_fails_serves_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
     app = RebuildApp(stdin=io.StringIO("quit\n"))
     app.cmdloop()
@@ -2146,7 +2221,7 @@ def test_describe_command_preserves_a_nonfinite_default_over_mcp(sdk) -> None:
         result = ask(app.mcp_url, "describe_command", {"command": "budget"})
         assert result["is_error"] is False
         [argument] = result["structured"]["description"]["arguments"]
-        assert (argument["name"], argument["default"]) == ("limit", "inf")
+        assert (argument["name"], argument["parser_default"]) == ("limit", "inf")
     finally:
         app.mcp_stop()
 
@@ -2169,7 +2244,7 @@ def test_surrogate_escaped_paths_serialize_over_mcp(sdk) -> None:
         app.mcp_start()
         described = ask(app.mcp_url, "describe_command", {"command": "read"})
         assert described["is_error"] is False
-        assert described["structured"]["description"]["arguments"][0]["default"] == expected
+        assert described["structured"]["description"]["arguments"][0]["parser_default"] == expected
         tables = ask(app.mcp_url, "list_shortcuts_aliases_macros")["structured"]
         assert any(alias["value"] == f"read --file {expected}" for alias in tables["aliases"])
     finally:
@@ -3472,7 +3547,7 @@ def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
     deploy = {argument.name: argument for argument in found["deploy"].arguments}
     assert deploy["version"].required is True
     assert deploy["env"].choices == ("dev", "staging", "prod")
-    assert deploy["env"].default == "dev"
+    assert deploy["env"].parser_default == "dev"
     assert deploy["dry_run"].max_values == 0
     lines = next(argument for argument in found["logs"].arguments if argument.name == "lines")
     assert (lines.type, lines.flags) == ("int", ("-n", "--lines"))
