@@ -181,10 +181,15 @@ application's `mcp_snapshot` attribute, and it is never changed afterwards. Each
 The snapshot is rebuilt at three moments, by three methods of [cmd2.Cmd][] which the mixin
 overrides:
 
-1.  When the outermost [cmd2.Cmd.cmdloop][] starts, before the server does, so that there is always
-    a description to serve.
+1.  When the outermost [cmd2.Cmd.cmdloop][] has run the preloop hooks and `preloop()`, and printed
+    the intro, just before it runs the startup commands and reads the first line. This is the first
+    description. The server starts before the preloop hooks, and until this moment it answers that
+    the description has not been built yet, so nothing is described from before the application has
+    finished starting, such as a command which `preloop()` hides. `cmd2` has no public method at
+    this moment, so the mixin overrides `_cmdloop()`, which is private, and which `cmdloop()` calls
+    then.
 1.  Just before each top-level prompt, in [cmd2.Cmd.pre_prompt][]. This picks up what the
-    application changed while it started up, and what its own `pre_prompt()` changes.
+    application's own `pre_prompt()` changes.
 1.  Whenever the outermost call of [cmd2.Cmd.onecmd_plus_hooks][] ends, whether it returns or
     raises. Every command goes through that method: one typed at the prompt, a startup command, each
     line of a script, and each command a Python script runs. A script is one outermost call, so the
@@ -308,8 +313,9 @@ the secret inside the command instead, or leave the command out with `mcp_leave_
 
 The mixin asks a few things of your application:
 
-- It comes before `cmd2.Cmd` in the bases, so that its `cmdloop()`, `pre_prompt()` and
-  `onecmd_plus_hooks()` are the ones which are called.
+- It comes before `cmd2.Cmd` in the bases, so that its `cmdloop()`, `_cmdloop()`, `pre_prompt()` and
+  `onecmd_plus_hooks()` are the ones which are called. `_cmdloop()` is a private method of
+  `cmd2.Cmd`, which a later version of `cmd2` may change.
 - If your application overrides `cmdloop()`, `pre_prompt()` or `onecmd_plus_hooks()`, the override
   calls `super()`, and passes every argument on.
 - Apart from setting `mcp_name`, `mcp_port` and `mcp_leave_out`, your application defines no method

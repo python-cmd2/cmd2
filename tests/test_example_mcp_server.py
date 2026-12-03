@@ -684,6 +684,22 @@ class SpacedApp(cmd2.Cmd):
     _recorded(kept_subcommands, "list all", "List all, by a name without them.")
     _recorded(kept_subcommands, "show", "Show one.")
 
+    # Names which the prompt passes to argparse whole, but which argparse takes as an option, and names which would be
+    # served as another's: ab is added before a\rb, which would be served as ab, under the same path.
+    odd_parser = cmd2.Cmd2ArgumentParser()
+    odd_parser.add_argument("--verbose", action="store_true")
+    odd_parser.add_argument("--version", action="store_true")
+    odd_subcommands = odd_parser.add_subparsers(title="subcommands", metavar="SUBCOMMAND")
+    _recorded(odd_subcommands, "-h", "Expand, by the name of the help option, or by its alias.", aliases=["expand"])
+    _recorded(odd_subcommands, "-x", "Report by a name which argparse reads as an unknown option.")
+    _recorded(odd_subcommands, "--ver", "Report by a name which abbreviates two options.")
+    _recorded(odd_subcommands, "--", "Report by the name which ends the options.")
+    _recorded(odd_subcommands, "-1", "Report by a name which argparse reads as a negative number.")
+    _recorded(odd_subcommands, "-", "Report by a lone dash.")
+    _recorded(odd_subcommands, "- x", "Report by a name with a space after its dash.")
+    _recorded(odd_subcommands, "ab", "Report on ab.")
+    _recorded(odd_subcommands, "a\rb", "Report on a, a carriage return and b.")
+
     def __init__(self) -> None:
         super().__init__(terminators=[";", "&"])
         self.ran: str | None = None
@@ -698,6 +714,10 @@ class SpacedApp(cmd2.Cmd):
 
     @cmd2.with_argparser(kept_parser, preserve_quotes=True)
     def do_kept(self, args: argparse.Namespace) -> None:
+        self.ran = getattr(args, "ran", None)
+
+    @cmd2.with_argparser(odd_parser)
+    def do_odd(self, args: argparse.Namespace) -> None:
         self.ran = getattr(args, "ran", None)
 
 
@@ -747,7 +767,7 @@ def test_every_path_served_runs_at_the_prompt_the_subcommand_which_it_describes(
     app = SpacedApp()
     snapshot = ex.build_snapshot(app, 1)
     for path, description in snapshot.descriptions.items():
-        if path.startswith(("report ", "kept ")):
+        if path.startswith(("report ", "kept ", "odd ")):
             app.ran = None
             app.onecmd_plus_hooks(path)
             assert app.ran == description.summary, path
@@ -808,6 +828,106 @@ def test_the_subcommands_of_a_command_which_keeps_its_quotes_are_typed_as_argpar
         ex.answer_describe_command(snapshot, "kept 'list all'")  # argparse is given 'list all', with these quotes
     # A command which takes its quotes off is read as before.
     assert ex.answer_describe_command(snapshot, "report 'list all'").description.path == 'report "list all"'
+
+
+def test_a_subcommand_name_which_argparse_takes_as_an_option_is_left_out(capsys: pytest.CaptureFixture[str]) -> None:
+    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    odd = snapshot.descriptions["odd"]
+    # -h is the parent's help option, -x an unknown option, --ver an abbreviation of two options, and -- the end of the
+    # options. argparse takes -1 as a negative number, and a lone dash and a name with a space in it as positionals.
+    assert [(each.name, each.aliases) for each in odd.subcommands] == [
+        ("expand", ()),
+        ("-1", ()),
+        ("-", ()),
+        ("- x", ()),
+        ("ab", ()),
+    ]
+    assert re.search(r"expand +Expand, by the name", odd.help)
+    for left_out in ("unknown option", "abbreviates", "ends the options"):
+        assert left_out not in odd.help
+    assert capsys.readouterr().err == ""  # Python 3.11 reports an ambiguous abbreviation with error(), which prints
+
+
+def test_a_subcommand_name_which_argparse_reads_from_a_file_is_left_out() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="report", fromfile_prefix_chars="@")
+    subcommands = parser.add_subparsers(title="subcommands")
+    subcommands.add_parser("@all", aliases=["all"], help="Report on all.")
+    subcommands.add_parser("show", help="Show one report.")
+    report = ex.describe_parser(parser, "report", "Reports.")["report"]
+    assert [(each.name, each.aliases) for each in report.subcommands] == [("all", ()), ("show", ())]
+
+
+def test_a_subcommand_name_which_is_not_served_as_it_is_is_left_out() -> None:
+    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    odd = snapshot.descriptions["odd"]
+    # a\rb would be served as ab, the name of its sibling, and one would hide the other under the same path.
+    assert [each.name for each in odd.subcommands].count("ab") == 1
+    assert snapshot.descriptions["odd ab"].summary == "Report on ab."
+    assert "carriage return" not in odd.help
+
+
+class SynonymApp(cmd2.Cmd):
+    """Has orate, the function of speak under a second name, which cmd2 gives the parser of speak, prog and all."""
+
+    speak_parser = cmd2.Cmd2ArgumentParser(description="Speak.")
+    speak_parser.add_argument("-r", "--repeat", type=int)
+    speak_parser.add_subparsers(title="subcommands").add_parser("loudly", help="Speak loudly.")
+
+    def __init__(self) -> None:
+        super().__init__(multiline_commands=["orate"])
+
+    @cmd2.with_argparser(speak_parser)
+    def do_speak(self, _: argparse.Namespace) -> None:
+        pass
+
+    do_orate = do_speak
+
+
+def test_a_command_which_is_another_commands_function_is_described_by_its_own_name() -> None:
+    app = SynonymApp()
+    snapshot = ex.build_snapshot(app, 1)
+    for name in ("speak", "orate"):
+        assert snapshot.descriptions[name].usage == f"Usage: {name} [-h] [-r REPEAT] {{loudly}} ..."
+        assert snapshot.descriptions[name].help.startswith(f"Usage: {name} [-h]")
+        assert snapshot.descriptions[f"{name} loudly"].usage == f"Usage: {name} loudly [-h]"
+    assert app.command_parsers.get(app.do_orate).prog == "speak"  # the parser which the prompt uses is as it was
+
+
+def _power_parser() -> cmd2.Cmd2ArgumentParser:
+    """A parser whose choices are iterators, which argparse reads up to the value given each time it checks one.
+
+    argparse reads them itself, when the argument is added, where it has no metavar, or on Python 3.14 and later a help
+    with %(choices)s in it. So each has a metavar, and the help of --fan is given after it is added.
+    """
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument("mode", choices=iter(["on", "off"]), metavar="MODE")
+    fan = parser.add_argument("--fan", choices=iter(["slow", "fast"]), metavar="SPEED")
+    fan.help = "one of %(choices)s"  # which help would read the choices to expand
+    return parser
+
+
+class PowerApp(cmd2.Cmd):
+    """Has power, whose choices are iterators, and records the arguments it was given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.given: argparse.Namespace | None = None
+
+    @cmd2.with_argparser(_power_parser)
+    def do_power(self, args: argparse.Namespace) -> None:
+        self.given = args
+
+
+def test_describing_choices_which_are_an_iterator_leaves_them_to_argparse() -> None:
+    app = PowerApp()
+    app.onecmd_plus_hooks("power on --fan slow")
+    snapshot = ex.build_snapshot(app, 1)
+    app.onecmd_plus_hooks("power off --fan fast")  # what argparse has left of each iterator
+    assert app.given is not None
+    assert (app.given.mode, app.given.fan) == ("off", "fast")
+    power = snapshot.descriptions["power"]
+    assert [(each.name, each.choices) for each in power.arguments] == [("mode", None), ("fan", None)]
+    assert power.usage == "Usage: power [-h] [--fan SPEED] MODE"
 
 
 def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:
@@ -1008,28 +1128,32 @@ def test_arguments_are_passed_through_unchanged() -> None:
     assert len(app.history) == before
 
 
-@pytest.mark.parametrize("moment", ["mcp_start", "pre_prompt", "the end of a command"])
+@pytest.mark.parametrize("moment", ["mcp_start", "the start of cmdloop", "pre_prompt", "the end of a command"])
 def test_every_rebuild_is_protected_from_ctrl_c(moment: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    app = RebuildApp()
+    app = RebuildApp(stdin=io.StringIO(""))  # cmd2 runs its _eof command at the end of the input, and quits
     protected = []
     build = app._mcp_build
     monkeypatch.setattr(app, "_mcp_build", lambda: (protected.append(bool(app.sigint_protection)), build())[1])
     if moment == "mcp_start":
         app.mcp_start()
+    elif moment == "the start of cmdloop":
+        app.cmdloop()
     elif moment == "pre_prompt":
         app.pre_prompt()
     else:
         app.onecmd_plus_hooks("help")
-    assert protected == [True]
+    # cmdloop() builds the first description, then one more when _eof ends.
+    assert protected == ([True, True] if moment == "the start of cmdloop" else [True])
     assert not app.sigint_protection
 
 
-def test_ctrl_c_before_cmd2_has_its_handler_leaves_the_loop_and_still_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_a_keyboard_interrupt_from_the_first_build_leaves_the_loop_and_still_stops(monkeypatch: pytest.MonkeyPatch) -> None:
     app = RebuildApp()
     monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
-        app.cmdloop()
-    assert (app.starts, app.stops, app._mcp_in_cmdloop) == (1, 1, False)
+        app.cmdloop()  # the first build is in _cmdloop(), after cmd2's cmdloop() has installed its handlers
+    assert (app.starts, app.stops, app._mcp_in_cmdloop, app._mcp_starting) == (1, 1, False, False)
 
 
 def test_a_build_which_fails_keeps_the_previous_snapshot_and_is_reported_once(monkeypatch, capsys) -> None:
@@ -1133,7 +1257,7 @@ class LoopApp(PromptApp):
 
 
 class PreloopApp(LoopApp):
-    """Disables help in preloop(): after the first description is built, and before the first prompt."""
+    """Disables help in preloop(): after the server has started, and before the first description is built."""
 
     def preloop(self) -> None:
         super().preloop()
@@ -1272,7 +1396,7 @@ def test_nothing_is_published_at_a_continuation_prompt() -> None:
     assert "gated" not in listed_at_end
     assert not any("gated" in names for _, _, names in app.at_prompts)
     assert app.at_prompts[began - 1][:2] == (0, before)  # the top-level prompt before outer published this one,
-    assert before == 2  # which raised mcp_start's generation 1,
+    assert before == 2  # which raised the generation 1 built once preloop() had returned,
     assert app.at_prompts[ended][:2] == (0, at_end + 1)  # and the one after outer raised outer's
 
 
@@ -1283,11 +1407,70 @@ def test_a_multiline_command_at_the_top_level_publishes_at_its_end() -> None:
         type_lines(pipe_input, "multi one", "two", "three;", "quit")
         app.cmdloop()
     before, first_continuation, second_continuation, after = app.at_prompts
-    assert before[:2] == (0, 2)  # one rise at the prompt before it, above mcp_start's generation 1
+    assert before[:2] == (0, 2)  # one rise at the prompt before it, above the generation 1 built after preloop()
     generation = before[1]
     assert first_continuation[:2] == second_continuation[:2] == (1, generation)  # none at its two continuation prompts
     assert app.at_ends[0][:2] == ("multi one", generation + 1)  # one when it ends
     assert after[:2] == (0, generation + 2)
+
+
+class ReadsRecorded(io.StringIO):
+    """Input which is not a terminal, and records what the application served each time cmd2 read a line of it."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.app: Any = None
+        self.at_reads: list[ex.Snapshot] = []
+
+    def readline(self, *args: Any) -> str:
+        self.at_reads.append(self.app.mcp_snapshot)
+        return super().readline(*args)
+
+
+class StartsUp(PreloopApp):
+    """Runs a command in preloop(), before it disables help, and records what was served when preloop() returned."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.at_preloop_ends: list[ex.Snapshot] = []
+
+    def preloop(self) -> None:
+        self.onecmd_plus_hooks("history")  # a command run while the application starts
+        super().preloop()
+        self.at_preloop_ends.append(self.mcp_snapshot)
+
+
+def test_nothing_is_described_until_preloop_has_returned_when_input_is_not_a_terminal() -> None:
+    stdin = ReadsRecorded("help -v\nquit\n")
+    app = StartsUp(stdin=stdin)
+    stdin.app = app
+    app.cmdloop()
+    [during] = app.at_preloop_ends
+    assert (during.commands, during.error) == ((), "The description has not been built yet.")
+    first_read = stdin.at_reads[0]
+    assert first_read.error is None
+    assert "help" not in _names(first_read)  # which preloop() disabled, after the server had started
+
+
+def test_a_second_loop_serves_nothing_from_before_its_own_preloop() -> None:
+    app = StartsUp(stdin=io.StringIO("quit\nquit\n"))
+    app.cmdloop()
+    last = app.mcp_snapshot
+    assert last.error is None
+    app.cmdloop()
+    second = app.at_preloop_ends[1]
+    assert (second.commands, second.error) == ((), "The description has not been built yet.")
+    assert second.generation == last.generation + 1
+
+
+def test_a_second_loop_whose_first_build_fails_serves_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = RebuildApp(stdin=io.StringIO("quit\n"))
+    app.cmdloop()
+    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    app.stdin = io.StringIO("quit\n")
+    app.cmdloop()
+    assert app.mcp_snapshot.commands == ()
+    assert app.mcp_snapshot.error == "RuntimeError: a defect"  # not that the description has not been built yet
 
 
 def test_preloop_which_disables_a_command_is_seen_when_input_is_not_a_terminal() -> None:

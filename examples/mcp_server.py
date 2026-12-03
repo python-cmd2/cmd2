@@ -64,7 +64,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import FrameType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 from rich.console import Console, RenderableType
 
@@ -209,7 +209,10 @@ def describe_argument(action: argparse.Action) -> Argument:
         max_values=high,
         takes_rest_of_line=action.nargs in (argparse.REMAINDER, argparse.PARSER),
         default=_describe_default(action),
-        choices=None if action.choices is None else tuple(plain_text(str(choice)) for choice in action.choices),
+        # Choices which are an iterator are not listed: listing them would use up what argparse checks values against.
+        choices=None
+        if action.choices is None or isinstance(action.choices, Iterator)
+        else tuple(plain_text(str(choice)) for choice in action.choices),
         dynamic_choices=action.get_choices_provider() is not None or action.get_completer() is not None,
         type=_describe_type(action),
         repeatable=isinstance(action, _REPEATABLE_ACTIONS),
@@ -262,19 +265,17 @@ class _ShownSubcommand:
     subcommand: Subcommand
 
 
-def _with_shown_subcommands(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand]) -> Cmd2ArgumentParser:
-    """Return the parser, or a copy to render whose usage and help name only the subcommands shown, by the names shown.
+def _shown_subcommands(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand]) -> dict[int, argparse.Action]:
+    """Return a copy of the parser's subcommands action which knows only the subcommands shown, by the names shown.
 
-    argparse would list every subcommand by every name: usage among the choices, and help with ==SUPPRESS== for the help
-    of a hidden one. The parser itself is never changed. The copy is shallow; its lists of actions and the group which
-    holds the subcommands are its own, and name a copy of the subcommands' action which knows only what is shown.
+    It is returned under the id of the action, or nothing is where argparse would show the subcommands so already.
     """
     try:
         action = parser.get_subparsers_action()
     except ValueError:
-        return parser
+        return {}
     if [name for each in shown for name in each.shown] == list(action.choices):
-        return parser
+        return {}
     # As in _describe_subcommands(), each subcommand added with help= has a pseudo action, named for it, here.
     pseudo = {choice.dest: choice for choice in action._choices_actions}
     shown_action = copy.copy(action)
@@ -288,17 +289,48 @@ def _with_shown_subcommands(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSu
             # One as add_parser() makes it: named for the subcommand, with its aliases after the name in help.
             choice = argparse._SubParsersAction._ChoicesPseudoAction(each.shown[0], each.shown[1:], choice.help)
         shown_action._choices_actions.append(choice)
+    return {id(action): shown_action}
+
+
+def _to_render(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand]) -> Cmd2ArgumentParser:
+    """Return the parser, or a copy to render whose usage and help name only the subcommands shown, by the names shown.
+
+    argparse would list every subcommand by every name: usage among the choices, and help with ==SUPPRESS== for the help
+    of a hidden one. It would also read choices which are an iterator, to list them or to expand %(choices)s in a help,
+    and use them up, though argparse reads them again to check each value given: an argument whose choices are an
+    iterator is rendered as one without choices.
+
+    The parser itself is never changed. The copy is shallow: its lists of actions and of groups are its own, and name a
+    copy of each action which is rendered differently.
+    """
+    replaced = _shown_subcommands(parser, shown)
+    for action in parser._actions:
+        if isinstance(action.choices, Iterator):
+            unlisted = replaced[id(action)] = copy.copy(action)
+            unlisted.choices = None
+    if not replaced:
+        return parser
     rendered = copy.copy(parser)
-    rendered._actions = [shown_action if each is action else each for each in parser._actions]
-    rendered._action_groups = []
-    for group in parser._action_groups:
-        if any(each is action for each in group._group_actions):
-            own = copy.copy(group)
-            own._group_actions = [shown_action if each is action else each for each in group._group_actions]
-            rendered._action_groups.append(own)
-        else:
-            rendered._action_groups.append(group)
+    rendered._actions = [replaced.get(id(each), each) for each in parser._actions]
+    rendered._action_groups = _with_replaced(parser._action_groups, replaced)
+    rendered._mutually_exclusive_groups = _with_replaced(parser._mutually_exclusive_groups, replaced)
     return rendered
+
+
+_Group = TypeVar("_Group", bound=argparse._ArgumentGroup)
+
+
+def _with_replaced(groups: list[_Group], replaced: Mapping[int, argparse.Action]) -> list[_Group]:
+    """Return the groups, with a copy in place of each which holds an action replaced, holding its replacement."""
+    result = []
+    for group in groups:
+        if any(id(each) in replaced for each in group._group_actions):
+            own = copy.copy(group)
+            own._group_actions = [replaced.get(id(each), each) for each in group._group_actions]
+            result.append(own)
+        else:
+            result.append(group)
+    return result
 
 
 def _format_at_help_width(parser: Cmd2ArgumentParser) -> tuple[str, str]:
@@ -368,6 +400,33 @@ class _Reading:
         return next((typed for typed in (name, f'"{name}"', f"'{name}'") if self.argument_for(typed) == name), None)
 
 
+class _NotASubcommandError(Exception):
+    """Raised in place of argparse's error() by the copy of a parser which _reaches_subcommands() asks."""
+
+
+def _refuse(message: str) -> NoReturn:
+    raise _NotASubcommandError(message)
+
+
+def _reaches_subcommands(parser: Cmd2ArgumentParser, name: str) -> bool:
+    """Whether argparse, given the name where the parser's subcommand goes, takes it for the subcommand's name.
+
+    argparse takes a word which begins with one of its prefix characters as an option, such as -h, or --ver beside
+    --verbose and --version, unless it is that character alone, looks like a negative number, or has a space in it. It
+    takes "--" for the end of the options, and a word which begins with one of its fromfile prefix characters for a file
+    of arguments. Whether a word is an option is decided by _parse_optional(), which is private, and is asked of a
+    shallow copy: on Python 3.11 an ambiguous abbreviation is reported with error(), which prints and exits.
+    """
+    if parser.fromfile_prefix_chars and name.startswith(tuple(parser.fromfile_prefix_chars)):
+        return False
+    asked = copy.copy(parser)
+    asked.error = _refuse  # the copy's own: the parser which the prompt uses is never changed
+    try:
+        return asked._parse_optional(name) is None
+    except _NotASubcommandError:
+        return False
+
+
 def _keeps_quotes(app: Cmd, name: str) -> bool:
     """Whether argparse is given the command's arguments with their quotation marks: its preserve_quotes."""
     func = app.get_command_func(name)
@@ -379,9 +438,10 @@ def _describe_subcommands(parser: Cmd2ArgumentParser, reading: _Reading) -> tupl
     """Return whether a subcommand is required, and each subcommand as its parent's description shows it.
 
     A subcommand added with help=argparse.SUPPRESS is left out, since help leaves it out of its list. So is one which
-    the prompt cannot take whole by any of its names, since no path to it could be typed. Of the others, a name which
-    the prompt cannot take whole is left out; where that is the primary name, the first alias which can be typed
-    stands for the subcommand.
+    cannot be typed by any of its names, since no path to it could be typed. A name can be typed where it is served as
+    it is, without what plain_text() takes out of it, the prompt takes it whole, and argparse takes it for the name of
+    a subcommand, not an option. Of the others, a name which cannot be typed is left out; where that is the primary
+    name, the first alias which can be typed stands for the subcommand.
     """
     try:
         action = parser.get_subparsers_action()
@@ -398,13 +458,19 @@ def _describe_subcommands(parser: Cmd2ArgumentParser, reading: _Reading) -> tupl
         help_text = helps.get(names[0])  # argparse adds the primary name before its aliases
         if isinstance(help_text, str) and help_text == argparse.SUPPRESS:
             continue  # with its aliases, as a hidden command is left out
-        typable = [(name, typed) for name in names if (typed := reading.as_typed(plain_text(name))) is not None]
+        typable = [
+            (name, typed)
+            for name in names
+            if plain_text(name) == name  # else it would be served as another name, perhaps a sibling's
+            and _reaches_subcommands(parser, name)
+            and (typed := reading.as_typed(name)) is not None
+        ]
         if not typable:
             continue
         subparser = action.choices[names[0]]
         summary = _first_line(help_text) or _first_line(subparser.description)
         (first, typed), *others = typable
-        subcommand = Subcommand(name=plain_text(first), aliases=tuple(plain_text(name) for name, _ in others), summary=summary)
+        subcommand = Subcommand(name=first, aliases=tuple(name for name, _ in others), summary=summary)
         shown.append(
             _ShownSubcommand(
                 names=tuple(names),
@@ -436,12 +502,12 @@ _TAB_STAND_IN = "\ufdd0"
 def _usage_and_help(parser: Cmd2ArgumentParser, prog: str, shown: Sequence[_ShownSubcommand]) -> tuple[str, str]:
     """Return the parser's usage and help with that prog, naming only the subcommands shown, by the names shown.
 
-    They are rendered from a copy of the parser where either differs, never from a changed parser. Help makes a tab
+    They are rendered from a copy of the parser where they would differ, never from a changed parser. Help makes a tab
     spaces, and a name with spaces in place of its tab is another name, so a tab in the prog is rendered as a stand-in
     and put back.
     """
     rendering = prog if _TAB_STAND_IN in prog else prog.replace("\t", _TAB_STAND_IN)
-    rendered = _with_shown_subcommands(parser, shown)
+    rendered = _to_render(parser, shown)
     if rendered.prog != rendering:
         if rendered is parser:
             rendered = copy.copy(parser)  # never a change to the parser which the prompt uses
@@ -468,9 +534,12 @@ def describe_parser(
     the same way. A name which the prompt cannot take whole has no path which can be typed, and is left out wherever
     it would be named, as a hidden subcommand is: an alias which can be typed stands for a subcommand whose name
     cannot. answer_describe_command() finds one by an alias through its parent.
+
+    The usage and help of the parser itself name it by its path, whatever its prog: cmd2 gives a command which is
+    another's function under a second name, as do_orate = do_speak makes it, the other's parser, prog and all.
     """
     reading = _Reading(StatementParser(terminators=terminators), keeps_quotes)
-    return _describe_parser_as(parser, path, summary, reading, parser.prog)
+    return _describe_parser_as(parser, path, summary, reading, path)
 
 
 def _describe_parser_as(
@@ -684,6 +753,10 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
         quotes_kept=frozenset(quotes_kept),
         error=None,
     )
+
+
+# What is served until the first description has been built: before cmdloop() has run preloop(), for one.
+_NOT_BUILT = "The description has not been built yet."
 
 
 def failed_snapshot(generation: int, error: str) -> Snapshot:
@@ -1041,6 +1114,7 @@ class McpServerMixin(_Base):
     mcp_build_error: str | None  # why the latest build failed as a whole; None once one has succeeded
     _mcp_depth: int  # calls of onecmd_plus_hooks() in progress
     _mcp_in_cmdloop: bool
+    _mcp_starting: bool  # from the start of the outermost cmdloop() until preloop() has returned: nothing is built
     _mcp_run: _Run | None  # the latest run of the server; it stays after it is stopped, to say what became of it
 
     def __init__(
@@ -1061,24 +1135,47 @@ class McpServerMixin(_Base):
         self.mcp_port = mcp_port
         self.mcp_name = mcp_name
         self.mcp_leave_out = frozenset(mcp_leave_out)
-        self.mcp_snapshot = failed_snapshot(0, "The description has not been built yet.")
+        self.mcp_snapshot = failed_snapshot(0, _NOT_BUILT)
         self.mcp_build_error = None
         self._mcp_depth = 0
         self._mcp_in_cmdloop = False
+        self._mcp_starting = False
         self._mcp_run = None
 
     def cmdloop(self, intro: RenderableType = "") -> int:
-        """Build the first description before the loop starts, and stop when the loop ends, however it ends."""
+        """Start before the loop starts, describe the application once preloop() has returned, and stop when it ends.
+
+        Until preloop() has returned, the application may still change which commands there are and how. Nothing from
+        before then is served, a description left from an earlier loop included: the server answers that the
+        description has not been built yet. _cmdloop() builds the first one.
+        """
         outermost = not self._mcp_in_cmdloop  # False for a call made from inside a command
         self._mcp_in_cmdloop = True
         try:
             if outermost:
-                self.mcp_start()  # the first description, then the server
+                self._mcp_starting = True
+                if self.mcp_snapshot.error is None:
+                    self.mcp_snapshot = failed_snapshot(self.mcp_snapshot.generation + 1, _NOT_BUILT)
+                self.mcp_start()  # the server, which serves no description until _cmdloop() builds the first
             return super().cmdloop(intro)
         finally:
             if outermost:
                 self._mcp_in_cmdloop = False
+                self._mcp_starting = False
                 self.mcp_stop()  # safe to call twice, and after a start which failed
+
+    def _cmdloop(self) -> None:
+        """Build the first description once cmdloop() has run preloop(), before the first line is read.
+
+        cmd2 has no public method there. Its cmdloop() runs the preloop hooks and preloop(), prints the intro and calls
+        this private one, which runs the startup commands and then reads each line. pre_prompt() runs only when input
+        is a terminal, so it cannot be the moment: with input from a pipe, nothing would be described until a command
+        had run. A loop run inside a command calls this too, and builds nothing.
+        """
+        if self._mcp_starting:
+            self._mcp_starting = False
+            self._mcp_rebuild()
+        super()._cmdloop()
 
     def pre_prompt(self) -> None:
         """Rebuild the description just before a top-level prompt appears."""
@@ -1096,6 +1193,8 @@ class McpServerMixin(_Base):
 
     def mcp_start(self) -> None:
         """Build the first description, then serve it from a worker thread.
+
+        When cmdloop() calls it, it does not build: cmdloop() builds the first description once preloop() has returned.
 
         Does no more than build when mcp_port is None or this application is serving already. A start which fails is one
         warning, and the application carries on without a server: it never raises an Exception.
@@ -1337,16 +1436,17 @@ class McpServerMixin(_Base):
         return server.streamable_http_app(host=HOST, json_response=True, stateless_http=True)
 
     def _mcp_rebuild(self) -> None:
-        """Publish a new description, unless a command is in progress. Never raises an Exception.
+        """Publish a new description, unless a command is in progress or preloop() has not returned. Never raises an Exception.
 
         A build which fails as a whole keeps the description there is, or, when there is none yet, publishes an empty one
         which carries the error. Each failure is reported once, and again only if it comes back after a success.
 
         It holds cmd2's sigint_protection while it builds, which holds off Ctrl-C once cmdloop() has installed cmd2's
-        handler: before each prompt, and at the end of each command. The first build, in mcp_start(), comes before that,
-        so Ctrl-C there raises KeyboardInterrupt, which leaves the start before it has taken anything.
+        handler: before the first line is read, before each prompt, and at the end of each command. A build in an
+        mcp_start() which the application calls itself, before cmdloop() or without it, comes before that, so Ctrl-C there
+        raises KeyboardInterrupt, which leaves the start before it has taken anything.
         """
-        if self._mcp_depth != 0:
+        if self._mcp_depth != 0 or self._mcp_starting:
             return
         with self.sigint_protection:
             warnings: list[str] = []
@@ -1354,8 +1454,8 @@ class McpServerMixin(_Base):
                 snapshot = self._mcp_build()
             except Exception as error:  # noqa: BLE001 - a rebuild never raises
                 message = plain_text(f"{type(error).__name__}: {error}")
-                if self.mcp_snapshot.generation == 0:
-                    self.mcp_snapshot = failed_snapshot(1, message)
+                if self.mcp_snapshot.error == _NOT_BUILT:
+                    self.mcp_snapshot = failed_snapshot(self.mcp_snapshot.generation + 1, message)
                 if message != self.mcp_build_error:
                     warnings.append(f"MCP: the description could not be built: {message}")
                 self.mcp_build_error = message
