@@ -216,13 +216,15 @@ The server has three tools. Each one is marked read-only, and each answer carrie
 `generation`, which goes up by one with each rebuild, and `built_at`, the time it was built:
 
 - `list_commands` lists the commands by help category, in the order `help` shows them, each with its
-  summary, whether a parser checks its arguments, and the names of its subcommands. It also lists
-  the help topics which are not commands, and the rules for typing a command line: the terminators,
-  the multiline commands, and whether output can be redirected.
+  summary, whether a parser checks its arguments, and its subcommands as typed. It also lists the
+  help topics which are not commands, and the rules for typing a command line: the terminators, the
+  multiline commands, and whether output can be redirected.
 - `describe_command` describes one command, or one subcommand given by its path as typed, such as
-  `server tag add`. A command's subcommands are listed by name and summary, and the assistant asks
-  again with a longer path to have one of them described. A name which isn't there, including a
-  hidden or disabled command, is an error which names the commands or subcommands which are.
+  `server tag add`. Append a subcommand's `typed` field to its parent's path for the next lookup.
+  For example, `report "list all"` describes one subcommand whose name contains a space. The usage
+  shows any positional arguments or `--` needed to run it at the prompt. A name which isn't there,
+  including a hidden or disabled command, is an error which names the commands or subcommands which
+  are.
 - `list_shortcuts_aliases_macros` lists the shortcuts, the aliases and the macros, since each one
   changes what can be typed.
 

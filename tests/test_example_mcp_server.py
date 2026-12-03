@@ -381,6 +381,57 @@ def test_end_of_options_is_never_a_subcommand_name(aliases) -> None:
         assert "p end" in found
 
 
+def test_child_help_reuses_the_bounded_parent_positionals() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="pick")
+    parser.add_argument("id", type=int, choices=range(1010))
+    child = parser.add_subparsers().add_parser("show")
+    child.add_subparsers().add_parser("all")
+    parser.update_prog("pick")
+    original = child.prog
+    found = ex.describe_parser(parser, "pick", "")
+    for path in ("pick show", "pick show all"):
+        expected = path.replace("pick", "pick id")
+        assert found[path].usage.startswith(f"Usage: {expected} ")
+        assert found[path].help.startswith(found[path].usage)
+        assert "{0,1," not in found[path].help
+    assert child.prog == original
+
+
+def test_child_help_bounds_required_options_when_argparse_includes_them_in_prog() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="pick")
+    parser.add_argument("--id", type=int, choices=range(1010), required=True)
+    parser.add_argument("group")
+    child = parser.add_subparsers().add_parser("show")
+    description = ex.describe_parser(parser, "pick", "")["pick show"]
+    expected = "pick --id ID group show" if "--id" in child.prog else "pick group show"
+    assert description.usage == f"Usage: {expected} [-h]"
+    assert description.help.startswith(description.usage)
+
+
+@pytest.mark.parametrize("name", ["-x", "--"])
+def test_option_like_subcommand_after_a_positional_is_reachable(name) -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="owner")
+    parser.add_argument("user")
+    parser.add_subparsers(dest="action", required=True).add_parser(name)
+    assert parser.parse_args(["--", "alice", name]).action == name
+    child = ex.describe_parser(parser, "owner", "")[f"owner {name}"]
+    assert child.usage == f"Usage: owner user -- {name} [-h]"
+
+
+def test_help_width_is_local_to_the_formatter(monkeypatch) -> None:
+    seen = []
+
+    class ObserveWidth:
+        def __cmd2_argparse_help__(self, formatter):
+            seen.append((os.environ["COLUMNS"], formatter.console.width))
+            return "Width test."
+
+    monkeypatch.setenv("COLUMNS", "21")
+    parser = cmd2.Cmd2ArgumentParser(description=ObserveWidth())
+    assert "Width test." in ex.describe_parser(parser, "width", "")["width"].help
+    assert seen == [("21", ex.HELP_WIDTH)]
+
+
 def test_parser_exclusive_groups() -> None:
     logs = _descriptions(ParserApp(), "logs")["logs"]
     assert logs.exclusive_groups == (ex.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
@@ -777,6 +828,12 @@ class SpacedApp(cmd2.Cmd):
 
 def test_describing_a_subcommand_whose_name_has_a_space_takes_it_quoted_as_the_prompt_does() -> None:
     snapshot = ex.build_snapshot(SpacedApp(), 1)
+    root = ex.answer_describe_command(snapshot, "report").description
+    listed = next(command for command in snapshot.commands if command.name == "report")
+    assert '"list all"' in listed.subcommands
+    for sub in root.subcommands:
+        child = ex.answer_describe_command(snapshot, f"report {sub.typed}").description
+        assert child.summary == sub.summary
     for typed in ('report "list all"', "report 'list all'", 'report "every one"'):
         assert ex.answer_describe_command(snapshot, typed).description.path == 'report "list all"'  # as it is typed
     # The prompt takes "list" and "all" as two words: the subcommand "all" of "list".
@@ -2090,6 +2147,31 @@ def test_describe_command_preserves_a_nonfinite_default_over_mcp(sdk) -> None:
         assert result["is_error"] is False
         [argument] = result["structured"]["description"]["arguments"]
         assert (argument["name"], argument["default"]) == ("limit", "inf")
+    finally:
+        app.mcp_stop()
+
+
+def test_surrogate_escaped_paths_serialize_over_mcp(sdk) -> None:
+    path = b"caf\xc3\xa9-\xff".decode("utf-8", errors="surrogateescape")
+    expected = "café-" + r"\udcff"
+
+    class PathApp(RebuildApp):
+        path_parser = cmd2.Cmd2ArgumentParser()
+        path_parser.add_argument("--file", default=path)
+
+        @cmd2.with_argparser(path_parser)
+        def do_read(self, _: argparse.Namespace) -> None:
+            pass
+
+    app = PathApp(mcp_port=0)
+    app.aliases["readfile"] = f"read --file {path}"
+    try:
+        app.mcp_start()
+        described = ask(app.mcp_url, "describe_command", {"command": "read"})
+        assert described["is_error"] is False
+        assert described["structured"]["description"]["arguments"][0]["default"] == expected
+        tables = ask(app.mcp_url, "list_shortcuts_aliases_macros")["structured"]
+        assert any(alias["value"] == f"read --file {expected}" for alias in tables["aliases"])
     finally:
         app.mcp_stop()
 

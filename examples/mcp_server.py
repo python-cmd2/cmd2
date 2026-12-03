@@ -52,7 +52,6 @@ import inspect
 import itertools
 import json
 import logging
-import os
 import re
 import signal
 import socket
@@ -63,6 +62,7 @@ from collections import deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
@@ -110,7 +110,8 @@ def plain_text(value: object) -> str:
     # cmd2.string_utils.strip_style() is not enough here: it leaves hyperlinks.
     text = _OSC_SEQUENCE.sub("", text)
     text = _CSI_SEQUENCE.sub("", text)
-    return _CONTROL_CHARACTERS.sub("", text)
+    # A filesystem string may contain surrogate-escaped bytes. Preserve them visibly in UTF-8 JSON.
+    return _CONTROL_CHARACTERS.sub("", text).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,7 @@ class Subcommand:
     """One subcommand, as its parent lists it."""
 
     name: str
+    typed: str  # append this spelling to the parent path for describe_command
     aliases: tuple[str, ...]
     summary: str
 
@@ -280,7 +282,7 @@ class _ShownSubcommand:
 
     names: tuple[str, ...]  # all of them, as argparse has them, the primary first
     shown: tuple[str, ...]  # those which can be typed, in the same order: the first stands for the subcommand
-    typed: str  # the first of those as it is typed
+    needs_separator: bool  # the parent must consume -- before this name
     parser: Cmd2ArgumentParser
     subcommand: Subcommand
 
@@ -315,7 +317,7 @@ def _shown_subcommands(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcomm
 def _to_render(
     parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand], omitted: Sequence[argparse.Action]
 ) -> Cmd2ArgumentParser:
-    """Return the parser, or a copy to render whose usage and help name only the subcommands shown, by the names shown.
+    """Return a display copy whose usage and help name only the subcommands shown, by the names shown.
 
     argparse would list every subcommand by every name: usage among the choices, and help with ==SUPPRESS== for the help
     of a hidden one. It would also read all of an argument's choices, to list them or to expand %(choices)s in a help,
@@ -336,9 +338,10 @@ def _to_render(
                 unlisted.metavar = formatter._get_default_metavar_for_optional(action)
             else:
                 unlisted.metavar = formatter._get_default_metavar_for_positional(action)
-    if not replaced:
-        return parser
     rendered = copy.copy(parser)
+    rendered.formatter_class = partial(_snapshot_formatter, parser)
+    if not replaced:
+        return rendered
     rendered._actions = [replaced.get(id(each), each) for each in parser._actions]
     rendered._action_groups = _with_replaced(parser._action_groups, replaced)
     rendered._mutually_exclusive_groups = _with_replaced(parser._mutually_exclusive_groups, replaced)
@@ -361,21 +364,16 @@ def _with_replaced(groups: list[_Group], replaced: Mapping[int, argparse.Action]
     return result
 
 
-def _format_at_help_width(parser: Cmd2ArgumentParser) -> tuple[str, str]:
-    """Return the parser's usage and help as plain text, wrapped at HELP_WIDTH whatever the terminal reports.
-
-    The COLUMNS environment variable overrides the terminal's width, so it is set for the two calls. This is not
-    thread safe: call it on the main thread only. The newlines which argparse puts at the end of both are left off.
-    """
-    saved = os.environ.get("COLUMNS")
-    os.environ["COLUMNS"] = str(HELP_WIDTH)
-    try:
-        return plain_text(parser.format_usage()).rstrip(), plain_text(parser.format_help()).rstrip()
-    finally:
-        if saved is None:
-            os.environ.pop("COLUMNS", None)
-        else:
-            os.environ["COLUMNS"] = saved
+def _snapshot_formatter(parser: Cmd2ArgumentParser, prog: str, **kwargs: Any) -> cmd2.Cmd2HelpFormatter:
+    """Build the configured formatter and render at a fixed width without changing the prompt or process environment."""
+    factory = parser.formatter_class
+    if "width" in inspect.signature(factory).parameters:
+        kwargs["width"] = HELP_WIDTH
+    formatter = factory(prog=prog, **kwargs)
+    formatter._width = HELP_WIDTH  # also supports custom formatters which take only prog and file
+    formatter.console = copy.copy(formatter.console)
+    formatter.console.width = HELP_WIDTH
+    return formatter
 
 
 def _first_line(value: object) -> str:
@@ -389,7 +387,7 @@ def _first_line(value: object) -> str:
 def _parser_summary(parser: Cmd2ArgumentParser) -> str:
     """Return the first line of the description as text, using the parser's formatter when required."""
     if isinstance(parser.description, HelpFormatterRenderable):
-        formatter = parser._get_formatter()
+        formatter = _snapshot_formatter(parser, parser.prog)
         formatter.add_text(parser.description)
         return _first_line(formatter.format_help())
     return _first_line(parser.description)
@@ -438,35 +436,24 @@ class _Reading:
 
 
 class _NotASubcommandError(Exception):
-    """Raised in place of argparse's error() by the copy of a parser which _reaches_subcommands() asks."""
+    """Raised in place of argparse's error() by the copy of a parser which _needs_end_of_options() asks."""
 
 
 def _refuse(message: str) -> NoReturn:
     raise _NotASubcommandError(message)
 
 
-def _reaches_subcommands(parser: Cmd2ArgumentParser, name: str, file_prefixes: str) -> bool:
-    """Whether argparse, given the name where the parser's subcommand goes, takes it for the subcommand's name.
-
-    argparse takes a word which begins with one of its prefix characters as an option, such as -h, or --ver beside
-    --verbose and --version, unless it is that character alone, looks like a negative number, or has a space in it. It
-    takes "--" for the end of the options. Whether a word is an option is decided by _parse_optional(), which is private,
-    and is asked of a shallow copy: on Python 3.11 an ambiguous abbreviation is reported with error(), which prints and
-    exits.
-
-    A word which begins with a fromfile prefix character is read as a file of arguments, whether the character is the
-    parser's or that of a parser above it: each reads the files in every word it is given, before it passes on the words
-    after its subcommand's name. file_prefixes are those of the parsers above it.
-    """
-    prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
-    if name == "--" or name.startswith(tuple(prefixes)):
-        return False
+def _needs_end_of_options(parser: Cmd2ArgumentParser, name: str) -> bool:
+    """Whether argparse would treat this word as option syntax before the end-of-options marker."""
+    if name == "--":
+        return True
+    # Python 3.11 reports an ambiguous abbreviation with error(), which would print and exit.
     asked = copy.copy(parser)
     asked.error = _refuse  # the copy's own: the parser which the prompt uses is never changed
     try:
-        return asked._parse_optional(name) is None
+        return asked._parse_optional(name) is not None
     except _NotASubcommandError:
-        return False
+        return True
 
 
 def _keeps_quotes(app: Cmd, name: str) -> bool:
@@ -474,6 +461,12 @@ def _keeps_quotes(app: Cmd, name: str) -> bool:
     func = app.get_command_func(name)
     spec = None if func is None else app.get_argparse_command_spec(func)
     return spec is not None and spec.preserve_quotes
+
+
+def _preceding_positionals(parser: Cmd2ArgumentParser) -> list[argparse.Action]:
+    """Positionals that argparse assigns before handing the remaining words to a child parser."""
+    preceding = itertools.takewhile(lambda action: not isinstance(action, argparse._SubParsersAction), parser._actions)
+    return [action for action in preceding if not action.option_strings]
 
 
 def _describe_subcommands(
@@ -500,29 +493,35 @@ def _describe_subcommands(
     by_parser: dict[int, list[str]] = {}
     for name, subparser in action.choices.items():
         by_parser.setdefault(id(subparser), []).append(name)
+    prefixes = tuple(file_prefixes + (parser.fromfile_prefix_chars or ""))
+    # A preceding positional can consume --. Without one, argparse hands the marker itself to the subparser action.
+    can_end_options = "-" not in prefixes and bool(_preceding_positionals(parser))
     shown: list[_ShownSubcommand] = []
     for names in by_parser.values():
         help_text = helps.get(names[0])  # argparse adds the primary name before its aliases
         if isinstance(help_text, str) and help_text == argparse.SUPPRESS:
             continue  # with its aliases, as a hidden command is left out
-        typable = [
-            (name, typed)
-            for name in names
-            if plain_text(name) == name  # else it would be served as another name, perhaps a sibling's
-            and _reaches_subcommands(parser, name, file_prefixes)
-            and (typed := reading.as_typed(name)) is not None
-        ]
+        typable = []
+        for name in names:
+            if plain_text(name) != name or name.startswith(prefixes):
+                continue  # it would be served as a different name, or expanded as a file before option parsing
+            typed = reading.as_typed(name)
+            if typed is None:
+                continue
+            needs_separator = _needs_end_of_options(parser, name)
+            if not needs_separator or can_end_options:
+                typable.append((name, typed, needs_separator))
         if not typable:
             continue
         subparser = action.choices[names[0]]
         summary = _first_line(help_text) or _parser_summary(subparser)
-        (first, typed), *others = typable
-        subcommand = Subcommand(name=first, aliases=tuple(name for name, _ in others), summary=summary)
+        (first, typed, needs_separator), *others = typable
+        subcommand = Subcommand(name=first, typed=typed, aliases=tuple(name for name, _, _ in others), summary=summary)
         shown.append(
             _ShownSubcommand(
                 names=tuple(names),
-                shown=tuple(name for name, _ in typable),
-                typed=typed,
+                shown=tuple(name for name, _, _ in typable),
+                needs_separator=needs_separator,
                 parser=subparser,
                 subcommand=subcommand,
             )
@@ -530,38 +529,36 @@ def _describe_subcommands(
     return bool(action.required), shown
 
 
-def _typed_prog(parent: Cmd2ArgumentParser, typed_parent_prog: str, child: Cmd2ArgumentParser, name: str, typed: str) -> str:
-    """The prog of a subcommand's parser, for its usage and help, with each name in it as it is typed.
-
-    cmd2 makes a subcommand's prog its parent's prog, then the positionals before the subcommands, then its name, none
-    of it quoted (Cmd2ArgumentParser.update_prog()). A prog which was made some other way is left as it is.
-    """
-    prog = child.prog
-    if prog.startswith(parent.prog) and prog.endswith(f" {name}"):
-        return typed_parent_prog + prog[len(parent.prog) : len(prog) - len(name)] + typed
-    return prog
+def _child_prog_prefix(parser: Cmd2ArgumentParser, rendered: Cmd2ArgumentParser, omitted: Sequence[argparse.Action]) -> str:
+    """Use the displayed parent and positionals for the prefix shared by its child parsers."""
+    prefix = parser.get_subparsers_action()._prog_prefix
+    if prefix == parser.prog:
+        return rendered.prog
+    # argparse may wrap the first positional onto the next line when its choices are long.
+    if not prefix.startswith(parser.prog) or not prefix[len(parser.prog)].isspace():
+        return prefix  # an application-supplied prefix
+    if omitted:
+        positionals = _preceding_positionals(parser)
+        if any(action in positionals or (action.option_strings and action.required) for action in omitted):
+            # Newer argparse also includes required options when add_subparsers() builds the prefix.
+            required = [action for action in rendered._actions if action.option_strings and action.required]
+            return rendered._build_subparsers_prog_prefix([*required, *_preceding_positionals(rendered)])
+    return rendered.prog + prefix[len(parser.prog) :]
 
 
 # A noncharacter: Unicode keeps these for a program's own use, out of text written for people, such as help.
 _TAB_STAND_IN = "\ufdd0"
 
 
-def _usage_and_help(
-    parser: Cmd2ArgumentParser, prog: str, shown: Sequence[_ShownSubcommand], omitted: Sequence[argparse.Action]
-) -> tuple[str, str]:
-    """Return the parser's usage and help with that prog, naming only the subcommands shown, by the names shown.
-
-    They are rendered from a copy of the parser where they would differ, never from a changed parser. Help makes a tab
-    spaces, and a name with spaces in place of its tab is another name, so a tab in the prog is rendered as a stand-in
-    and put back.
-    """
+def _usage_and_help(rendered: Cmd2ArgumentParser) -> tuple[str, str]:
+    """Render the display parser, preserving tabs in quoted command paths."""
+    prog = rendered.prog
     rendering = prog if _TAB_STAND_IN in prog else prog.replace("\t", _TAB_STAND_IN)
-    rendered = _to_render(parser, shown, omitted)
-    if rendered.prog != rendering:
-        if rendered is parser:
-            rendered = copy.copy(parser)  # never a change to the parser which the prompt uses
+    if rendering != prog:
+        rendered = copy.copy(rendered)
         rendered.prog = rendering
-    usage, help_text = _format_at_help_width(rendered)
+    usage = plain_text(rendered.format_usage()).rstrip()
+    help_text = plain_text(rendered.format_help()).rstrip()
     if rendering == prog:
         return usage, help_text
     return usage.replace(_TAB_STAND_IN, "\t"), help_text.replace(_TAB_STAND_IN, "\t")
@@ -606,7 +603,9 @@ def _describe_parser_as(
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
     required, shown = _describe_subcommands(parser, reading, file_prefixes)
     omitted = [action for action in actions if described[id(action)].more_choices]
-    usage, help_text = _usage_and_help(parser, prog, shown, omitted)
+    rendered = _to_render(parser, shown, omitted)
+    rendered.prog = prog
+    usage, help_text = _usage_and_help(rendered)
     result = {
         path: Description(
             path=path,
@@ -621,10 +620,18 @@ def _describe_parser_as(
             error=None,
         )
     }
+    if not shown:
+        return result
+    prefix = _child_prog_prefix(parser, rendered, omitted)
+    original_prefix = parser.get_subparsers_action()._prog_prefix
+    inner_prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
     for each in shown:
-        child_prog = _typed_prog(parser, prog, each.parser, each.names[0], each.typed)
-        inner_prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
-        child_path = f"{path} {each.typed}"
+        typed = each.subcommand.typed
+        child_prog = each.parser.prog
+        if child_prog == f"{original_prefix} {each.names[0]}":
+            separator = " -- " if each.needs_separator else " "
+            child_prog = f"{prefix}{separator}{typed}"
+        child_path = f"{path} {typed}"
         result.update(
             _describe_parser_as(each.parser, child_path, each.subcommand.summary, reading, child_prog, inner_prefixes)
         )
@@ -639,7 +646,7 @@ class Command:
     category: str
     summary: str
     has_parser: bool
-    subcommands: tuple[str, ...]  # the names of its first level of subcommands
+    subcommands: tuple[str, ...]  # the typed spellings of its first level of subcommands
     error: str | None
 
 
@@ -748,7 +755,7 @@ def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Descripti
         category=category,
         summary=summary,
         has_parser=top.has_parser,
-        subcommands=tuple(subcommand.name for subcommand in top.subcommands),
+        subcommands=tuple(subcommand.typed for subcommand in top.subcommands),
         error=None,
     )
     return command, descriptions
@@ -923,10 +930,9 @@ def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescript
         parent = description
         taken = reading.argument_for(word)
         found = next((sub for sub in parent.subcommands if taken in (sub.name, *sub.aliases)), None)
-        typed = None if found is None else reading.as_typed(found.name)
-        description = None if typed is None else snapshot.descriptions.get(f"{parent.path} {typed}")
+        description = None if found is None else snapshot.descriptions.get(f"{parent.path} {found.typed}")
         if description is None:
-            names = ", ".join(filter(None, (reading.as_typed(subcommand.name) for subcommand in parent.subcommands)))
+            names = ", ".join(sub.typed for sub in parent.subcommands)
             if names:
                 raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
             raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
@@ -1478,7 +1484,7 @@ class McpServerMixin(_Base):
         def list_commands() -> CommandList:
             """List the application's commands by category, in the order its help shows them.
 
-            Each command comes with its summary, whether a parser checks its arguments, and the names of its subcommands.
+            Each command includes its summary, whether a parser checks its arguments, and its subcommands as typed.
             Also listed: the help topics which are not commands, and the rules for typing a command line (which
             characters end a command, which commands go on over several lines, and whether output can be redirected).
             """
@@ -1490,7 +1496,8 @@ class McpServerMixin(_Base):
             """Describe one command: its usage, its help, its arguments, and its subcommands by name.
 
             command is a command's name, or a path with spaces, such as "server add", which names a subcommand. Each
-            subcommand is described by its own path.
+            subcommand's typed field is the spelling to append to this path for the next lookup. See usage for arguments
+            or an end-of-options marker needed to run the command at the prompt.
             """
             snapshot = self.mcp_snapshot
             try:
