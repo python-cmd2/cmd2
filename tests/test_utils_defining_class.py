@@ -80,3 +80,12 @@ def test_get_defining_class() -> None:
     nested_partial_bound = functools.partial(partial_bound, 2)
     assert cu.get_defining_class(partial_bound) is ParentClass
     assert cu.get_defining_class(nested_partial_bound) is ParentClass
+
+
+module_level_lambda = lambda cmd: ["alpha", "beta"]  # noqa: E731
+
+
+def test_get_defining_class_module_level_lambda() -> None:
+    # A module-level lambda's __qualname__ is "<lambda>", which isn't an attribute of its module
+    assert cu.get_defining_class(module_level_lambda) is None
+    assert cu.get_defining_class(functools.partial(module_level_lambda)) is None
