@@ -291,7 +291,7 @@ ParserSource: TypeAlias = Union[
 ]
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, frozen=True)
 class ArgparseCommandSpec:
     """Metadata for an argparse-based command function.
 
