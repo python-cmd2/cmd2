@@ -383,6 +383,15 @@ def test_history_regex_search(hist) -> None:
     assert items[2].statement.raw == "second"
 
 
+def test_history_regex_search_single_slash_is_literal(hist) -> None:
+    from cmd2.cmd2 import HistoryItem
+    from cmd2.parsing import Statement
+
+    hist.append(HistoryItem(Statement("", raw="ls /tmp")))
+    items = hist.regex_search("/")
+    assert [item.statement.raw for item in items.values()] == ["ls /tmp"]
+
+
 def test_history_max_length_zero(hist) -> None:
     hist.truncate(0)
     assert len(hist) == 0
@@ -1142,6 +1151,15 @@ def test_history_literal_search_containing_colon(base_app) -> None:
     assert err == []
     assert out == ["    3  !ls -hal :"]
     assert list(base_app.last_result) == [3]
+
+
+def test_history_literal_search_for_single_slash(base_app) -> None:
+    run_cmd(base_app, "help")
+    run_cmd(base_app, "set prompt /")
+    out, err = run_cmd(base_app, "history /")
+    assert err == []
+    assert out == ["    2  set prompt /"]
+    assert list(base_app.last_result) == [2]
 
 
 @pytest.mark.parametrize("separator", [":", ".."])

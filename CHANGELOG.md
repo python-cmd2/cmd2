@@ -1,5 +1,8 @@
 ## 4.5.0 (TBD)
 
+- Bug Fixes
+    - `history /` and `History.regex_search("/")` now return only history entries containing a
+      forward slash. Previously, a lone slash was treated as an empty regex and matched every entry.
 - Enhancements
     - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
       It was the private `_get_command_category()`.

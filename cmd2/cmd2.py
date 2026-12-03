@@ -5759,7 +5759,7 @@ class Cmd:
         Index and range errors propagate to the caller. Empty selections return an empty dictionary.
         """
         if args.arg:
-            if args.arg.startswith(r"/") and args.arg.endswith(r"/"):
+            if len(args.arg) > 1 and args.arg.startswith(r"/") and args.arg.endswith(r"/"):
                 return self.history.regex_search(args.arg, args.all)
             if re.fullmatch(r"-?[0-9]+", args.arg):
                 try:
