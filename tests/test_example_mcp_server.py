@@ -176,7 +176,14 @@ def test_argument_of_an_awkward_shape() -> None:  # Review Focus 5
     partial = _argument("--mask", type=functools.partial(int, base=16))
     assert isinstance(partial.type, str)
     assert partial.type
-    styled = _argument("--color", choices=["\x1b[31mred\x1b[0m"], default="\x1b[31mred\x1b[0m", help="\x1b[1mpick\x1b[0m")
+    styled = _argument(
+        "--color",
+        dest="\x1b[1mcolor\x1b[0m",
+        choices=["\x1b[31mred\x1b[0m"],
+        default="\x1b[31mred\x1b[0m",
+        help="\x1b[1mpick\x1b[0m",
+    )
+    assert styled.name == "color"
     assert styled.choices == ("red",)  # Review Focus 3
     assert styled.default == "red"
     assert styled.help == "pick"
@@ -369,6 +376,20 @@ def test_parser_exclusive_groups_name_options_which_share_a_destination_apart() 
     for named in (name for group in mode.exclusive_groups for name in group.arguments):
         matches = [argument for argument in mode.arguments if named in argument.flags or named == argument.name]
         assert len(matches) == 1
+
+
+def test_parser_keeps_a_required_exclusive_group_of_which_one_member_is_visible() -> None:
+    parser = cmd2.Cmd2ArgumentParser()
+    required = parser.add_mutually_exclusive_group(required=True)
+    required.add_argument("--current", action="store_true")
+    required.add_argument("--legacy", action="store_true", help=argparse.SUPPRESS)
+    optional = parser.add_mutually_exclusive_group()
+    optional.add_argument("--fast", action="store_true")
+    optional.add_argument("--old", action="store_true", help=argparse.SUPPRESS)
+    upgrade = ex.describe_parser(parser, "upgrade", "a summary")["upgrade"]
+    # argparse refuses the command with neither --current nor --legacy, and --legacy is hidden: so --current must be given.
+    # The optional group constrains nothing which can be seen, and is left out.
+    assert upgrade.exclusive_groups == (ex.ExclusiveGroup(arguments=("--current",), required=True),)
 
 
 def test_parser_leaves_out_a_suppressed_argument() -> None:
@@ -614,6 +635,30 @@ def test_describing_a_long_unknown_line_looks_up_no_further_than_the_path_which_
             ex.answer_describe_command(snapshot, line)
         assert len(looked_up) <= known + 1  # one for each word of the path which exists, and one more at most
         assert all(len(key.split()) <= known + 1 for key in looked_up)
+
+
+class SpacedApp(cmd2.Cmd):
+    """An application with subcommands whose names, and an alias, have a space in them."""
+
+    report_parser = cmd2.Cmd2ArgumentParser()
+    report_subcommands = report_parser.add_subparsers(title="subcommands")
+    report_subcommands.add_parser("list all", aliases=["every one"], help="List every report.")
+    report_subcommands.add_parser("show", help="Show one report.")
+
+    @cmd2.with_argparser(report_parser)
+    def do_report(self, _: argparse.Namespace) -> None:
+        pass
+
+
+def test_describing_a_subcommand_whose_name_has_a_space_takes_it_quoted_as_the_prompt_does() -> None:
+    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    for typed in ('report "list all"', "report 'list all'", 'report "every one"', '"report" "list all"'):
+        assert ex.answer_describe_command(snapshot, typed).description.path == 'report "list all"'  # as it is typed
+    # The prompt takes "list" and "all" as two words, and so refuses this. The error names the subcommand as it is typed.
+    with pytest.raises(ex.UnknownCommandError, match='"report" has: "list all", show'):
+        ex.answer_describe_command(snapshot, "report list all")
+    with pytest.raises(ex.UnknownCommandError, match="quot"):
+        ex.answer_describe_command(snapshot, 'report "list all')  # a quotation which is never closed
 
 
 def test_describing_a_suppressed_subcommand_is_an_error_as_for_a_hidden_command() -> None:
@@ -1850,10 +1895,14 @@ def test_a_stop_which_ctrl_c_cut_short_is_finished_by_the_next_stop() -> None:
                 raise KeyboardInterrupt
             told.set()
 
+        def run(self, sockets: list[socket.socket]) -> None:
+            told.wait(30)  # serves until it is told to exit
+
     run.server = Server()
     run.sock = socket.socket()
     run.take_logging()
-    run.worker = threading.Thread(target=told.wait, args=(30,), name="mcp-server-test", daemon=True)  # ends once told
+    # The real worker's target, which records how it ended and lets go of the logging as its last act.
+    run.worker = threading.Thread(target=ex.McpServerMixin._mcp_serve, args=(run,), name="mcp-server-test", daemon=True)
     run.worker.start()
     try:
         with pytest.raises(KeyboardInterrupt):
@@ -1863,12 +1912,86 @@ def test_a_stop_which_ctrl_c_cut_short_is_finished_by_the_next_stop() -> None:
         run.worker.join(30)
         assert not run.worker.is_alive()
         assert run.sock.fileno() == -1
-        assert (run.abandoned, run._holds_logging) == (False, False)
+        assert (run.abandoned, run.outcome, run._holds_logging) == (False, "stopped", False)
         assert app.mcp_url is None
     finally:
         told.set()
         run.sock.close()
         run.release_logging()
+
+
+def test_a_wait_which_ctrl_c_cut_short_leaves_the_logging_to_a_worker_which_runs_on() -> None:
+    app = RebuildApp(mcp_port=0)
+    run = app._mcp_run = ex._Run(0)  # a run whose fields are set here as a start would set them
+    resume = threading.Event()
+
+    class Server:
+        """Stands in for uvicorn's: it serves until the test lets it end."""
+
+        started = True
+        should_exit = False
+
+        def run(self, sockets: list[socket.socket]) -> None:
+            resume.wait(30)
+
+    run.server = Server()
+    run.sock = socket.socket()
+    holds = ex._shared_logging.holds
+    run.take_logging()
+    worker = threading.Thread(target=ex.McpServerMixin._mcp_serve, args=(run,), name="mcp-server-test", daemon=True)
+    worker.start()
+    run.worker = worker
+
+    def join_as_python_3_11_does(timeout: float | None = None) -> None:
+        # On Python 3.11 and 3.12, Ctrl-C during join() raises KeyboardInterrupt and leaves is_alive() false after it,
+        # though the thread runs on. Python 3.13 and later do not, so the two are made to behave so here.
+        worker.is_alive = lambda: False
+        raise KeyboardInterrupt
+
+    worker.join = join_as_python_3_11_does
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            app.mcp_stop()
+        assert run.abandoned is True  # given up on: it had recorded no outcome
+        assert run._holds_logging is True  # still the worker's to let go of, as its last act
+        assert ex._shared_logging.holds == holds + 1
+        assert app.mcp_status()[1] == f"The worker of run {run.number} was cancelled, and has not ended yet"
+    finally:
+        resume.set()
+        threading.Thread.join(worker, 30)
+        run.sock.close()
+    assert run.outcome == "cancelled"
+    assert (run._holds_logging, ex._shared_logging.holds) == (False, holds)
+
+
+def test_a_release_of_the_logging_which_ctrl_c_interrupts_is_finished_all_the_same(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = RebuildApp(mcp_port=0)
+    run = app._mcp_run = ex._Run(0)  # a start which failed before it had a worker: the main thread lets go of the logging
+    holds = ex._shared_logging.holds
+    run.take_logging()
+    release = ex._shared_logging.release
+    interrupted: list[bool] = []
+
+    def interrupt_then_release() -> None:
+        if not interrupted:
+            interrupted.append(True)
+            signal.raise_signal(signal.SIGINT)  # Ctrl-C, just as the run lets go of its hold
+        release()
+
+    monkeypatch.setattr(ex._shared_logging, "release", interrupt_then_release)
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)  # Python's own, whatever the test runner installed
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            app.mcp_stop()
+        app.mcp_stop()  # the stop was cut short, so this one finishes it
+        left = (run._holds_logging, ex._shared_logging.holds)  # read before the clean-up below can change it
+    finally:
+        signal.signal(signal.SIGINT, handler)
+        while ex._shared_logging.holds > holds:
+            release()  # so that no later test finds the logging changed
+    assert interrupted == [True]
+    assert left == (False, holds)
+    assert run.stop_finished is True
 
 
 def test_status_shows_a_library_record_whose_arguments_do_not_fit_its_format() -> None:
@@ -2747,6 +2870,18 @@ def test_main_without_the_sdk_says_how_to_install_it() -> None:
     assert done.returncode not in (0, 2)
     assert "uv run --group examples examples/mcp_server.py" in done.stderr
     assert len(done.stderr.strip().splitlines()) == 1
+
+
+def test_main_with_version_1_of_the_sdk_says_how_to_install_version_2(monkeypatch, capsys) -> None:
+    # Where version 1 is installed, "mcp" imports but "mcp.server.mcpserver" does not, as in
+    # test_the_sdk_check_wants_version_2_of_the_sdk.
+    monkeypatch.setitem(sys.modules, "mcp", ModuleType("mcp"))
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("quit\n"))  # were the console to start, it would end at once
+    assert ex.main([]) == 1
+    captured = capsys.readouterr()
+    assert "uv run --group examples examples/mcp_server.py" in captured.err
+    assert captured.out == ""  # the console never started
 
 
 def test_main_no_mcp_runs_without_a_server(monkeypatch, capsys) -> None:

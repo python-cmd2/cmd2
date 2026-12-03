@@ -71,6 +71,8 @@ from rich.console import Console, RenderableType
 import cmd2
 from cmd2 import Choices, Cmd, Cmd2ArgumentParser
 from cmd2.constants import INFINITY
+from cmd2.parsing import shlex_split
+from cmd2.string_utils import quote_if_needed, strip_quotes
 from cmd2.utils import DEFAULT_STR_SORT_KEY, strip_doc_annotations
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -198,7 +200,7 @@ def describe_argument(action: argparse.Action) -> Argument:
         metavar = " ".join(metavar)
     help_text = action.help if isinstance(action.help, str) and action.help != argparse.SUPPRESS else ""
     return Argument(
-        name=action.dest,
+        name=plain_text(action.dest),
         metavar=None if metavar is None else plain_text(metavar),
         flags=tuple(plain_text(flag) for flag in action.option_strings),
         help=plain_text(help_text),
@@ -216,7 +218,7 @@ def describe_argument(action: argparse.Action) -> Argument:
 
 @dataclass(frozen=True)
 class ExclusiveGroup:
-    """Arguments of which at most one may be given."""
+    """Arguments of which at most one may be given. A required group may have one: the others are hidden."""
 
     # The arguments which exclude each other: an option by its first flag ("--follow"), a positional by its name. Two
     # options may share a destination, and so a name, but never a flag.
@@ -348,6 +350,11 @@ def _describe_subcommands(
     return bool(action.required), tuple(subcommands), primaries
 
 
+def _subcommand_path(path: str, name: str) -> str:
+    """A subcommand's path as it is typed: its parent's, then its name, quoted if it has a space in it."""
+    return f"{path} {quote_if_needed(name)}"
+
+
 def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict[str, Description]:
     """Describe a parser under its path, and every subcommand under it at every depth under its own path.
 
@@ -359,7 +366,8 @@ def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict
     groups: list[ExclusiveGroup] = []
     for group in parser._mutually_exclusive_groups:  # private, as above
         members = tuple(_exclusive_name(described[id(a)]) for a in group._group_actions if id(a) in described)
-        if len(members) >= 2:
+        # A required group whose other members are hidden still requires its one visible member, as argparse does.
+        if len(members) >= 2 or (group.required and members):
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
     required, subcommands, children = _describe_subcommands(parser)
     usage, help_text = _format_at_help_width(_without_hidden_subcommands(parser))
@@ -377,9 +385,8 @@ def describe_parser(parser: Cmd2ArgumentParser, path: str, summary: str) -> dict
             error=None,
         )
     }
-    for (name, subparser), subcommand in zip(children, subcommands, strict=True):
-        child_path = f"{path} {name}"
-        result.update(describe_parser(subparser, child_path, subcommand.summary))
+    for (_, subparser), subcommand in zip(children, subcommands, strict=True):
+        result.update(describe_parser(subparser, _subcommand_path(path, subcommand.name), subcommand.summary))
     return result
 
 
@@ -631,9 +638,15 @@ def answer_list_commands(snapshot: Snapshot) -> CommandList:
 
 
 def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescription:
-    """Describe a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError."""
-    words = command.split()
-    path = " ".join(words)
+    """Describe a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError.
+
+    The path is split into words as the prompt splits a command line, so a name with a space in it is typed quoted.
+    """
+    try:
+        words = [strip_quotes(word) for word in shlex_split(command)]
+    except ValueError as error:  # a quotation which is never closed
+        raise UnknownCommandError(f'"{command.strip()}" cannot be split into words as the prompt would: {error}.') from error
+    path = " ".join(quote_if_needed(word) for word in words)
     description = snapshot.descriptions.get(words[0]) if words else None
     if description is None:
         names = ", ".join(listed.name for listed in snapshot.commands)
@@ -643,9 +656,9 @@ def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescript
     for word in words[1:]:
         parent = description
         found = next((sub for sub in parent.subcommands if word == sub.name or word in sub.aliases), None)
-        description = None if found is None else snapshot.descriptions.get(f"{parent.path} {found.name}")
+        description = None if found is None else snapshot.descriptions.get(_subcommand_path(parent.path, found.name))
         if description is None:
-            names = ", ".join(subcommand.name for subcommand in parent.subcommands)
+            names = ", ".join(quote_if_needed(subcommand.name) for subcommand in parent.subcommands)
             if names:
                 raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
             raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
@@ -796,7 +809,7 @@ class _Run:
 
     The main thread and the worker both write to a run, and its lock decides which came first. The worker records its
     detail and outcome together under it. mcp_stop() asks for the stop under it, and after its wait for the worker, gives
-    up on a worker which is still alive only if, under it, the worker has not recorded its outcome yet. mcp_status()
+    up on the worker if, under it, the worker has not recorded its outcome yet. mcp_status()
     reads the fields together under it. Neither thread holds it while it waits for the other. It also makes the run's
     hold on the logging taken and let go of once. It is reentrant, so that serving() can be asked while it is held.
     """
@@ -839,8 +852,12 @@ class _Run:
             self._holds_logging = True
 
     def release_logging(self) -> None:
-        """Let go of this run's hold once, whoever calls it and however often. Nothing for a run which took none."""
-        with self.lock:
+        """Let go of this run's hold once, whoever calls it and however often. Nothing for a run which took none.
+
+        Ctrl-C is held off until it is done, as a start holds it off while it takes the hold. An interrupt between the run
+        forgetting its hold and the hold being let go of would leave the libraries' logging changed for good.
+        """
+        with _sigint_deferred(), self.lock:
             if self._holds_logging:
                 self._holds_logging = False
                 _shared_logging.release()
@@ -1054,8 +1071,9 @@ class McpServerMixin(_Base):
         Does nothing when there is no run, or when a stop of it has finished already. A stop which Ctrl-C cut short before
         it had finished is finished by the next one, so stopping again is always enough. Otherwise it asks the server to
         stop, and waits a while for the worker. Whether the worker has ended or not, it then closes the socket, and lets go
-        of the logging, or leaves that to a worker which is still alive. Ctrl-C during the wait does not prevent that; it
-        is raised once it is done. The run stays, so that mcp_status() can say what became of it; the next start replaces it.
+        of the logging where no worker started; a worker always lets go of it itself, as its last act. Ctrl-C during the
+        wait does not prevent that; it is raised once it is done. The run stays, so that mcp_status() can say what became
+        of it; the next start replaces it.
         """
         run = self._mcp_run
         if run is None:
@@ -1071,17 +1089,19 @@ class McpServerMixin(_Base):
                 run.worker.join(self.MCP_STOP_TIMEOUT)  # never with the lock held: the worker takes it to record its outcome
         finally:
             # This happens even when Ctrl-C ends the wait: whatever the worker is doing, the port is let go of.
+            # Whether the worker has ended is never asked of the thread: on Python 3.11 and 3.12, a join() which Ctrl-C
+            # interrupted leaves is_alive() false while the worker runs on. What the worker recorded, under the lock, says.
             worker = run.worker
             with run.lock:
-                if worker is not None and worker.is_alive() and run.outcome is None:
+                if worker is not None and run.outcome is None:
                     # The one place a run is given up on. The worker records that it was cancelled when it ends, and lets go
                     # of the logging then. A worker which recorded its outcome first keeps it, however long it lives on.
                     run.abandoned = True
             if run.sock is not None:
                 with contextlib.suppress(OSError):
                     run.sock.close()  # uvicorn closes it too, unless it never took it
-            if worker is None or not worker.is_alive():
-                run.release_logging()
+            if worker is None:
+                run.release_logging()  # a start which failed before its worker started: nobody else will
             with run.lock:
                 run.stop_finished = True  # only now: a stop which an interrupt ended before this line is done again
 
@@ -1107,7 +1127,7 @@ class McpServerMixin(_Base):
                 serving = run.serving()
                 problem, outcome, detail, stop_requested = run.problem, run.outcome, run.detail, run.stop_requested
                 cancelled = run.abandoned and run.worker is not None
-                worker_alive = run.worker is not None and run.worker.is_alive()
+                worker_alive = run.worker is not None and outcome is None  # it records one as it ends; see mcp_stop()
             if serving:
                 lines[0] = f"Serving {run.url}"
             elif problem is not None:
@@ -1483,11 +1503,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.no_mcp:
         try:
-            importlib.import_module("mcp")
+            # mcp.server.mcpserver, which only version 2 of the SDK has, as the start asks for it: "mcp" alone lets
+            # version 1 through, and the console would start without a server.
+            importlib.import_module("mcp.server.mcpserver")
         except ImportError:
             # No application exists yet, so there is no cmd2 output method to use.
             sys.stderr.write(
-                "This example needs the MCP SDK: uv run --group examples examples/mcp_server.py "
+                "This example needs version 2 of the MCP SDK: uv run --group examples examples/mcp_server.py "
                 "(or pass --no-mcp to run without the server)\n"
             )
             return 1
