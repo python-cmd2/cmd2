@@ -1155,10 +1155,10 @@ def test_history_literal_search_containing_colon(base_app) -> None:
 
 def test_history_literal_search_for_single_slash(base_app) -> None:
     run_cmd(base_app, "help")
-    run_cmd(base_app, "!ls /tmp")
+    run_cmd(base_app, "set prompt /")
     out, err = run_cmd(base_app, "history /")
     assert err == []
-    assert out == ["    2  !ls /tmp"]
+    assert out == ["    2  set prompt /"]
     assert list(base_app.last_result) == [2]
 
 
