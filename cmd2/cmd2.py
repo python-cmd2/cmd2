@@ -3684,10 +3684,15 @@ class Cmd:
 
         [@with_argparser][cmd2.with_argparser] and [@with_annotated][cmd2.with_annotated] record
         the source of the command's parser and whether argparse is given the command's arguments
-        with their quotes (``preserve_quotes``). The spec's fields cannot be reassigned, but its
-        ``parser_source`` is what the decorator was given, which every application shares. The
-        parser which this application's command uses is ``self.command_parsers.get(func)``, and is
-        the one to change.
+        with their quotes (``preserve_quotes``). The spec's fields cannot be reassigned. Its
+        ``parser_source`` is shared by every application:
+
+        - for ``@with_argparser``, the parser or the factory which the decorator was given
+        - for ``@with_annotated``, a factory which cmd2 made from the command's type hints, not the
+          command's function
+
+        The parser which this application's command uses is ``self.command_parsers.get(func)``, and
+        is the one to change.
 
         :param func: the bound ``do_*`` method of the command, as returned by
                      [get_command_func()][cmd2.Cmd.get_command_func]. While a command is disabled,
