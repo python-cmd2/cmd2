@@ -8,7 +8,8 @@
       It was the private `_get_command_category()`.
     - Added `Cmd.get_argparse_command_spec()`, which returns what `@with_argparser` or
       `@with_annotated` recorded for a command: the source of its parser, and whether argparse is
-      given its arguments with their quotes.
+      given its arguments with their quotes. `ArgparseCommandSpec` is now frozen, so what a
+      decorator recorded cannot be changed through it.
 
 ## 4.4.5 (2026-12-02)
 

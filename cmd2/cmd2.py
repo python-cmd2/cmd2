@@ -297,7 +297,9 @@ class CommandParsers:
                 return None
             command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
 
-            spec = self._cmd_app.get_argparse_command_spec(command_method)
+            # The argparse decorators pass their own function here, which is not bound, so the spec is read from it
+            # directly: Cmd.get_argparse_command_spec() is given only bound methods.
+            spec: ArgparseCommandSpec | None = getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
             if spec is None:
                 return None
 
@@ -3688,8 +3690,8 @@ class Cmd:
         :param func: the bound ``do_*`` method of the command, as returned by
                      [get_command_func()][cmd2.Cmd.get_command_func]. While a command is disabled,
                      the function which stands in for it carries its spec.
-        :return: the command's spec, or None for a command which neither decorator made, such as one
-                 made with [@with_argument_list][cmd2.with_argument_list]
+        :return: the command's spec, which is frozen, or None for a command which neither decorator
+                 made, such as one made with [@with_argument_list][cmd2.with_argument_list]
         """
         spec: ArgparseCommandSpec | None = getattr(func, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
         return spec

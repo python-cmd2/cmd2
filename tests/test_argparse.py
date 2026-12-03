@@ -1,6 +1,9 @@
 """Cmd2 testing for argument parsing"""
 
 import argparse
+import dataclasses
+import inspect
+from typing import Any
 
 import pytest
 
@@ -576,3 +579,31 @@ def test_get_argparse_command_spec_of_a_command_without_a_parser(argparse_app) -
             self.poutput(statement.args)
 
     assert _spec(PlainApp(), "plain") is None
+
+
+def test_get_argparse_command_spec_cannot_be_changed_through_one_application(argparse_app) -> None:
+    other = ArgparseApp()
+    spec = _spec(argparse_app, "tag")
+    assert spec is not None
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        spec.preserve_quotes = False  # type: ignore[misc]
+    other_spec = _spec(other, "tag")
+    assert other_spec is not None
+    assert other_spec.preserve_quotes
+
+
+def test_cmd2_gives_get_argparse_command_spec_only_bound_methods() -> None:
+    class WatchedApp(ArgparseApp):
+        def __init__(self) -> None:
+            self.given: list[object] = []
+            super().__init__()
+
+        def get_argparse_command_spec(self, func: Any) -> ArgparseCommandSpec | None:
+            self.given.append(func)
+            return super().get_argparse_command_spec(func)
+
+    app = WatchedApp()
+    run_cmd(app, 'tag mytag "hello"')  # the first use of the command, which builds its parser
+    app.complete("", "tag ", 4, 4)
+    assert app.given
+    assert all(inspect.ismethod(func) for func in app.given)
