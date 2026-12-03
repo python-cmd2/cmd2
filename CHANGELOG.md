@@ -1,6 +1,9 @@
 ## 4.5.0 (TBD)
 
 - Bug Fixes
+    - Rich theme styles now display `white` and `bright_white` correctly in prompt-toolkit.
+      Previously, `white` appeared bright white, and using `bright_white` raised a `ValueError` when
+      cmd2 applied the theme. The fix covers both foreground and background colors.
     - Tab completion now works when a `choices_provider` or `completer` is a module-level lambda.
       `get_defining_class()` also handles functions whose module cannot be found and unbound methods
       of nested classes without raising `AttributeError`.
