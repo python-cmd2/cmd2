@@ -766,7 +766,7 @@ class ColorPlugin:
 
         @staticmethod
         def make_color_choices():
-            return lambda cmd_set, limit=None: Completions.from_values(cmd_set.colors[:limit])
+            return lambda receiver, *, key="colors", limit=None: Completions.from_values(getattr(receiver, key)[:limit])
 
         color_choices = make_color_choices()
         first_color = functools.partial(make_color_choices(), limit=1)
@@ -774,6 +774,7 @@ class ColorPlugin:
         paint_parser.add_argument("color", completer=complete_color)
         paint_parser.add_argument("--accent", choices_provider=color_choices)
         paint_parser.add_argument("--first", choices_provider=first_color)
+        paint_parser.add_argument("--app", choices_provider=functools.partial(first_color.func, key="app_colors"))
 
         @cmd2.with_argparser(paint_parser)
         def do_paint(self, ns: argparse.Namespace) -> None:
@@ -810,6 +811,61 @@ def test_subclass_installed_factory_choices_provider(manual_command_sets_app) ->
     line = "palette "
     completions = manual_command_sets_app.complete("", line, len(line), len(line))
     assert completions.to_strings() == ("red", "yellow")
+
+
+def test_standalone_partial_of_factory_provider(manual_command_sets_app) -> None:
+    manual_command_sets_app.app_colors = ["purple"]
+    manual_command_sets_app.register_command_set(ColorPlugin.Commands(["blue", "green"]))
+    line = "paint blue --app "
+    completions = manual_command_sets_app.complete("", line, len(line), len(line))
+    assert completions.to_strings() == ("purple",)
+
+
+class SharedChoiceFactory:
+    @staticmethod
+    def make_choices():
+        return lambda receiver: Completions.from_values(receiver.colors)
+
+
+shared_choices = SharedChoiceFactory.make_choices()
+
+
+class WarmPalette(SharedChoiceFactory, cmd2.CommandSet):
+    choices = shared_choices
+
+    def __init__(self, colors: list[str]) -> None:
+        super().__init__()
+        self.colors = colors
+
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument("color", choices_provider=choices)
+
+    @cmd2.with_argparser(parser)
+    def do_warm(self, ns: argparse.Namespace) -> None:
+        self._cmd.poutput(ns.color)
+
+
+class CoolPalette(SharedChoiceFactory, cmd2.CommandSet):
+    choices = shared_choices
+
+    def __init__(self, colors: list[str]) -> None:
+        super().__init__()
+        self.colors = colors
+
+
+def test_shared_factory_callback_receivers(manual_command_sets_app) -> None:
+    app = manual_command_sets_app
+    warm = WarmPalette(["red"])
+    cool = CoolPalette(["blue"])
+    app.register_command_set(warm)
+    line = "warm "
+    assert app.complete("", line, len(line), len(line)).to_strings() == ("red",)
+    assert app._resolve_func_self(shared_choices, app) is warm
+
+    app.register_command_set(cool)
+    assert app._resolve_func_self(shared_choices, warm) is warm
+    assert app._resolve_func_self(shared_choices, cool) is cool
+    assert app._resolve_func_self(shared_choices, app) is None
 
 
 complete_states_expected_self = None

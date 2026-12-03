@@ -117,8 +117,57 @@ def test_get_defining_class_factory_callback() -> None:
     assert cu.get_defining_class(Outer.Inner.class_choices) is Outer.Inner
     assert cu.get_defining_class(Outer.Inner.partial_choices) is Outer.Inner
     assert cu.get_defining_class(Outer.Inner.partial_choices.func) is None
+    assert cu.get_defining_class(functools.partial(Outer.Inner.partial_choices.func, "other")) is None
 
 
 def test_get_defining_class_nested_class_in_unknown_module(monkeypatch) -> None:
     monkeypatch.setattr(Outer.Inner.method, "__module__", "missing_cmd2_test_module")
     assert cu.get_defining_class(Outer.Inner.method) is None
+
+
+def test_factory_lookup_through_unhashable_diamond() -> None:
+    class UnhashableMeta(type):
+        __hash__ = None
+
+    class Left(Outer.Inner):
+        pass
+
+    class Right(Outer.Inner):
+        pass
+
+    class Diamond(Left, Right, metaclass=UnhashableMeta):
+        choices = Outer.Inner.make_choices()
+
+    assert cu.get_defining_class(Diamond.choices) is Diamond
+    assert cu.get_defining_class(Outer.Inner.make_choices()) is None
+
+
+def test_factory_lookup_without_receiver_requires_unique_owner() -> None:
+    choices = Outer.Inner.make_choices()
+
+    class First(Outer.Inner):
+        provider = choices
+
+    class Second(Outer.Inner):
+        provider = choices
+
+    assert cu.get_defining_class(First.provider) is None
+    assert cu.get_defining_class(Second.provider) is None
+
+
+def test_installed_partial_has_its_own_owner() -> None:
+    callback = Outer.Inner.make_choices()
+
+    class Raw(Outer.Inner):
+        choices = callback
+
+    class Wrapped(Outer.Inner):
+        choices = functools.partial(callback)
+
+    assert cu.get_defining_class(Raw.choices) is Raw
+    assert cu.get_defining_class(Wrapped.choices) is Wrapped
+    assert cu.get_defining_class(functools.partial(Raw.choices)) is Raw
+
+
+def test_get_defining_class_descriptor_fallback() -> None:
+    assert cu.get_defining_class(str.join) is str

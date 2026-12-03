@@ -23,6 +23,8 @@ from rich.table import Column
 from rich.text import Text
 
 from .argparse_utils import (
+    _CHOICES_PROVIDER_SOURCE,
+    _COMPLETER_SOURCE,
     Cmd2ArgumentParser,
     build_range_error,
 )
@@ -719,6 +721,7 @@ class ArgparseCompleter:
     def _prepare_callable_params(
         self,
         to_call: UnboundChoicesProvider[CmdOrSetT] | UnboundCompleter[CmdOrSetT],
+        source_attr: str,
         arg_state: _ArgumentState,
         text: str,
         consumed_arg_values: dict[str, list[str]],
@@ -729,7 +732,9 @@ class ArgparseCompleter:
         kwargs: dict[str, Any] = {}
 
         # Resolve the 'self' instance for the method
-        self_arg = self._cmd_app._resolve_func_self(to_call, cmd_set)
+        source_ref = getattr(arg_state.action, source_attr, None)
+        original = source_ref() if source_ref is not None else None
+        self_arg = self._cmd_app._resolve_func_self(original if original is not None else to_call, cmd_set)
         if self_arg is None:
             raise CompletionError("Could not find CommandSet instance matching defining type")
 
@@ -765,6 +770,7 @@ class ArgparseCompleter:
         if completer is not None:
             args, kwargs = self._prepare_callable_params(
                 completer,
+                _COMPLETER_SOURCE,
                 arg_state,
                 text,
                 consumed_arg_values,
@@ -779,6 +785,7 @@ class ArgparseCompleter:
             if choices_provider is not None:
                 args, kwargs = self._prepare_callable_params(
                     choices_provider,
+                    _CHOICES_PROVIDER_SOURCE,
                     arg_state,
                     text,
                     consumed_arg_values,

@@ -26,7 +26,6 @@ from typing import (
     TextIO,
     TypeVar,
     Union,
-    cast,
 )
 
 from rich.text import Text
@@ -1570,30 +1569,23 @@ def categorize(func: Callable[..., Any] | Iterable[Callable[..., Any]], category
             setattr(cur_func, constants.COMMAND_ATTR_HELP_CATEGORY, category)
 
 
-def _factory_method_owner(factory_class: type[Any], func: Callable[..., Any], *, is_partial: bool) -> type[Any] | None:
-    """Find the class in the factory's hierarchy that installed this particular callback."""
+def _factory_method_owners(factory_class: type[Any], callback: Callable[..., Any]) -> tuple[type, ...]:
+    """Find each class in the factory's hierarchy that installed this callback."""
     pending = [factory_class]
-    visited: set[type[Any]] = set()
-    owner = None
+    visited: set[int] = set()
+    owners: list[type] = []
     while pending:
         cls = pending.pop()
-        if cls in visited:
+        if id(cls) in visited:
             continue
-        visited.add(cls)
+        visited.add(id(cls))
         for member in vars(cls).values():
             target = member.__func__ if isinstance(member, (staticmethod, classmethod)) else member
-            # Parser copies can hold distinct partials around the same function.
-            while is_partial and isinstance(target, functools.partial):
-                target = target.func
-            if target is func:
-                if cls is factory_class or owner is not None:
-                    # A callback shared by multiple branches can use the factory's receiver type.
-                    return factory_class
-                owner = cls
+            if target is callback:
+                owners.append(cls)
                 break
-        else:
-            pending.extend(type.__subclasses__(cls))
-    return owner
+        pending.extend(type.__subclasses__(cls))
+    return tuple(owners)
 
 
 def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
@@ -1603,9 +1595,15 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
         https://stackoverflow.com/a/25959545/1956611
 
     :param meth: method to inspect
-    :return: class type in which the supplied method was defined. None if it couldn't be resolved.
+    :return: class type in which the supplied method was defined. None if it couldn't be uniquely resolved.
     """
-    is_partial = isinstance(meth, functools.partial)
+    owners = _get_defining_classes(meth)
+    return owners[0] if len(owners) == 1 else None
+
+
+def _get_defining_classes(meth: Callable[..., Any]) -> tuple[type, ...]:
+    """Resolve method ownership, including factory callbacks installed on several classes."""
+    original = meth
     while isinstance(meth, functools.partial):
         meth = meth.func
     if inspect.ismethod(meth) or (
@@ -1613,7 +1611,7 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
     ):
         for cls in inspect.getmro(meth.__self__.__class__):
             if meth.__name__ in cls.__dict__:
-                return cls
+                return (cls,)
         meth = getattr(meth, "__func__", meth)  # fallback to __qualname__ parsing
     if inspect.isfunction(meth):
         # For a local function, the reachable path ends at its enclosing factory.
@@ -1625,11 +1623,15 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
             owner = getattr(owner, name, None)
         if isinstance(owner, type):
             if not local_scope:
-                return owner
-            factory_owner = _factory_method_owner(owner, meth, is_partial=is_partial)
-            if factory_owner is not None:
-                return factory_owner
-    return cast(type, getattr(meth, "__objclass__", None))  # handle special descriptor objects
+                return (owner,)
+            owners = _factory_method_owners(owner, original)
+            if not owners and original is not meth:
+                # A partial of an installed method inherits that method's owner.
+                owners = _factory_method_owners(owner, meth)
+            if owners:
+                return owners
+    descriptor_owner = getattr(meth, "__objclass__", None)
+    return (descriptor_owner,) if descriptor_owner is not None else ()
 
 
 class CustomCompletionSettings:

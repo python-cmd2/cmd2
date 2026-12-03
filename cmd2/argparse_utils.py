@@ -226,9 +226,11 @@ available on the resulting ``Action`` object to access its underlying attribute:
 
 import argparse
 import contextlib
+import functools
 import re
 import sys
 import threading
+import weakref
 from argparse import ArgumentError
 from collections.abc import (
     Callable,
@@ -425,7 +427,7 @@ def register_argparse_argument_parameter(
     _CUSTOM_ACTION_ATTRIBS.add(param_name)
 
 
-def _validate_completion_callable(self: argparse.Action, value: Any) -> Any:
+def _validate_completion_callable(self: argparse.Action, value: Any, *, source_attr: str) -> Any:
     """Validate choices_provider and completer values for potential conflicts."""
     if value is None:
         return None
@@ -438,13 +440,22 @@ def _validate_completion_callable(self: argparse.Action, value: Any) -> Any:
             "None of the following parameters can be used on an action that takes no arguments:\nchoices_provider, completer"
         )
         raise ValueError(err_msg)
+    # deepcopy creates a new partial (and copies its bound arguments). Keep the
+    # original identity for receiver lookup while invoking the parser's own copy.
+    setattr(self, source_attr, weakref.ref(value) if isinstance(value, functools.partial) else None)
     return value
 
 
 # Add new attributes to argparse.Action.
 # See _ActionsContainer_add_argument() for details on these attributes.
-register_argparse_argument_parameter("choices_provider", validator=_validate_completion_callable)
-register_argparse_argument_parameter("completer", validator=_validate_completion_callable)
+_CHOICES_PROVIDER_SOURCE = constants.cmd2_private_attr_name("choices_provider_source")
+_COMPLETER_SOURCE = constants.cmd2_private_attr_name("completer_source")
+register_argparse_argument_parameter(
+    "choices_provider", validator=functools.partial(_validate_completion_callable, source_attr=_CHOICES_PROVIDER_SOURCE)
+)
+register_argparse_argument_parameter(
+    "completer", validator=functools.partial(_validate_completion_callable, source_attr=_COMPLETER_SOURCE)
+)
 register_argparse_argument_parameter("table_columns")
 register_argparse_argument_parameter("nargs_range")
 register_argparse_argument_parameter("suppress_tab_hint")

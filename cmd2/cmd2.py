@@ -215,6 +215,7 @@ from .pt_utils import (
 )
 from .utils import (
     Settable,
+    _get_defining_classes,
     get_defining_class,
     get_types,
     strip_doc_annotations,
@@ -6595,39 +6596,14 @@ class Cmd:
         :param cmd_support_func: command support function. This could be a completer or namespace provider
         :param cmd_self: The `self` associated with the command or subcommand
         """
-        # figure out what class the command support function was defined in
-        func_class: type[Any] | None = get_defining_class(cmd_support_func)
+        owners = tuple(cls for cls in _get_defining_classes(cmd_support_func) if issubclass(cls, CommandSet))
+        if not owners:
+            return self
+        if isinstance(cmd_self, owners):
+            return cmd_self
 
-        # Was there a defining class identified? If so, is it a sub-class of CommandSet?
-        if func_class is not None and issubclass(func_class, CommandSet):
-            # Since the support function is provided as an unbound function, we need to locate the instance
-            # of the CommandSet to pass in as `self` to emulate a bound method call.
-            # We're searching for candidates that match the support function's defining class type in this order:
-            #   1. Is the command's CommandSet a sub-class of the support function's class?
-            #   2. Do any of the registered CommandSets in the Cmd2 application exactly match the type?
-            #   3. Is there a registered CommandSet that is is the only matching subclass?
-
-            func_self: CmdOrSet | None
-
-            # check if the command's CommandSet is a sub-class of the support function's defining class
-            if isinstance(cmd_self, func_class):
-                # Case 1: Command's CommandSet is a sub-class of the support function's CommandSet
-                func_self = cmd_self
-            else:
-                # Search all registered CommandSets
-                func_self = None
-                candidate_sets: list[CommandSet[Any]] = []
-                for installed_cmd_set in self._installed_command_sets:
-                    if type(installed_cmd_set) == func_class:  # noqa: E721
-                        # Case 2: CommandSet is an exact type match for the function's CommandSet
-                        func_self = installed_cmd_set
-                        break
-
-                    # Add candidate for Case 3:
-                    if isinstance(installed_cmd_set, func_class):
-                        candidate_sets.append(installed_cmd_set)
-                if func_self is None and len(candidate_sets) == 1:
-                    # Case 3: There exists exactly 1 CommandSet that is a sub-class match of the function's CommandSet
-                    func_self = candidate_sets[0]
-            return func_self
-        return self
+        # Prefer a registered instance of an installing class over one that inherits the provider.
+        matches = [cmd_set for cmd_set in self._installed_command_sets if isinstance(cmd_set, owners)]
+        exact = [cmd_set for cmd_set in matches if any(type(cmd_set) is owner for owner in owners)]
+        candidates = exact or matches
+        return candidates[0] if len(candidates) == 1 else None
