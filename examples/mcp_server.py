@@ -73,6 +73,7 @@ from cmd2 import Choices, Cmd, Cmd2ArgumentParser
 from cmd2.constants import INFINITY, MULTILINE_TERMINATOR
 from cmd2.exceptions import Cmd2ShlexError
 from cmd2.parsing import StatementParser, shlex_split
+from cmd2.rich_utils import HelpFormatterRenderable
 from cmd2.utils import DEFAULT_STR_SORT_KEY, strip_doc_annotations
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -311,22 +312,30 @@ def _shown_subcommands(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcomm
     return {id(action): shown_action}
 
 
-def _to_render(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand]) -> Cmd2ArgumentParser:
+def _to_render(
+    parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand], omitted: Sequence[argparse.Action]
+) -> Cmd2ArgumentParser:
     """Return the parser, or a copy to render whose usage and help name only the subcommands shown, by the names shown.
 
     argparse would list every subcommand by every name: usage among the choices, and help with ==SUPPRESS== for the help
     of a hidden one. It would also read all of an argument's choices, to list them or to expand %(choices)s in a help,
     which uses up choices which are an iterator, though argparse reads them again to check each value given, and could
-    take minutes for range(2**32). An argument with choices which are not all listed is rendered as one without choices.
+    take minutes for range(2**32). Render those arguments with a marker for the omitted choices.
 
     The parser itself is never changed. The copy is shallow: its lists of actions and of groups are its own, and name a
     copy of each action which is rendered differently.
     """
     replaced = _shown_subcommands(parser, shown)
-    for action in parser._actions:
-        if _listed_choices(action.choices)[1]:
-            unlisted = replaced[id(action)] = copy.copy(action)
-            unlisted.choices = None
+    for action in omitted:
+        unlisted = replaced[id(action)] = copy.copy(action)
+        unlisted.choices = ("(choices omitted)",)
+        if unlisted.metavar is None:
+            # Keep the usual metavar in usage. The marker belongs in help that asks for %(choices)s.
+            formatter = parser._get_formatter()
+            if action.option_strings:
+                unlisted.metavar = formatter._get_default_metavar_for_optional(action)
+            else:
+                unlisted.metavar = formatter._get_default_metavar_for_positional(action)
     if not replaced:
         return parser
     rendered = copy.copy(parser)
@@ -375,6 +384,15 @@ def _first_line(value: object) -> str:
         if line.strip():
             return line.strip()
     return ""
+
+
+def _parser_summary(parser: Cmd2ArgumentParser) -> str:
+    """Return the first line of the description as text, using the parser's formatter when required."""
+    if isinstance(parser.description, HelpFormatterRenderable):
+        formatter = parser._get_formatter()
+        formatter.add_text(parser.description)
+        return _first_line(formatter.format_help())
+    return _first_line(parser.description)
 
 
 def _is_described(action: argparse.Action) -> bool:
@@ -441,7 +459,7 @@ def _reaches_subcommands(parser: Cmd2ArgumentParser, name: str, file_prefixes: s
     after its subcommand's name. file_prefixes are those of the parsers above it.
     """
     prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
-    if prefixes and name.startswith(tuple(prefixes)):
+    if name == "--" or name.startswith(tuple(prefixes)):
         return False
     asked = copy.copy(parser)
     asked.error = _refuse  # the copy's own: the parser which the prompt uses is never changed
@@ -497,7 +515,7 @@ def _describe_subcommands(
         if not typable:
             continue
         subparser = action.choices[names[0]]
-        summary = _first_line(help_text) or _first_line(subparser.description)
+        summary = _first_line(help_text) or _parser_summary(subparser)
         (first, typed), *others = typable
         subcommand = Subcommand(name=first, aliases=tuple(name for name, _ in others), summary=summary)
         shown.append(
@@ -528,7 +546,9 @@ def _typed_prog(parent: Cmd2ArgumentParser, typed_parent_prog: str, child: Cmd2A
 _TAB_STAND_IN = "\ufdd0"
 
 
-def _usage_and_help(parser: Cmd2ArgumentParser, prog: str, shown: Sequence[_ShownSubcommand]) -> tuple[str, str]:
+def _usage_and_help(
+    parser: Cmd2ArgumentParser, prog: str, shown: Sequence[_ShownSubcommand], omitted: Sequence[argparse.Action]
+) -> tuple[str, str]:
     """Return the parser's usage and help with that prog, naming only the subcommands shown, by the names shown.
 
     They are rendered from a copy of the parser where they would differ, never from a changed parser. Help makes a tab
@@ -536,7 +556,7 @@ def _usage_and_help(parser: Cmd2ArgumentParser, prog: str, shown: Sequence[_Show
     and put back.
     """
     rendering = prog if _TAB_STAND_IN in prog else prog.replace("\t", _TAB_STAND_IN)
-    rendered = _to_render(parser, shown)
+    rendered = _to_render(parser, shown, omitted)
     if rendered.prog != rendering:
         if rendered is parser:
             rendered = copy.copy(parser)  # never a change to the parser which the prompt uses
@@ -585,7 +605,8 @@ def _describe_parser_as(
         if len(members) >= 2 or (group.required and members):
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
     required, shown = _describe_subcommands(parser, reading, file_prefixes)
-    usage, help_text = _usage_and_help(parser, prog, shown)
+    omitted = [action for action in actions if described[id(action)].more_choices]
+    usage, help_text = _usage_and_help(parser, prog, shown, omitted)
     result = {
         path: Description(
             path=path,
@@ -687,7 +708,7 @@ def _command_summary(doc: str | None, parser: Cmd2ArgumentParser | None) -> str:
         # What "help -v" shows.
         return plain_text(strip_doc_annotations(doc))
     if parser is not None:
-        return _first_line(parser.description)
+        return _parser_summary(parser)
     return ""
 
 
@@ -1078,6 +1099,12 @@ class _Run:
         self.lock = threading.RLock()
         self._holds_logging = False
 
+    def close_socket(self) -> None:
+        """Release the listener on either worker exit or stop, whichever comes first."""
+        with self.lock, contextlib.suppress(OSError):
+            if self.sock is not None:
+                self.sock.close()  # idempotent, including when uvicorn has already closed it
+
     def serving(self) -> bool:
         """Whether it serves: no stop was asked for, the worker is alive and has recorded no outcome, and the server started.
 
@@ -1337,8 +1364,10 @@ class McpServerMixin(_Base):
                 else:
                     run.outcome = "failed"
         finally:
-            # Its last act, with the lock let go of: a worker which was given up on can still log until it ends.
-            run.release_logging()
+            try:
+                run.close_socket()
+            finally:
+                run.release_logging()
 
     def mcp_stop(self) -> None:
         """Stop serving: undo what the start got done, in whatever state it finds the run.
@@ -1372,9 +1401,7 @@ class McpServerMixin(_Base):
                     # The one place a run is given up on. The worker records that it was cancelled when it ends, and lets go
                     # of the logging then. A worker which recorded its outcome first keeps it, however long it lives on.
                     run.abandoned = True
-            if run.sock is not None:
-                with contextlib.suppress(OSError):
-                    run.sock.close()  # uvicorn closes it too, unless it never took it
+            run.close_socket()
             if worker is None:
                 run.release_logging()  # a start which failed before its worker started: nobody else will
             with run.lock:
@@ -1498,7 +1525,7 @@ class McpServerMixin(_Base):
                 snapshot = self._mcp_build()
             except Exception as error:  # noqa: BLE001 - a rebuild never raises
                 message = plain_text(f"{type(error).__name__}: {error}")
-                if self.mcp_snapshot.error == _NOT_BUILT:
+                if self.mcp_snapshot.error is not None and self.mcp_snapshot.error != message:
                     self.mcp_snapshot = failed_snapshot(self.mcp_snapshot.generation + 1, message)
                 if message != self.mcp_build_error:
                     warnings.append(f"MCP: the description could not be built: {message}")

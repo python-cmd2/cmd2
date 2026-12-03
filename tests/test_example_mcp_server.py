@@ -353,6 +353,34 @@ def test_parser_usage_and_help_leave_out_a_suppressed_subcommand_without_changin
     assert "purge" in parser.get_subparsers_action().choices
 
 
+def test_many_subcommand_names_do_not_restore_hidden_help(monkeypatch) -> None:
+    monkeypatch.setattr(ex, "MAX_CHOICES", 2)
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument("folder", choices=["a", "b", "c"])
+    parser.add_argument("--color", choices=["red", "blue", "green"], help="one of %(choices)s")
+    subs = parser.add_subparsers()
+    subs.add_parser("list", aliases=["ls"], help="List entries.")
+    subs.add_parser("hidden", help=argparse.SUPPRESS)
+    root = ex.describe_parser(parser, "entries", "")["entries"]
+    assert "[--color COLOR] folder" in root.usage
+    assert "one of (choices omitted)" in root.help
+    assert "{list,ls}" in root.usage
+    assert "List entries." in root.help
+    assert "hidden" not in root.help
+
+
+@pytest.mark.parametrize("aliases", [[], ["end"]])
+def test_end_of_options_is_never_a_subcommand_name(aliases) -> None:
+    parser = cmd2.Cmd2ArgumentParser(prefix_chars="+")
+    parser.add_subparsers(required=True).add_parser("--", aliases=aliases)
+    found = ex.describe_parser(parser, "p", "")
+    assert [child.name for child in found["p"].subcommands] == aliases
+    assert "p --" not in found
+    if aliases:
+        assert parser.parse_args(["end"]) == argparse.Namespace()
+        assert "p end" in found
+
+
 def test_parser_exclusive_groups() -> None:
     logs = _descriptions(ParserApp(), "logs")["logs"]
     assert logs.exclusive_groups == (ex.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
@@ -546,6 +574,22 @@ def test_snapshot_lists_a_command_which_cannot_be_described() -> None:
 
 def test_snapshot_summary_from_a_rich_description_when_there_is_no_docstring() -> None:
     assert ex.build_snapshot(SnapshotApp(), 1).descriptions["rich"].summary == "Rich description."
+
+
+def test_formatter_aware_descriptions_supply_command_and_subcommand_summaries() -> None:
+    class NotesApp(cmd2.Cmd):
+        notes = cmd2.Cmd2ArgumentParser(description=cmd2.TextGroup("Notes", "Manage notes."))
+        notes.add_subparsers().add_parser("add", description=cmd2.TextGroup("Add", "Create a note."))
+
+        @cmd2.with_argparser(notes)
+        def do_notes(self, _: argparse.Namespace) -> None:
+            pass
+
+    snapshot = ex.build_snapshot(NotesApp(), 1)
+    command = next(command for command in snapshot.commands if command.name == "notes")
+    assert command.summary == "Notes:"
+    root = snapshot.descriptions["notes"]
+    assert root.subcommands[0].summary == snapshot.descriptions["notes add"].summary == "Add:"
 
 
 def test_snapshot_leaves_out_the_commands_it_is_told_to() -> None:
@@ -948,6 +992,7 @@ def test_no_more_choices_are_read_than_are_listed() -> None:
     arguments = {each.name: each for each in get.arguments}
     assert arguments["id"].choices == tuple(str(number) for number in range(ex.MAX_CHOICES))
     assert arguments["id"].more_choices is True
+    assert "one of (choices omitted)" in get.help
     assert arguments["page"].more_choices is True
     assert (arguments["color"].choices, arguments["color"].more_choices) == (("red", "green"), False)
     app.onecmd_plus_hooks("get 4000000000 --page 7")
@@ -1019,6 +1064,7 @@ def test_describing_choices_which_are_an_iterator_leaves_them_to_argparse() -> N
         ("mode", None, True),
         ("fan", None, True),
     ]
+    assert "one of (choices omitted)" in power.help
     assert power.usage == "Usage: power [-h] [--fan SPEED] MODE"
 
 
@@ -1293,6 +1339,20 @@ def test_a_first_build_which_fails_publishes_an_empty_snapshot_with_the_error(mo
     app.mcp_start()
     assert app.mcp_snapshot.commands == ()
     assert "a defect" in app.mcp_snapshot.error
+
+
+def test_a_changed_build_failure_is_served_until_the_first_success(monkeypatch) -> None:
+    app = RebuildApp()
+    errors = [ValueError("first"), RuntimeError("second"), RuntimeError("second")]
+    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=errors))
+    app.mcp_start()
+    first = app.mcp_snapshot
+    app.onecmd_plus_hooks("help")
+    second = app.mcp_snapshot
+    assert second.generation == first.generation + 1
+    assert ex.answer_list_commands(second).error == app.mcp_build_error == "RuntimeError: second"
+    app.onecmd_plus_hooks("help")
+    assert app.mcp_snapshot is second
 
 
 def test_a_command_which_cannot_be_described_is_reported_once(capsys) -> None:
@@ -3198,11 +3258,7 @@ def test_a_failure_after_readiness_is_reported_and_a_restart_serves_on_the_same_
         assert app.mcp_url is None
         assert (first.outcome, first.detail, first.abandoned) == ("failed", "RuntimeError: after startup", False)
         assert app.mcp_status()[0] == "No MCP server: it failed (RuntimeError: after startup)"
-        if sys.platform != "win32":
-            # uvicorn did not shut down, and asyncio.run() closed the worker's event loop, which on Unix is a selector loop:
-            # its close() leaves the listener open, so the port is still taken until the restart undoes this run. On
-            # Windows uvicorn runs a proactor loop, whose close() cancels its accept loop, which closes the listener.
-            assert not can_bind(first.port)
+        assert can_bind(first.port)  # the worker has ended, but nobody has stopped or restarted the server yet
         app.mcp_port = first.port
         app.mcp_start()
         assert app._mcp_run is not first
