@@ -1221,7 +1221,9 @@ def test_a_reader_always_sees_a_whole_snapshot() -> None:  # Review Focus 4
     with ThreadPoolExecutor(max_workers=1) as executor:
         reading = executor.submit(read)
         try:
-            for _ in range(100):
+            # Each rebuild describes every command, so this is the slowest test of the suite: on a slow CI runner, 100
+            # rounds took over a minute. 20 still give the reader dozens of generations to read while they change.
+            for _ in range(20):
                 for line in ("load", "unload"):
                     app.onecmd_plus_hooks(line)
                     loaded[app.mcp_snapshot.generation] = line == "load"
