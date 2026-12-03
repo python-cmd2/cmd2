@@ -96,8 +96,12 @@ class Outer:
         def method(self) -> None:
             pass
 
-        def make_choices(self):
+        @staticmethod
+        def make_choices():
             return lambda app: app.get_all_commands()
+
+        static_choices = staticmethod(make_choices())
+        class_choices = classmethod(make_choices())
 
 
 def test_get_defining_class_nested_class() -> None:
@@ -107,7 +111,9 @@ def test_get_defining_class_nested_class() -> None:
 
 
 def test_get_defining_class_factory_callback() -> None:
-    assert cu.get_defining_class(Outer.Inner().make_choices()) is None
+    assert cu.get_defining_class(Outer.Inner.make_choices()) is None
+    assert cu.get_defining_class(Outer.Inner.static_choices) is Outer.Inner
+    assert cu.get_defining_class(Outer.Inner.class_choices) is Outer.Inner
 
 
 def test_get_defining_class_nested_class_in_unknown_module(monkeypatch) -> None:

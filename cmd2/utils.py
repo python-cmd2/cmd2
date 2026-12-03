@@ -1588,15 +1588,23 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
             if meth.__name__ in cls.__dict__:
                 return cls
         meth = getattr(meth, "__func__", meth)  # fallback to __qualname__ parsing
-    if inspect.isfunction(meth) and ".<locals>." not in meth.__qualname__:
-        # Walk the enclosing classes for a module-reachable method such as Outer.Inner.method.
+    if inspect.isfunction(meth):
+        # For a local function, the reachable path ends at its enclosing factory.
+        reachable_name, local_scope, _ = meth.__qualname__.partition(".<locals>.")
         owner: object = inspect.getmodule(meth)
-        for name in meth.__qualname__.split(".")[:-1]:
+        for name in reachable_name.split(".")[:-1]:
             if owner is None:
                 break
             owner = getattr(owner, name, None)
         if isinstance(owner, type):
-            return owner
+            if not local_scope:
+                return owner
+            # Two calls to the same factory produce functions with the same qualified name.
+            # Only the function installed on the class should receive the command set.
+            for member in vars(owner).values():
+                func = member.__func__ if isinstance(member, (staticmethod, classmethod)) else member
+                if func is meth:
+                    return owner
     return cast(type, getattr(meth, "__objclass__", None))  # handle special descriptor objects
 
 
