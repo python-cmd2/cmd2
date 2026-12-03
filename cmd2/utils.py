@@ -1601,7 +1601,7 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
     return owners[0] if len(owners) == 1 else None
 
 
-def _get_defining_classes(meth: Callable[..., Any]) -> tuple[type, ...]:
+def _get_defining_classes(meth: Callable[..., Any], *, declaration_scope: tuple[str, str] | None = None) -> tuple[type, ...]:
     """Resolve method ownership, including factory callbacks installed on several classes."""
     original = meth
     while isinstance(meth, functools.partial):
@@ -1630,6 +1630,9 @@ def _get_defining_classes(meth: Callable[..., Any]) -> tuple[type, ...]:
                 owners = _factory_method_owners(owner, meth)
             if owners:
                 return owners
+            if declaration_scope == (meth.__module__, reachable_name):
+                # The factory passed its own local function directly to add_argument().
+                return (owner,)
     descriptor_owner = getattr(meth, "__objclass__", None)
     return (descriptor_owner,) if descriptor_owner is not None else ()
 

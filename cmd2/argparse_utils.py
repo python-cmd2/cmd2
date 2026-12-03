@@ -462,6 +462,7 @@ def _validate_completion_callable(self: argparse.Action, value: Any, *, source_a
 # Custom parameter names must be Python identifiers, so they cannot collide with these dotted names.
 _CHOICES_PROVIDER_SOURCE = constants.cmd2_private_attr_name("choices_provider.source")
 _COMPLETER_SOURCE = constants.cmd2_private_attr_name("completer.source")
+_CALLBACK_DECLARATION_SCOPE = constants.cmd2_private_attr_name("callback.declaration_scope")
 register_argparse_argument_parameter(
     "choices_provider", validator=functools.partial(_validate_completion_callable, source_attr=_CHOICES_PROVIDER_SOURCE)
 )
@@ -585,6 +586,12 @@ def _ActionsContainer_add_argument(  # noqa: N802
 
     # Create the argument using the original add_argument function
     new_arg = orig_actions_container_add_argument(self, *args, **kwargs)
+
+    if choices_provider is not None or completer is not None:
+        # An inline callback belongs to the parser factory that declares the argument.
+        # Keep the scope names only, so parser copies and pickles do not retain the calling frame.
+        caller = sys._getframe(1)
+        setattr(new_arg, _CALLBACK_DECLARATION_SCOPE, (caller.f_globals.get("__name__"), caller.f_code.co_qualname))
 
     # Set the cmd2-specific attributes
     new_arg.set_nargs_range(nargs_range)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]

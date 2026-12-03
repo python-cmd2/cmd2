@@ -6585,6 +6585,8 @@ class Cmd:
         self,
         cmd_support_func: Callable[..., Any],
         cmd_self: CmdOrSet | None,
+        *,
+        declaration_scope: tuple[str, str] | None = None,
     ) -> object | None:
         """Attempt to resolve a candidate instance to pass as 'self'.
 
@@ -6595,16 +6597,22 @@ class Cmd:
 
         :param cmd_support_func: command support function. This could be a completer or namespace provider
         :param cmd_self: The `self` associated with the command or subcommand
+        :param declaration_scope: module and qualified name of the scope that added the argument
         """
-        owners = _get_defining_classes(cmd_support_func)
-        if isinstance(cmd_self, owners):
+        owners = _get_defining_classes(cmd_support_func, declaration_scope=declaration_scope)
+        owner_ids = {id(owner) for owner in owners}
+
+        def matches_owner(receiver: object) -> bool:
+            # A provider may be defined on a Protocol that disallows runtime instance checks.
+            return any(id(base) in owner_ids for base in type(receiver).__mro__)
+
+        if cmd_self is not None and matches_owner(cmd_self):
             return cmd_self
-        owners = tuple(cls for cls in owners if issubclass(cls, CommandSet))
-        if not owners:
+        if not any(issubclass(owner, CommandSet) for owner in owners):
             return self
 
-        # Prefer a registered instance of an installing class over one that inherits the provider.
-        matches = [cmd_set for cmd_set in self._installed_command_sets if isinstance(cmd_set, owners)]
-        exact = [cmd_set for cmd_set in matches if any(type(cmd_set) is owner for owner in owners)]
+        # Include the app among live owners and prefer an exact owner over an inheriting instance.
+        matches = [receiver for receiver in (self, *self._installed_command_sets) if matches_owner(receiver)]
+        exact = [receiver for receiver in matches if id(type(receiver)) in owner_ids]
         candidates = exact or matches
         return candidates[0] if len(candidates) == 1 else None

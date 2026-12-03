@@ -3,6 +3,7 @@
 import argparse
 import functools
 import signal
+from typing import Protocol
 
 import pytest
 
@@ -875,6 +876,69 @@ class PaletteApp(SharedChoiceFactory, cmd2.Cmd):
     @cmd2.with_argparser(WarmPalette.parser)
     def do_palette(self, ns: argparse.Namespace) -> None:
         self.poutput(ns.color)
+
+
+class ParserFactoryPalette(cmd2.CommandSet):
+    def __init__(self, colors) -> None:
+        super().__init__()
+        self.colors = colors
+
+    @staticmethod
+    def build_parser():
+        parser = cmd2.Cmd2ArgumentParser()
+        parser.add_argument("color", choices_provider=lambda receiver: Completions.from_values(receiver.colors))
+        return parser
+
+    @cmd2.with_argparser(build_parser)
+    def do_factory_palette(self, ns: argparse.Namespace) -> None:
+        pass
+
+    @cmd2.with_argparser(build_parser())
+    def do_prebuilt_palette(self, ns: argparse.Namespace) -> None:
+        pass
+
+
+@pytest.mark.parametrize("command", ["factory_palette", "prebuilt_palette"])
+def test_inline_parser_factory_provider(command) -> None:
+    app = PaletteApp(command_sets=[ParserFactoryPalette(["green"])], auto_load_commands=False)
+    line = f"{command} "
+    assert app.complete("", line, len(line), len(line)).to_strings() == ("green",)
+
+
+class ProtocolPalette(Protocol):
+    colors: tuple[str, ...]
+
+    def choices(self) -> Completions:
+        return Completions.from_values(self.colors)
+
+
+class BorrowedPalette(cmd2.CommandSet):
+    def __init__(self, colors) -> None:
+        super().__init__()
+        self.colors = colors
+
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument("--shared", choices_provider=shared_choices)
+    parser.add_argument("--protocol", choices_provider=ProtocolPalette.choices)
+
+    @cmd2.with_argparser(parser)
+    def do_borrow(self, ns: argparse.Namespace) -> None:
+        pass
+
+
+@pytest.mark.parametrize("option", ["--shared", "--protocol"])
+def test_unrelated_command_uses_app_provider(option) -> None:
+    app = PaletteApp(command_sets=[BorrowedPalette(["green"])], auto_load_commands=False)
+    line = f"borrow {option} "
+    assert app.complete("", line, len(line), len(line)).to_strings() == ("purple",)
+
+
+def test_unrelated_command_with_two_live_owners_is_ambiguous() -> None:
+    app = PaletteApp(command_sets=[BorrowedPalette(["green"]), WarmPalette(["red"])], auto_load_commands=False)
+    line = "borrow --shared "
+    completions = app.complete("", line, len(line), len(line))
+    assert not completions
+    assert "Could not find CommandSet instance" in completions.error
 
 
 @pytest.mark.parametrize("sets", [[], [WarmPalette(["red"])]])
