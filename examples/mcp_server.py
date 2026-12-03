@@ -60,7 +60,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import FrameType
@@ -251,31 +251,50 @@ class Description:
     error: str | None  # why it could not be described; else None
 
 
-def _without_hidden_subcommands(parser: Cmd2ArgumentParser) -> Cmd2ArgumentParser:
-    """Return the parser, or a copy to render whose usage and help leave out the subcommands added with help=SUPPRESS.
+@dataclass(frozen=True)
+class _ShownSubcommand:
+    """A subcommand as its parent's description shows it: by those of its names which can be typed."""
 
-    argparse leaves no such subcommand out: usage lists it among the choices, and help lists it with ==SUPPRESS== for its
-    help. The parser itself is never changed. The copy is shallow; its lists of actions and the group which holds the
-    subcommands are its own, and name a copy of the subcommands' action which knows only the subcommands help shows.
+    names: tuple[str, ...]  # all of them, as argparse has them, the primary first
+    shown: tuple[str, ...]  # those which can be typed, in the same order: the first stands for the subcommand
+    typed: str  # the first of those as it is typed
+    parser: Cmd2ArgumentParser
+    subcommand: Subcommand
+
+
+def _with_shown_subcommands(parser: Cmd2ArgumentParser, shown: Sequence[_ShownSubcommand]) -> Cmd2ArgumentParser:
+    """Return the parser, or a copy to render whose usage and help name only the subcommands shown, by the names shown.
+
+    argparse would list every subcommand by every name: usage among the choices, and help with ==SUPPRESS== for the help
+    of a hidden one. The parser itself is never changed. The copy is shallow; its lists of actions and the group which
+    holds the subcommands are its own, and name a copy of the subcommands' action which knows only what is shown.
     """
     try:
         action = parser.get_subparsers_action()
     except ValueError:
         return parser
-    # As in _describe_subcommands(), each subcommand added with help= has a pseudo action, named for it, here.
-    hidden = {id(action.choices[choice.dest]) for choice in action._choices_actions if choice.help == argparse.SUPPRESS}
-    if not hidden:
+    if [name for each in shown for name in each.shown] == list(action.choices):
         return parser
-    shown = copy.copy(action)
-    shown.choices = {name: subparser for name, subparser in action.choices.items() if id(subparser) not in hidden}
-    shown._choices_actions = [choice for choice in action._choices_actions if choice.help != argparse.SUPPRESS]
+    # As in _describe_subcommands(), each subcommand added with help= has a pseudo action, named for it, here.
+    pseudo = {choice.dest: choice for choice in action._choices_actions}
+    shown_action = copy.copy(action)
+    shown_action.choices = {name: each.parser for each in shown for name in each.shown}
+    shown_action._choices_actions = []
+    for each in shown:
+        choice = pseudo.get(each.names[0])
+        if choice is None:
+            continue  # one added without help= has no line in help
+        if each.shown != each.names:
+            # One as add_parser() makes it: named for the subcommand, with its aliases after the name in help.
+            choice = argparse._SubParsersAction._ChoicesPseudoAction(each.shown[0], each.shown[1:], choice.help)
+        shown_action._choices_actions.append(choice)
     rendered = copy.copy(parser)
-    rendered._actions = [shown if each is action else each for each in parser._actions]
+    rendered._actions = [shown_action if each is action else each for each in parser._actions]
     rendered._action_groups = []
     for group in parser._action_groups:
         if any(each is action for each in group._group_actions):
             own = copy.copy(group)
-            own._group_actions = [shown if each is action else each for each in group._group_actions]
+            own._group_actions = [shown_action if each is action else each for each in group._group_actions]
             rendered._action_groups.append(own)
         else:
             rendered._action_groups.append(group)
@@ -319,35 +338,46 @@ def _exclusive_name(argument: Argument) -> str:
     return argument.flags[0] if argument.flags else argument.name
 
 
-def _describe_subcommands(
-    parser: Cmd2ArgumentParser,
-) -> tuple[bool, tuple[Subcommand, ...], list[tuple[str, Cmd2ArgumentParser]]]:
-    """Return whether a subcommand is required, the subcommands, and each one's primary name with its parser.
+def _describe_subcommands(parser: Cmd2ArgumentParser, statements: StatementParser) -> tuple[bool, list[_ShownSubcommand]]:
+    """Return whether a subcommand is required, and each subcommand as its parent's description shows it.
 
-    A subcommand added with help=argparse.SUPPRESS is left out, since help leaves it out of its list.
+    A subcommand added with help=argparse.SUPPRESS is left out, since help leaves it out of its list. So is one which
+    the prompt cannot take whole by any of its names, since no path to it could be typed. Of the others, a name which
+    the prompt cannot take whole is left out; where that is the primary name, the first alias which can be typed
+    stands for the subcommand.
     """
     try:
         action = parser.get_subparsers_action()
     except ValueError:
-        return False, (), []
+        return False, []
     # argparse has no public way to read the help a subcommand was added with: it keeps one pseudo action per
     # subcommand, named for it, in _choices_actions (cmd2 reads it there too).
     helps = {choice.dest: choice.help for choice in action._choices_actions}
     by_parser: dict[int, list[str]] = {}
     for name, subparser in action.choices.items():
         by_parser.setdefault(id(subparser), []).append(name)
-    subcommands: list[Subcommand] = []
-    primaries: list[tuple[str, Cmd2ArgumentParser]] = []
+    shown: list[_ShownSubcommand] = []
     for names in by_parser.values():
-        name, *aliases = names  # argparse adds the primary name before its aliases
-        help_text = helps.get(name)
+        help_text = helps.get(names[0])  # argparse adds the primary name before its aliases
         if isinstance(help_text, str) and help_text == argparse.SUPPRESS:
             continue  # with its aliases, as a hidden command is left out
-        subparser = action.choices[name]
+        typable = [(name, typed) for name in names if (typed := _as_typed(plain_text(name), statements)) is not None]
+        if not typable:
+            continue
+        subparser = action.choices[names[0]]
         summary = _first_line(help_text) or _first_line(subparser.description)
-        subcommands.append(Subcommand(name=plain_text(name), aliases=tuple(plain_text(a) for a in aliases), summary=summary))
-        primaries.append((name, subparser))
-    return bool(action.required), tuple(subcommands), primaries
+        (first, typed), *others = typable
+        subcommand = Subcommand(name=plain_text(first), aliases=tuple(plain_text(name) for name, _ in others), summary=summary)
+        shown.append(
+            _ShownSubcommand(
+                names=tuple(names),
+                shown=tuple(name for name, _ in typable),
+                typed=typed,
+                parser=subparser,
+                subcommand=subcommand,
+            )
+        )
+    return bool(action.required), shown
 
 
 def _taken_as(word: str, statements: StatementParser) -> str | None:
@@ -389,15 +419,15 @@ def _typed_prog(parent: Cmd2ArgumentParser, typed_parent_prog: str, child: Cmd2A
 _TAB_STAND_IN = "\ufdd0"
 
 
-def _usage_and_help(parser: Cmd2ArgumentParser, prog: str) -> tuple[str, str]:
-    """Return the parser's usage and help with that prog, without the subcommands which help hides.
+def _usage_and_help(parser: Cmd2ArgumentParser, prog: str, shown: Sequence[_ShownSubcommand]) -> tuple[str, str]:
+    """Return the parser's usage and help with that prog, naming only the subcommands shown, by the names shown.
 
     They are rendered from a copy of the parser where either differs, never from a changed parser. Help makes a tab
     spaces, and a name with spaces in place of its tab is another name, so a tab in the prog is rendered as a stand-in
     and put back.
     """
     rendering = prog if _TAB_STAND_IN in prog else prog.replace("\t", _TAB_STAND_IN)
-    rendered = _without_hidden_subcommands(parser)
+    rendered = _with_shown_subcommands(parser, shown)
     if rendered.prog != rendering:
         if rendered is parser:
             rendered = copy.copy(parser)  # never a change to the parser which the prompt uses
@@ -415,8 +445,9 @@ def describe_parser(
 
     A subcommand is there once, under its path as it is typed: its parent's, then its name, as it is where the prompt
     takes it whole and otherwise quoted, which the application's terminators help decide. Its usage and help name it
-    the same way. One which the prompt cannot take whole has no path which can be typed, and is left out, as a hidden
-    one is. answer_describe_command() finds one by an alias through its parent.
+    the same way. A name which the prompt cannot take whole has no path which can be typed, and is left out wherever
+    it would be named, as a hidden subcommand is: an alias which can be typed stands for a subcommand whose name
+    cannot. answer_describe_command() finds one by an alias through its parent.
     """
     return _describe_parser_as(parser, path, summary, StatementParser(terminators=terminators), parser.prog)
 
@@ -434,15 +465,8 @@ def _describe_parser_as(
         # A required group whose other members are hidden still requires its one visible member, as argparse does.
         if len(members) >= 2 or (group.required and members):
             groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
-    required, all_subcommands, all_children = _describe_subcommands(parser)
-    typed_names = [_as_typed(subcommand.name, statements) for subcommand in all_subcommands]
-    kept = [
-        (child, subcommand, typed)
-        for child, subcommand, typed in zip(all_children, all_subcommands, typed_names, strict=True)
-        if typed is not None
-    ]
-    subcommands = tuple(subcommand for _, subcommand, _ in kept)
-    usage, help_text = _usage_and_help(parser, prog)
+    required, shown = _describe_subcommands(parser, statements)
+    usage, help_text = _usage_and_help(parser, prog, shown)
     result = {
         path: Description(
             path=path,
@@ -452,14 +476,16 @@ def _describe_parser_as(
             has_parser=True,
             arguments=tuple(described.values()),
             exclusive_groups=tuple(groups),
-            subcommands=subcommands,
+            subcommands=tuple(each.subcommand for each in shown),
             subcommand_required=required,
             error=None,
         )
     }
-    for (name, subparser), subcommand, typed in kept:
-        child_prog = _typed_prog(parser, prog, subparser, name, typed)
-        result.update(_describe_parser_as(subparser, f"{path} {typed}", subcommand.summary, statements, child_prog))
+    for each in shown:
+        child_prog = _typed_prog(parser, prog, each.parser, each.names[0], each.typed)
+        result.update(
+            _describe_parser_as(each.parser, f"{path} {each.typed}", each.subcommand.summary, statements, child_prog)
+        )
     return result
 
 

@@ -664,6 +664,9 @@ class SpacedApp(cmd2.Cmd):
     _recorded(report_subcommands, "a'b\"c", "Report on a, b and c.")
     _recorded(report_subcommands, "", "Report with no name.")
     _recorded(report_subcommands, "a' \"b", "Report which the prompt cannot take.")
+    report_daily = _recorded(report_subcommands, "d' \"y", "Report daily.", aliases=["daily"])
+    _recorded(report_daily.add_subparsers(title="subcommands"), "summary", "Summarize the day.")
+    _recorded(report_subcommands, "weekly", "Report weekly.", aliases=["w' \"k"])
     _recorded(report_subcommands, "show", "Show one report.")
     report_list = _recorded(report_subcommands, "list", "List some reports.")
     _recorded(report_list.add_subparsers(title="subcommands"), "all", "List all of some reports.")
@@ -710,6 +713,9 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
         "report today's",  # a quotation mark inside a word is part of it, as at the prompt
         "report a'b\"c",
         'report ""',  # the empty name, which the prompt takes only quoted
+        "report daily",  # by its alias, since its name cannot be typed
+        "report daily summary",
+        "report weekly",
         "report show",
         "report list",
         "report list all",
@@ -722,7 +728,7 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
             ex.answer_describe_command(snapshot, unquoted)
         assert (
             '"report" has: "list all", "per|site", "a;b", "this&that", "tab\there", "tab      here", today\'s, a\'b"c, "", '
-            "show, list." in str(raised.value)
+            "daily, weekly, show, list." in str(raised.value)
         )
 
 
@@ -749,6 +755,33 @@ def test_a_name_with_quotation_marks_in_it_is_found_as_the_prompt_takes_it() -> 
     # At the prompt this is the word 'a' and then the word b"c'.
     with pytest.raises(ex.UnknownCommandError):
         ex.answer_describe_command(snapshot, "report 'a'b\"c'")
+
+
+def test_a_subcommand_whose_name_cannot_be_typed_is_served_by_an_alias_which_can() -> None:
+    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    daily = next(each for each in snapshot.descriptions["report"].subcommands if each.summary == "Report daily.")
+    assert (daily.name, daily.aliases) == ("daily", ())
+    assert snapshot.descriptions["report daily"].usage == "Usage: report daily [-h] {summary} ..."
+    found = ex.answer_describe_command(snapshot, "report daily summary").description
+    assert (found.summary, found.usage) == ("Summarize the day.", "Usage: report daily summary [-h]")
+
+
+def test_usage_help_and_aliases_name_a_subcommand_only_by_the_names_which_can_be_typed() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="report")
+    subcommands = parser.add_subparsers(title="subcommands")
+    subcommands.add_parser("show", help="Show one report.")
+    subcommands.add_parser("a' \"b", help="Report which the prompt cannot take.")
+    subcommands.add_parser("d' \"y", aliases=["daily"], help="Report daily.")
+    subcommands.add_parser("weekly", aliases=["w' \"k", "wk"], help="Report weekly.")
+    report = ex.describe_parser(parser, "report", "Reports.")["report"]
+    assert [(each.name, each.aliases) for each in report.subcommands] == [("show", ()), ("daily", ()), ("weekly", ("wk",))]
+    assert report.usage == "Usage: report [-h] {show,daily,weekly,wk} ..."
+    for left_out in ("a' \"b", "d' \"y", "w' \"k", "cannot take"):
+        assert left_out not in report.help
+    assert re.search(r"daily +Report daily\.", report.help)
+    assert re.search(r"weekly \(wk\) +Report weekly\.", report.help)
+    # The parser which the prompt uses is as it was.
+    assert list(parser.get_subparsers_action().choices) == ["show", "a' \"b", "d' \"y", "daily", "weekly", "w' \"k", "wk"]
 
 
 def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:
