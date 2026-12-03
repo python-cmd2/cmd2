@@ -348,6 +348,16 @@ def test_parser_usage_and_help_are_plain_text() -> None:
     assert (add.has_parser, add.error) == (True, None)
 
 
+def test_parser_usage_and_help_have_no_trailing_newline() -> None:
+    # argparse ends usage with a newline and help with two, so a client which printed them would print empty lines after.
+    found = _descriptions(ParserApp(), "server")
+    for description in found.values():
+        assert description.usage
+        assert description.help
+        assert description.usage == description.usage.rstrip()
+        assert description.help == description.help.rstrip()
+
+
 def test_parser_description_which_is_a_rich_renderable() -> None:
     rich = _descriptions(ParserApp(), "rich")["rich"]
     assert "Rich description." in rich.help

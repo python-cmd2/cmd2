@@ -250,12 +250,12 @@ def _format_at_help_width(parser: Cmd2ArgumentParser) -> tuple[str, str]:
     """Return the parser's usage and help as plain text, wrapped at HELP_WIDTH whatever the terminal reports.
 
     The COLUMNS environment variable overrides the terminal's width, so it is set for the two calls. This is not
-    thread safe: call it on the main thread only.
+    thread safe: call it on the main thread only. The newlines which argparse puts at the end of both are left off.
     """
     saved = os.environ.get("COLUMNS")
     os.environ["COLUMNS"] = str(HELP_WIDTH)
     try:
-        return plain_text(parser.format_usage()), plain_text(parser.format_help())
+        return plain_text(parser.format_usage()).rstrip(), plain_text(parser.format_help()).rstrip()
     finally:
         if saved is None:
             os.environ.pop("COLUMNS", None)
