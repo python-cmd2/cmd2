@@ -16,7 +16,6 @@ import signal
 import socket
 import subprocess
 import sys
-import textwrap
 import threading
 import urllib.error
 import urllib.request
@@ -397,6 +396,13 @@ def test_child_help_reuses_the_bounded_parent_positionals() -> None:
     assert child.prog == original
 
 
+def test_child_help_preserves_an_explicit_subparser_prefix() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="pick")
+    parser.add_subparsers(prog="custom invocation").add_parser("show")
+    child = ex.describe_parser(parser, "pick", "")["pick show"]
+    assert child.usage == "Usage: custom invocation show [-h]"
+
+
 @pytest.mark.parametrize("positional", [False, True])
 def test_child_help_includes_required_parent_options(positional: bool) -> None:
     parser = cmd2.Cmd2ArgumentParser(prog="pick")
@@ -636,6 +642,25 @@ def test_snapshot_lists_a_command_which_cannot_be_described() -> None:
     assert "boom" in snapshot.descriptions["broken"].error
     assert snapshot.error is None
     assert snapshot.descriptions["status"].error is None
+
+
+def test_command_lookup_errors_are_reported_without_losing_other_descriptions() -> None:
+    class IncompleteApp(SnapshotApp):
+        def get_visible_commands(self) -> list[str]:
+            return [*super().get_visible_commands(), "missing"]
+
+        def get_command_category(self, func):
+            if func == self.do_status:
+                raise LookupError("missing category")
+            return super().get_command_category(func)
+
+    snapshot = ex.build_snapshot(IncompleteApp(), 1)
+    listed = {command.name: command for command in snapshot.commands}
+    for name, message in (("missing", "no function for the command"), ("status", "missing category")):
+        assert listed[name].category == ""
+        assert message in listed[name].error
+        assert snapshot.descriptions[name].error == listed[name].error
+    assert snapshot.descriptions["note"].error is None
 
 
 def test_snapshot_summary_from_a_rich_description_when_there_is_no_docstring() -> None:
@@ -1482,6 +1507,7 @@ def test_a_command_which_cannot_be_described_is_reported_once(capsys) -> None:
     for _ in range(3):
         app.onecmd_plus_hooks("help")
     assert capsys.readouterr().err.count("boom") == 1
+    assert "1 of them could not be described: broken" in app.mcp_status()
 
 
 def test_the_mixin_leaves_out_the_commands_it_is_told_to() -> None:
@@ -1900,6 +1926,8 @@ def test_shared_logging_makes_its_changes_once_and_puts_them_back() -> None:
     ex._shared_logging.release()
     assert logging_state() == during  # the first to let go puts nothing back
     ex._shared_logging.release()
+    assert logging_state() == before
+    ex._shared_logging.release()  # redundant cleanup must leave the application's logging intact
     assert logging_state() == before
     assert ex._shared_logging.holds == 0
 
@@ -2376,40 +2404,18 @@ def test_a_port_which_is_not_a_port_is_a_warning(port: int, sdk, capsys) -> None
     assert signal.getsignal(signal.SIGINT) is handler  # the bind raised while Ctrl-C was held off: put back all the same
 
 
-def test_without_the_sdk_the_application_warns_and_carries_on() -> None:
-    done = run_without_sdk(
-        textwrap.dedent(
-            """
-            class App(ex.McpServerMixin, cmd2.Cmd):
-                pass
-
-
-            def state():
-                loggers = [logging.getLogger(name) for name in ("", "uvicorn", "mcp")]
-                return [(list(logger.handlers), logger.level, logger.propagate) for logger in loggers]
-
-
-            before = state()
-            app = App(mcp_port=0, allow_cli_args=False)
-            app.mcp_start()
-            found = {
-                "url": app.mcp_url,
-                "commands": len(app.mcp_snapshot.commands),
-                "status": app.mcp_status()[0],
-                "logging as it was": state() == before,
-            }
-            print(json.dumps(found))
-            """
-        )
-    )
-    assert done.returncode == 0, done.stderr
-    found = json.loads(done.stdout.splitlines()[-1])
-    assert found["url"] is None
-    assert found["commands"] > 0
-    assert done.stderr.count("MCP server not started") == 1
-    assert "--group examples" in done.stderr
-    assert found["status"].startswith("No MCP server")
-    assert found["logging as it was"] is True
+def test_without_the_sdk_the_application_warns_and_carries_on(monkeypatch, capsys) -> None:
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
+    before = logging_state()
+    app = RebuildApp(mcp_port=0)
+    app.mcp_start()
+    assert app.mcp_url is None
+    assert app.mcp_snapshot.commands
+    err = capsys.readouterr().err
+    assert err.count("MCP server not started") == 1
+    assert "--group examples" in err
+    assert app.mcp_status()[0].startswith("No MCP server")
+    assert logging_state() == before
 
 
 @pytest.mark.parametrize("step", ["_mcp_asgi_app()", "uvicorn.Server", "threading.Thread.start"])
@@ -3566,6 +3572,8 @@ def test_the_demonstration_loads_and_unloads_a_command_set(fleet) -> None:
     fleet.onecmd_plus_hooks("plugin load backups")
     loaded = {command.name for command in fleet.mcp_snapshot.commands}
     assert loaded > before
+    assert run_cmd(fleet, "backup api") == (["Would back up api."], [])
+    assert run_cmd(fleet, "restore api") == (["Would restore api from its latest backup."], [])
     fleet.onecmd_plus_hooks("plugin unload backups")
     assert {command.name for command in fleet.mcp_snapshot.commands} == before
 
@@ -3583,6 +3591,47 @@ def test_the_demonstration_disables_and_enables_a_category(fleet) -> None:
     assert "deploy" not in {command.name for command in fleet.mcp_snapshot.commands}
     fleet.onecmd_plus_hooks("maintenance off")
     assert "deploy" in {command.name for command in fleet.mcp_snapshot.commands}
+
+
+def test_added_server_is_listed_counted_and_offered_for_completion(fleet) -> None:
+    assert run_cmd(fleet, "server add web-3 --region eu-west") == (["Would add web-3 in eu-west."], [])
+    servers, errors = run_cmd(fleet, "server list")
+    assert not errors
+    assert [line.rstrip() for line in servers] == [
+        "db-1  us-east  db",
+        "web-1  us-east  web",
+        "web-2  eu-west  web",
+        "web-3  eu-west",
+    ]
+    assert run_cmd(fleet, "status") == (["4 servers, 2 deployed services."], [])
+    assert fleet.complete("web", "restart web", 8, 11).to_strings() == ("web-1", "web-2", "web-3")
+
+
+def test_server_tag_handler_dispatches_the_parsed_tag_operation() -> None:
+    output = io.StringIO()
+    fleet = ex.FleetConsole(stdout=output, mcp_port=None, allow_cli_args=False)
+    parser = fleet.command_parsers.get(fleet.do_server).find_parser(["tag"])
+    fleet.server_tag(parser.parse_args(["add", "db-1", "canary"]))
+    assert output.getvalue().splitlines() == ["Would tag db-1 with canary."]
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("server tag add web-1 blue canary", "Would tag web-1 with blue, canary."),
+        ("server tag remove web-2 web", "Would remove the tag web from web-2."),
+        ("restart web-1 web-2", "Would restart web-1, web-2."),
+        ("note rollout finished", "Would keep the note: rollout finished"),
+        ("deploy api --version 2", "Would deploy api 2 to dev."),
+        ("deploy api --version 2 --env prod --dry-run", "Would deploy api 2 to prod (dry run)."),
+        ("logs api -n 5", "Would show the logs of api: last 5 lines."),
+        ("logs api --since 10m", "Would show the logs of api: since 10m."),
+        ("logs api --follow", "Would show the logs of api: follow."),
+        ("scale api 4", "Would scale api to 4 replicas."),
+    ],
+)
+def test_demonstration_commands_run_at_the_prompt(fleet, command: str, output: str) -> None:
+    assert run_cmd(fleet, command) == ([output], [])
 
 
 def test_mcp_status_prints_the_status_lines(fleet) -> None:
