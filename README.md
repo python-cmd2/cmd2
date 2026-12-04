@@ -33,9 +33,9 @@ dashboards and panels that show realtime status and other information. See
 example.
 
 An AI assistant can use the Model Context Protocol (MCP) to discover the commands, arguments, and
-aliases available in a running `cmd2` application. The read-only
-[MCP server example](examples/mcp_server.py) shows how. Follow the
-[setup guide](docs/examples/mcp_server.md) to connect a client or add the server to your own app.
+aliases available in a running `cmd2` application. Install `cmd2[mcp]` and pass `mcp_port=8765` to
+`cmd2.Cmd` to enable the read-only server. See the [MCP server guide](docs/features/mcp_server.md)
+and [Fleet console example](examples/mcp_server.py).
 
 ## Quick start
 

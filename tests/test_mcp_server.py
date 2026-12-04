@@ -1,4 +1,4 @@
-"""Tests of the MCP server example, examples/mcp_server.py."""
+"""Tests of optional MCP command discovery and the fleet example."""
 
 import argparse
 import asyncio
@@ -35,6 +35,8 @@ from rich.console import Group
 from rich.text import Text
 
 import cmd2
+from cmd2 import _mcp_server as server_api
+from cmd2 import _mcp_snapshot as snapshot_api
 from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
 
@@ -79,15 +81,34 @@ def test_importing_the_example_does_not_import_the_sdk() -> None:
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_unconfigured_cmd_does_not_load_mcp_or_publish_snapshots() -> None:
+    code = (
+        "import cmd2, io, sys\n"
+        "app = cmd2.Cmd(stdin=io.StringIO('quit\\n'), allow_cli_args=False)\n"
+        "app.onecmd_plus_hooks('alias create usage help')\n"
+        "app.cmdloop()\n"
+        "app.mcp_stop()\n"
+        "assert app.mcp_url is None\n"
+        "assert app.mcp_status() == ['No MCP server: no port was configured']\n"
+        "assert not {'cmd2._mcp_server', 'cmd2._mcp_snapshot', 'mcp', 'uvicorn'} & sys.modules.keys()\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_start_requires_a_configured_port() -> None:
+    with pytest.raises(ValueError, match="mcp_port"):
+        cmd2.Cmd().mcp_start()
+
+
 def test_plain_text() -> None:
     styled = "\x1b[1mbold\x1b[0m \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
-    assert ex.plain_text(styled) == "bold link"
-    assert ex.plain_text(None) == ""
-    assert ex.plain_text("\x9b31mred\x9b0m") == "red"  # 8-bit CSI
-    assert ex.plain_text("\x9d8;;https://example.com\x07link\x9d8;;\x07") == "link"  # 8-bit OSC, ended by BEL
-    assert ex.plain_text("\x9d8;;https://example.com\x9clink\x9d8;;\x9c") == "link"  # 8-bit OSC, ended by ST
-    assert ex.plain_text("a\x85b\x80c\x9fd") == "abcd"  # lone C1 characters
-    rendered = ex.plain_text(Group(Text("one", style="bold red"), "two"))
+    assert snapshot_api.plain_text(styled) == "bold link"
+    assert snapshot_api.plain_text(None) == ""
+    assert snapshot_api.plain_text("\x9b31mred\x9b0m") == "red"  # 8-bit CSI
+    assert snapshot_api.plain_text("\x9d8;;https://example.com\x07link\x9d8;;\x07") == "link"  # 8-bit OSC, ended by BEL
+    assert snapshot_api.plain_text("\x9d8;;https://example.com\x9clink\x9d8;;\x9c") == "link"  # 8-bit OSC, ended by ST
+    assert snapshot_api.plain_text("a\x85b\x80c\x9fd") == "abcd"  # lone C1 characters
+    rendered = snapshot_api.plain_text(Group(Text("one", style="bold red"), "two"))
     assert "one" in rendered
     assert "two" in rendered
     assert_plain(rendered)
@@ -95,7 +116,7 @@ def test_plain_text() -> None:
 
 def _argument(*flags: str, **kwargs: Any) -> Any:
     parser = cmd2.Cmd2ArgumentParser()
-    return ex.describe_argument(parser.add_argument(*flags, **kwargs))
+    return snapshot_api.describe_argument(parser.add_argument(*flags, **kwargs))
 
 
 @pytest.mark.parametrize(
@@ -304,7 +325,7 @@ def _descriptions(app: cmd2.Cmd, command: str) -> dict[str, Any]:
     assert func is not None
     parser = app.command_parsers.get(func)
     assert parser is not None
-    return ex.describe_parser(parser, command, "a summary")
+    return snapshot_api.describe_parser(parser, command, "a summary")
 
 
 def test_parser_subcommands_three_deep_by_path() -> None:
@@ -364,14 +385,14 @@ def test_parser_usage_and_help_leave_out_a_suppressed_subcommand_without_changin
 
 
 def test_many_subcommand_names_do_not_restore_hidden_help(monkeypatch) -> None:
-    monkeypatch.setattr(ex, "MAX_CHOICES", 2)
+    monkeypatch.setattr(snapshot_api, "MAX_CHOICES", 2)
     parser = cmd2.Cmd2ArgumentParser()
     parser.add_argument("folder", choices=["a", "b", "c"])
     parser.add_argument("--color", choices=["red", "blue", "green"], help="one of %(choices)s")
     subs = parser.add_subparsers()
     subs.add_parser("list", aliases=["ls"], help="List entries.")
     subs.add_parser("hidden", help=argparse.SUPPRESS)
-    root = ex.describe_parser(parser, "entries", "")["entries"]
+    root = snapshot_api.describe_parser(parser, "entries", "")["entries"]
     assert "[--color COLOR] folder" in root.usage
     assert "one of (choices omitted)" in root.help
     assert "{list,ls}" in root.usage
@@ -383,8 +404,8 @@ def test_many_subcommand_names_do_not_restore_hidden_help(monkeypatch) -> None:
 def test_literal_end_of_options_as_a_subcommand_name(aliases) -> None:
     parser = cmd2.Cmd2ArgumentParser(prefix_chars="+")
     parser.add_subparsers(required=True).add_parser("--", aliases=aliases)
-    found = ex.describe_parser(parser, "p", "")
-    if ex._subparser_consumes_separator():
+    found = snapshot_api.describe_parser(parser, "p", "")
+    if snapshot_api._subparser_consumes_separator():
         assert parser.parse_args(["--", "--"]) == argparse.Namespace()
         assert found["p --"].usage == "Usage: p -- -- [-h]"
         assert found["p"].subcommands[0].aliases == tuple(aliases)
@@ -402,7 +423,7 @@ def test_child_help_reuses_the_bounded_parent_positionals() -> None:
     child.add_subparsers().add_parser("all")
     parser.update_prog("pick")
     original = child.prog
-    found = ex.describe_parser(parser, "pick", "")
+    found = snapshot_api.describe_parser(parser, "pick", "")
     for path in ("pick show", "pick show all"):
         expected = path.replace("pick", "pick id")
         assert found[path].usage.startswith(f"Usage: {expected} ")
@@ -415,7 +436,7 @@ def test_child_help_reuses_the_bounded_parent_positionals() -> None:
 def test_child_help_preserves_an_explicit_subparser_prefix(prefix: str) -> None:
     parser = cmd2.Cmd2ArgumentParser(prog="pick")
     parser.add_subparsers(prog=prefix).add_parser("show")
-    child = ex.describe_parser(parser, "pick", "")["pick show"]
+    child = snapshot_api.describe_parser(parser, "pick", "")["pick show"]
     assert child.usage == f"Usage: {prefix} show [-h]"
 
 
@@ -427,7 +448,7 @@ def test_child_help_preserves_a_custom_prefix_built_by_update_prog() -> None:
     parser = CustomParser()
     parser.add_subparsers().add_parser("show")
     parser.update_prog("pick")
-    child = ex.describe_parser(parser, "pick", "")["pick show"]
+    child = snapshot_api.describe_parser(parser, "pick", "")["pick show"]
     assert child.usage == "Usage: custom invocation show [-h]"
 
 
@@ -437,7 +458,7 @@ def test_child_help_reflects_changed_parent_choices() -> None:
     parser.add_subparsers().add_parser("go")
     choice.choices = ("baz",)
     assert parser.parse_args(["baz", "go"]).value == "baz"
-    child = ex.describe_parser(parser, "pick", "")["pick go"]
+    child = snapshot_api.describe_parser(parser, "pick", "")["pick go"]
     assert child.usage == "Usage: pick {baz} go [-h]"
     assert child.help.startswith(child.usage)
 
@@ -454,7 +475,7 @@ def test_child_usage_orders_trailing_parent_positionals_at_each_depth() -> None:
         "section": "header",
         "file": "notes",
     }
-    found = ex.describe_parser(parser, "run", "")
+    found = snapshot_api.describe_parser(parser, "run", "")
     assert found["run show"].usage == "Usage: run show [-h] {line} ... section file"
     description = found["run show line"]
     assert description.usage == "Usage: run show line [-h] number section file"
@@ -467,7 +488,7 @@ def test_child_custom_usage_includes_trailing_parent_positional() -> None:
     child = parser.add_subparsers().add_parser("show", usage="%(prog)s ROW")
     child.add_argument("row")
     parser.add_argument("file", metavar="FILE")
-    description = ex.describe_parser(parser, "run", "")["run show"]
+    description = snapshot_api.describe_parser(parser, "run", "")["run show"]
     assert description.usage == "Usage: run show ROW FILE"
     assert description.help.startswith(description.usage)
 
@@ -484,7 +505,7 @@ def test_child_usage_shows_only_reserved_parent_words(nargs, reserved, suffix) -
     assert parser.parse_args(words).row == "1"
     with pytest.raises((argparse.ArgumentError, SystemExit)):
         parser.parse_args([*words, "extra"])
-    description = ex.describe_parser(parser, "run", "")["run show"]
+    description = snapshot_api.describe_parser(parser, "run", "")["run show"]
     assert description.usage == f"Usage: run show [-h] row{suffix}"
     assert description.help.startswith(description.usage)
 
@@ -497,7 +518,7 @@ def test_child_help_includes_required_parent_options(positional: bool) -> None:
         parser.add_argument("group")
     parser.add_subparsers().add_parser("show")
     parser.update_prog("pick")
-    description = ex.describe_parser(parser, "pick", "")["pick show"]
+    description = snapshot_api.describe_parser(parser, "pick", "")["pick show"]
     expected = "pick --id ID group show" if positional else "pick --id ID show"
     assert description.usage == f"Usage: {expected} [-h]"
     assert description.help.startswith(description.usage)
@@ -511,7 +532,7 @@ def test_nested_child_usage_preserves_tabs_and_required_parent_group() -> None:
     group.add_argument("--name")
     parent.add_subparsers().add_parser("show")
     parser.update_prog("pick")
-    child = ex.describe_parser(parser, "pick", "")['pick "has\ttab" show']
+    child = snapshot_api.describe_parser(parser, "pick", "")['pick "has\ttab" show']
     assert child.usage == 'Usage: pick "has\ttab" (--id ID | --name NAME) show [-h]'
 
 
@@ -521,14 +542,14 @@ def test_option_like_subcommand_after_a_positional_is_reachable(name) -> None:
     parser.add_argument("user")
     parser.add_subparsers(dest="action", required=True).add_parser(name)
     assert parser.parse_args(["--", "alice", name]).action == name
-    child = ex.describe_parser(parser, "owner", "")[f"owner {name}"]
+    child = snapshot_api.describe_parser(parser, "owner", "")[f"owner {name}"]
     assert child.usage == f"Usage: owner user -- {name} [-h]"
 
 
 def test_option_like_subcommand_without_a_positional_matches_running_argparse() -> None:
     parser = cmd2.Cmd2ArgumentParser(prog="run", exit_on_error=False)
     parser.add_subparsers(dest="sub", required=True).add_parser("-x")
-    found = ex.describe_parser(parser, "run", "")
+    found = snapshot_api.describe_parser(parser, "run", "")
     try:
         parsed = parser.parse_args(["--", "-x"])
     except argparse.ArgumentError:
@@ -550,15 +571,15 @@ def test_help_width_is_local_to_the_formatter(monkeypatch) -> None:
 
     monkeypatch.setenv("COLUMNS", "21")
     parser = cmd2.Cmd2ArgumentParser(description=ObserveWidth())
-    assert "Width test." in ex.describe_parser(parser, "width", "")["width"].help
-    assert seen == [("21", ex.HELP_WIDTH)]
+    assert "Width test." in snapshot_api.describe_parser(parser, "width", "")["width"].help
+    assert seen == [("21", snapshot_api.HELP_WIDTH)]
 
 
 def test_parser_exclusive_groups() -> None:
     logs = _descriptions(ParserApp(), "logs")["logs"]
-    assert logs.exclusive_groups == (ex.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
+    assert logs.exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
     pick = _descriptions(ParserApp(), "pick")["pick"]
-    assert pick.exclusive_groups == (ex.ExclusiveGroup(arguments=("--first", "--last"), required=True),)
+    assert pick.exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--first", "--last"), required=True),)
 
 
 def test_parser_exclusive_groups_name_options_which_share_a_destination_apart() -> None:
@@ -569,10 +590,10 @@ def test_parser_exclusive_groups_name_options_which_share_a_destination_apart() 
     either = parser.add_mutually_exclusive_group()
     either.add_argument("target", nargs="?")
     either.add_argument("--all", action="store_true")
-    mode = ex.describe_parser(parser, "mode", "a summary")["mode"]
+    mode = snapshot_api.describe_parser(parser, "mode", "a summary")["mode"]
     assert mode.exclusive_groups == (
-        ex.ExclusiveGroup(arguments=("-a", "--remove"), required=True),  # not ("mode", "mode")
-        ex.ExclusiveGroup(arguments=("target", "--all"), required=False),  # a positional by its name
+        snapshot_api.ExclusiveGroup(arguments=("-a", "--remove"), required=True),  # not ("mode", "mode")
+        snapshot_api.ExclusiveGroup(arguments=("target", "--all"), required=False),  # a positional by its name
     )
     # Each one names exactly one argument: a flag of it, or the name of a positional.
     for named in (name for group in mode.exclusive_groups for name in group.arguments):
@@ -588,10 +609,10 @@ def test_parser_keeps_a_required_exclusive_group_of_which_one_member_is_visible(
     optional = parser.add_mutually_exclusive_group()
     optional.add_argument("--fast", action="store_true")
     optional.add_argument("--old", action="store_true", help=argparse.SUPPRESS)
-    upgrade = ex.describe_parser(parser, "upgrade", "a summary")["upgrade"]
+    upgrade = snapshot_api.describe_parser(parser, "upgrade", "a summary")["upgrade"]
     # argparse refuses the command with neither --current nor --legacy, and --legacy is hidden: so --current must be given.
     # The optional group constrains nothing which can be seen, and is left out.
-    assert upgrade.exclusive_groups == (ex.ExclusiveGroup(arguments=("--current",), required=True),)
+    assert upgrade.exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--current",), required=True),)
 
 
 def test_parser_leaves_out_a_suppressed_argument() -> None:
@@ -690,7 +711,7 @@ def _names(snapshot: Any) -> set[str]:
 
 def test_snapshot_describes_every_built_in_command_of_a_bare_application() -> None:
     app = cmd2.Cmd()
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     assert snapshot.error is None
     assert _names(snapshot) == set(app.get_visible_commands())
     assert [command.name for command in snapshot.commands if command.error] == []
@@ -706,12 +727,12 @@ def test_snapshot_describes_every_built_in_command_of_a_bare_application() -> No
 def test_snapshot_holds_no_escape_character() -> None:
     app = SnapshotApp()
     app.onecmd_plus_hooks("alias create red echo \x1b[31mred\x1b[0m")  # Review Focus 3
-    assert_plain(ex.build_snapshot(app, 1))
-    assert_plain(ex.build_snapshot(cmd2.Cmd(), 1))
+    assert_plain(snapshot_api.build_snapshot(app, 1))
+    assert_plain(snapshot_api.build_snapshot(cmd2.Cmd(), 1))
 
 
 def test_snapshot_commands_with_no_parser() -> None:
-    snapshot = ex.build_snapshot(SnapshotApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
     status = snapshot.descriptions["status"]
     assert (status.has_parser, status.arguments, status.summary) == (False, (), "Show the status.")
     assert status.help == "Show the status.\n\nNothing is contacted."
@@ -721,22 +742,22 @@ def test_snapshot_commands_with_no_parser() -> None:
 
 
 def test_snapshot_annotated_command() -> None:
-    scale = ex.build_snapshot(SnapshotApp(), 1).descriptions["scale"]
+    scale = snapshot_api.build_snapshot(SnapshotApp(), 1).descriptions["scale"]
     assert [(argument.name, argument.type) for argument in scale.arguments] == [("service", None), ("replicas", "int")]
 
 
 def test_snapshot_leaves_out_hidden_and_disabled_commands() -> None:
     app = SnapshotApp()
     app.disable_command("gated", "not now")
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     assert not {"secret", "gated"} & _names(snapshot)
     assert "gated" not in snapshot.descriptions
     app.enable_command("gated")
-    assert "gated" in _names(ex.build_snapshot(app, 2))
+    assert "gated" in _names(snapshot_api.build_snapshot(app, 2))
 
 
 def test_snapshot_lists_a_command_which_cannot_be_described() -> None:
-    snapshot = ex.build_snapshot(SnapshotApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
     broken = next(command for command in snapshot.commands if command.name == "broken")
     assert "boom" in broken.error
     assert broken.category == "Snapshot Commands"
@@ -748,8 +769,8 @@ def test_snapshot_lists_a_command_which_cannot_be_described() -> None:
 def test_multiline_rules_only_name_published_commands() -> None:
     app = SnapshotApp(multiline_commands=["note", "secret", "gated", "bare"])
     app.disable_command("gated", "disabled")
-    snapshot = ex.build_snapshot(app, 1, leave_out=["bare"])
-    assert ex.answer_list_commands(snapshot).typing.multiline_commands == ("note",)
+    snapshot = snapshot_api.build_snapshot(app, 1, leave_out=["bare"])
+    assert snapshot_api.answer_list_commands(snapshot).typing.multiline_commands == ("note",)
 
 
 def test_quote_mode_is_looked_up_once_per_parsed_command() -> None:
@@ -768,11 +789,11 @@ def test_quote_mode_is_looked_up_once_per_parsed_command() -> None:
 
     app = SpecApp()
     app.kept_lookups = 0
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     assert snapshot.descriptions["parserless"].error is None
     assert "broken spec" in snapshot.descriptions["report"].error
     assert app.kept_lookups == 1
-    assert ex.answer_describe_command(snapshot, 'kept "list all"').description.path == 'kept "list all"'
+    assert snapshot_api.answer_describe_command(snapshot, 'kept "list all"').description.path == 'kept "list all"'
 
 
 def test_command_lookup_errors_are_reported_without_losing_other_descriptions() -> None:
@@ -785,7 +806,7 @@ def test_command_lookup_errors_are_reported_without_losing_other_descriptions() 
                 raise LookupError("missing category")
             return super().get_command_category(func)
 
-    snapshot = ex.build_snapshot(IncompleteApp(), 1)
+    snapshot = snapshot_api.build_snapshot(IncompleteApp(), 1)
     listed = {command.name: command for command in snapshot.commands}
     for name, message in (("missing", "no function for the command"), ("status", "missing category")):
         assert listed[name].category == ""
@@ -795,7 +816,7 @@ def test_command_lookup_errors_are_reported_without_losing_other_descriptions() 
 
 
 def test_snapshot_summary_from_a_rich_description_when_there_is_no_docstring() -> None:
-    assert ex.build_snapshot(SnapshotApp(), 1).descriptions["rich"].summary == "Rich description."
+    assert snapshot_api.build_snapshot(SnapshotApp(), 1).descriptions["rich"].summary == "Rich description."
 
 
 def test_formatter_aware_descriptions_supply_command_and_subcommand_summaries() -> None:
@@ -807,7 +828,7 @@ def test_formatter_aware_descriptions_supply_command_and_subcommand_summaries() 
         def do_notes(self, _: argparse.Namespace) -> None:
             pass
 
-    snapshot = ex.build_snapshot(NotesApp(), 1)
+    snapshot = snapshot_api.build_snapshot(NotesApp(), 1)
     command = next(command for command in snapshot.commands if command.name == "notes")
     assert command.summary == "Notes:"
     root = snapshot.descriptions["notes"]
@@ -815,15 +836,15 @@ def test_formatter_aware_descriptions_supply_command_and_subcommand_summaries() 
 
 
 def test_snapshot_leaves_out_the_commands_it_is_told_to() -> None:
-    snapshot = ex.build_snapshot(SnapshotApp(), 1, leave_out={"shell", "broken"})
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1, leave_out={"shell", "broken"})
     assert not {"shell", "broken"} & _names(snapshot)
     assert not {"shell", "broken"} & set(snapshot.descriptions)
-    with pytest.raises(ex.UnknownCommandError):
-        ex.answer_describe_command(snapshot, "shell")
+    with pytest.raises(snapshot_api.UnknownCommandError):
+        snapshot_api.answer_describe_command(snapshot, "shell")
 
 
 def test_failed_snapshot() -> None:
-    snapshot = ex.failed_snapshot(4, "the build failed")
+    snapshot = snapshot_api.failed_snapshot(4, "the build failed")
     assert (snapshot.generation, snapshot.commands, snapshot.error) == (4, (), "the build failed")
     assert dict(snapshot.descriptions) == {}
 
@@ -832,25 +853,27 @@ def test_snapshot_tables_help_topics_and_typing_rules() -> None:
     app = SnapshotApp(multiline_commands=["note"])
     app.onecmd_plus_hooks("alias create ll shell ls -l")
     app.onecmd_plus_hooks("macro create twice {1} {1}")
-    snapshot = ex.build_snapshot(app, 1)
-    assert ex.Alias("ll", "shell ls -l") in snapshot.aliases
-    assert ex.Macro("twice", "{1} {1}", 1) in snapshot.macros
-    assert ex.Shortcut("?", "help") in snapshot.shortcuts
+    snapshot = snapshot_api.build_snapshot(app, 1)
+    assert snapshot_api.Alias("ll", "shell ls -l") in snapshot.aliases
+    assert snapshot_api.Macro("twice", "{1} {1}", 1) in snapshot.macros
+    assert snapshot_api.Shortcut("?", "help") in snapshot.shortcuts
     assert "extra" in snapshot.help_topics
     assert "status" not in snapshot.help_topics
-    assert snapshot.typing == ex.TypingRules(allow_redirection=True, terminators=(";",), multiline_commands=("note",))
+    assert snapshot.typing == snapshot_api.TypingRules(
+        allow_redirection=True, terminators=(";",), multiline_commands=("note",)
+    )
 
 
 def test_snapshot_generation_and_time() -> None:
-    snapshot = ex.build_snapshot(cmd2.Cmd(), 7)
+    snapshot = snapshot_api.build_snapshot(cmd2.Cmd(), 7)
     assert snapshot.generation == 7
     assert datetime.fromisoformat(snapshot.built_at).tzinfo is not None
 
 
 def test_answer_list_commands() -> None:
     app = SnapshotApp()
-    snapshot = ex.build_snapshot(app, 3)
-    answer = ex.answer_list_commands(snapshot)
+    snapshot = snapshot_api.build_snapshot(app, 3)
+    answer = snapshot_api.answer_list_commands(snapshot)
     assert (answer.generation, answer.built_at) == (3, snapshot.built_at)
     names = [category.name for category in answer.categories]
     assert names == sorted(names, key=cmd2.utils.DEFAULT_STR_SORT_KEY)
@@ -878,36 +901,38 @@ def test_snapshot_preserves_the_configured_help_sort_order(monkeypatch: pytest.M
 
     with monkeypatch.context() as patch:
         patch.setattr(cmd2.utils, "DEFAULT_STR_SORT_KEY", cmd2.utils.NATURAL_SORT_KEY)
-        snapshot = ex.build_snapshot(Tasks(), 1)
+        snapshot = snapshot_api.build_snapshot(Tasks(), 1)
     assert [c.name for c in snapshot.commands if c.name.startswith("task")] == ["task2", "task10"]
     assert snapshot.help_topics == ("topic2", "topic10")
-    categories = ex.answer_list_commands(snapshot).categories
+    categories = snapshot_api.answer_list_commands(snapshot).categories
     assert [c.name for c in categories if c.name.startswith("Group")] == ["Group2", "Group10"]
 
 
 def test_answer_describe_command() -> None:  # Review Focus 1
     app = SnapshotApp()
     app.disable_command("gated", "not now")
-    snapshot = ex.build_snapshot(app, 3)
-    answer = ex.answer_describe_command(snapshot, "  server   tag  add ")
+    snapshot = snapshot_api.build_snapshot(app, 3)
+    answer = snapshot_api.answer_describe_command(snapshot, "  server   tag  add ")
     assert (answer.generation, answer.description.path) == (3, "server tag add")
-    assert ex.answer_describe_command(snapshot, "server ls").description.path == "server list"
-    assert ex.answer_describe_command(snapshot, "server t").description.path == "server tag"
-    assert ex.answer_describe_command(snapshot, "server t add").description.path == "server tag add"  # an alias at any depth
-    with pytest.raises(ex.UnknownCommandError, match='"server tag" has: add, remove'):
-        ex.answer_describe_command(snapshot, "server t nonesuch")
+    assert snapshot_api.answer_describe_command(snapshot, "server ls").description.path == "server list"
+    assert snapshot_api.answer_describe_command(snapshot, "server t").description.path == "server tag"
+    assert (
+        snapshot_api.answer_describe_command(snapshot, "server t add").description.path == "server tag add"
+    )  # an alias at any depth
+    with pytest.raises(snapshot_api.UnknownCommandError, match='"server tag" has: add, remove'):
+        snapshot_api.answer_describe_command(snapshot, "server t nonesuch")
     for missing in ("nonesuch", "", "gated", "secret"):
-        with pytest.raises(ex.UnknownCommandError) as raised:
-            ex.answer_describe_command(snapshot, missing)
+        with pytest.raises(snapshot_api.UnknownCommandError) as raised:
+            snapshot_api.answer_describe_command(snapshot, missing)
         assert "status" in str(raised.value)
         assert "server" in str(raised.value)
-    with pytest.raises(ex.UnknownCommandError) as raised:
-        ex.answer_describe_command(snapshot, "server nonesuch")
+    with pytest.raises(snapshot_api.UnknownCommandError) as raised:
+        snapshot_api.answer_describe_command(snapshot, "server nonesuch")
     assert {"list", "add", "tag"} <= set(re.findall(r"\w+", str(raised.value)))
 
 
 def test_describing_a_long_unknown_line_looks_up_no_further_than_the_path_which_exists() -> None:
-    snapshot = ex.build_snapshot(SnapshotApp(), 3)
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 3)
     looked_up: list[str] = []
 
     class Noting(dict):
@@ -923,8 +948,8 @@ def test_describing_a_long_unknown_line_looks_up_no_further_than_the_path_which_
     pasted = " word" * 5000  # a whole script, say, given in place of a command
     for line, known in (("server tag nonesuch" + pasted, 2), ("nonesuch" + pasted, 0)):
         looked_up.clear()
-        with pytest.raises(ex.UnknownCommandError):
-            ex.answer_describe_command(snapshot, line)
+        with pytest.raises(snapshot_api.UnknownCommandError):
+            snapshot_api.answer_describe_command(snapshot, line)
         assert len(looked_up) <= known + 1  # one for each word of the path which exists, and one more at most
         assert all(len(key.split()) <= known + 1 for key in looked_up)
 
@@ -1023,23 +1048,23 @@ class SpacedApp(cmd2.Cmd):
 
 
 def test_describing_a_subcommand_whose_name_has_a_space_takes_it_quoted_as_the_prompt_does() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
-    root = ex.answer_describe_command(snapshot, "report").description
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
+    root = snapshot_api.answer_describe_command(snapshot, "report").description
     listed = next(command for command in snapshot.commands if command.name == "report")
     assert '"list all"' in listed.subcommands
     for sub in root.subcommands:
-        child = ex.answer_describe_command(snapshot, f"report {sub.typed}").description
+        child = snapshot_api.answer_describe_command(snapshot, f"report {sub.typed}").description
         assert child.summary == sub.summary
     for typed in ('report "list all"', "report 'list all'", 'report "every one"'):
-        assert ex.answer_describe_command(snapshot, typed).description.path == 'report "list all"'  # as it is typed
+        assert snapshot_api.answer_describe_command(snapshot, typed).description.path == 'report "list all"'  # as it is typed
     # The prompt takes "list" and "all" as two words: the subcommand "all" of "list".
-    assert ex.answer_describe_command(snapshot, "report list all").description.path == "report list all"
-    with pytest.raises(ex.UnknownCommandError, match="quot"):
-        ex.answer_describe_command(snapshot, 'report "list all')  # a quotation which is never closed
+    assert snapshot_api.answer_describe_command(snapshot, "report list all").description.path == "report list all"
+    with pytest.raises(snapshot_api.UnknownCommandError, match="quot"):
+        snapshot_api.answer_describe_command(snapshot, 'report "list all')  # a quotation which is never closed
 
 
 def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_and_must_be_typed_so() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)  # whose terminators are ";" and "&"
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)  # whose terminators are ";" and "&"
     paths = {path for path in snapshot.descriptions if path.startswith("report ")}
     assert paths == {
         'report "list all"',
@@ -1059,11 +1084,11 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
         "report list all",
     }
     for path in paths:
-        assert ex.answer_describe_command(snapshot, path).description.path == path  # a path served can be asked for
+        assert snapshot_api.answer_describe_command(snapshot, path).description.path == path  # a path served can be asked for
     # At the prompt these are "report per" piped to "site", "report a" and then "b", and so on.
     for unquoted in ("report per|site", "report a;b", "report this&that", "report tab\there"):
-        with pytest.raises(ex.UnknownCommandError) as raised:
-            ex.answer_describe_command(snapshot, unquoted)
+        with pytest.raises(snapshot_api.UnknownCommandError) as raised:
+            snapshot_api.answer_describe_command(snapshot, unquoted)
         assert (
             '"report" has: "list all", "per|site", "a;b", "this&that", "tab\there", "tab      here", today\'s, a\'b"c, "", '
             "daily, weekly, show, list." in str(raised.value)
@@ -1072,7 +1097,7 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
 
 def test_usage_for_each_lookup_path_invokes_the_described_subcommand() -> None:
     app = SpacedApp()
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     for path, description in snapshot.descriptions.items():
         if path.startswith(("report ", "kept ", "odd ", "files ")):
             app.ran = None
@@ -1080,29 +1105,29 @@ def test_usage_for_each_lookup_path_invokes_the_described_subcommand() -> None:
             invocation = description.usage.removeprefix("Usage: ").split(" [-h]", 1)[0]
             app.onecmd_plus_hooks(invocation)
             assert app.ran == description.summary, path
-            assert ex.answer_describe_command(snapshot, path).description is description
+            assert snapshot_api.answer_describe_command(snapshot, path).description is description
 
 
 def test_a_name_with_quotation_marks_in_it_is_found_as_the_prompt_takes_it() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
     for typed, path in (
         ("report today's", "report today's"),
         ('report "today\'s"', "report today's"),  # quoted, which the prompt takes too
         ("report a'b\"c", "report a'b\"c"),
         ("report ''", 'report ""'),
     ):
-        assert ex.answer_describe_command(snapshot, typed).description.path == path
+        assert snapshot_api.answer_describe_command(snapshot, typed).description.path == path
     # At the prompt this is the word 'a' and then the word b"c'.
-    with pytest.raises(ex.UnknownCommandError):
-        ex.answer_describe_command(snapshot, "report 'a'b\"c'")
+    with pytest.raises(snapshot_api.UnknownCommandError):
+        snapshot_api.answer_describe_command(snapshot, "report 'a'b\"c'")
 
 
 def test_a_subcommand_whose_name_cannot_be_typed_is_served_by_an_alias_which_can() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
     daily = next(each for each in snapshot.descriptions["report"].subcommands if each.summary == "Report daily.")
     assert (daily.name, daily.aliases) == ("daily", ())
     assert snapshot.descriptions["report daily"].usage == "Usage: report daily [-h] {summary} ..."
-    found = ex.answer_describe_command(snapshot, "report daily summary").description
+    found = snapshot_api.answer_describe_command(snapshot, "report daily summary").description
     assert (found.summary, found.usage) == ("Summarize the day.", "Usage: report daily summary [-h]")
 
 
@@ -1113,7 +1138,7 @@ def test_usage_help_and_aliases_name_a_subcommand_only_by_the_names_which_can_be
     subcommands.add_parser("a' \"b", help="Report which the prompt cannot take.")
     subcommands.add_parser("d' \"y", aliases=["daily"], help="Report daily.")
     subcommands.add_parser("weekly", aliases=["w' \"k", "wk"], help="Report weekly.")
-    report = ex.describe_parser(parser, "report", "Reports.")["report"]
+    report = snapshot_api.describe_parser(parser, "report", "Reports.")["report"]
     assert [(each.name, each.aliases) for each in report.subcommands] == [("show", ()), ("daily", ()), ("weekly", ("wk",))]
     assert report.usage == "Usage: report [-h] {show,daily,weekly,wk} ..."
     for left_out in ("a' \"b", "d' \"y", "w' \"k", "cannot take"):
@@ -1125,26 +1150,26 @@ def test_usage_help_and_aliases_name_a_subcommand_only_by_the_names_which_can_be
 
 
 def test_the_subcommands_of_a_command_which_keeps_its_quotes_are_typed_as_argparse_is_given_them() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
     # argparse is given "list all" with its quotation marks, so that is the name it is typed for. No word reaches the
     # subcommand named list all without them.
     assert {path for path in snapshot.descriptions if path.startswith("kept ")} == {'kept "list all"', "kept show"}
     assert [each.name for each in snapshot.descriptions["kept"].subcommands] == ['"list all"', "show"]
     assert snapshot.descriptions["kept"].usage == 'Usage: kept [-h] {"list all",show} ...'
-    quoted = ex.answer_describe_command(snapshot, 'kept "list all"').description
+    quoted = snapshot_api.answer_describe_command(snapshot, 'kept "list all"').description
     assert (quoted.summary, quoted.usage) == ("List all, by a name with quotation marks in it.", 'Usage: kept "list all" [-h]')
-    with pytest.raises(ex.UnknownCommandError):
-        ex.answer_describe_command(snapshot, "kept 'list all'")  # argparse is given 'list all', with these quotes
+    with pytest.raises(snapshot_api.UnknownCommandError):
+        snapshot_api.answer_describe_command(snapshot, "kept 'list all'")  # argparse is given 'list all', with these quotes
     # A command which takes its quotes off is read as before.
-    assert ex.answer_describe_command(snapshot, "report 'list all'").description.path == 'report "list all"'
+    assert snapshot_api.answer_describe_command(snapshot, "report 'list all'").description.path == 'report "list all"'
 
 
 def test_subcommands_that_look_like_options_reflect_argparse_reachability(capsys: pytest.CaptureFixture[str]) -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
     odd = snapshot.descriptions["odd"]
     # -h is the parent's help option, -x an unknown option, --ver an abbreviation of two options, and -- the end of the
     # options. argparse takes -1 as a negative number, and a lone dash and a name with a space in it as positionals.
-    if ex._subparser_consumes_separator():
+    if snapshot_api._subparser_consumes_separator():
         expected = [("-h", ("expand",)), ("-x", ()), ("--ver", ()), ("--", ())]
         assert "-h (expand)" in odd.help
     else:
@@ -1167,12 +1192,12 @@ def test_a_subcommand_name_which_argparse_reads_from_a_file_is_left_out() -> Non
     subcommands = parser.add_subparsers(title="subcommands")
     subcommands.add_parser("@all", aliases=["all"], help="Report on all.")
     subcommands.add_parser("show", help="Show one report.")
-    report = ex.describe_parser(parser, "report", "Reports.")["report"]
+    report = snapshot_api.describe_parser(parser, "report", "Reports.")["report"]
     assert [(each.name, each.aliases) for each in report.subcommands] == [("all", ()), ("show", ())]
 
 
 def test_a_subcommand_name_which_is_not_served_as_it_is_is_left_out() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
     odd = snapshot.descriptions["odd"]
     # a\rb would be served as ab, the name of its sibling, and one would hide the other under the same path.
     assert [each.name for each in odd.subcommands].count("ab") == 1
@@ -1181,7 +1206,7 @@ def test_a_subcommand_name_which_is_not_served_as_it_is_is_left_out() -> None:
 
 
 def test_a_subcommand_name_which_an_ancestor_reads_from_a_file_is_left_out() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
     # files has a from-file prefix, and group none, but files reads every word after it first.
     assert [(each.name, each.aliases) for each in snapshot.descriptions["files group"].subcommands] == [("all", ())]
 
@@ -1200,15 +1225,15 @@ class HiddenSubcommandsApp(cmd2.Cmd):
 
 
 def test_subcommands_whose_help_is_suppressed_together_are_left_out() -> None:
-    snapshot = ex.build_snapshot(HiddenSubcommandsApp(), 1)
+    snapshot = snapshot_api.build_snapshot(HiddenSubcommandsApp(), 1)
     vault = snapshot.descriptions["vault"]
     assert vault.subcommands == ()
     assert [path for path in snapshot.descriptions if path.startswith("vault")] == ["vault"]
     assert vault.usage == "Usage: vault [-h] [--all]"
     assert "secret" not in vault.help
     assert [command.subcommands for command in snapshot.commands if command.name == "vault"] == [()]
-    with pytest.raises(ex.UnknownCommandError):
-        ex.answer_describe_command(snapshot, "vault secret")
+    with pytest.raises(snapshot_api.UnknownCommandError):
+        snapshot_api.answer_describe_command(snapshot, "vault secret")
 
 
 class EveryNumber:
@@ -1247,10 +1272,10 @@ class IdApp(cmd2.Cmd):
 
 def test_no_more_choices_are_read_than_are_listed() -> None:
     app = IdApp()
-    get = ex.build_snapshot(app, 1).descriptions["get"]
+    get = snapshot_api.build_snapshot(app, 1).descriptions["get"]
     assert get.error is None
     arguments = {each.name: each for each in get.arguments}
-    assert arguments["id"].choices == tuple(str(number) for number in range(ex.MAX_CHOICES))
+    assert arguments["id"].choices == tuple(str(number) for number in range(snapshot_api.MAX_CHOICES))
     assert arguments["id"].more_choices is True
     assert "one of (choices omitted)" in get.help
     assert arguments["page"].more_choices is True
@@ -1272,7 +1297,7 @@ def test_first_snapshot_bounds_choices_before_a_subcommand() -> None:
             self.poutput(args.item)
 
     app = PickApp()
-    first = ex.build_snapshot(app, 1)
+    first = snapshot_api.build_snapshot(app, 1)
     assert first.descriptions["pick"].error is None
     assert first.descriptions["pick"].arguments[0].more_choices
     assert first.descriptions["pick show"].usage == "Usage: pick item show [-h]"
@@ -1298,7 +1323,7 @@ class SynonymApp(cmd2.Cmd):
 
 def test_a_command_which_is_another_commands_function_is_described_by_its_own_name() -> None:
     app = SynonymApp()
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     for name in ("speak", "orate"):
         assert snapshot.descriptions[name].usage == f"Usage: {name} [-h] [-r REPEAT] {{loudly}} ..."
         assert snapshot.descriptions[name].help.startswith(f"Usage: {name} [-h]")
@@ -1334,7 +1359,7 @@ class PowerApp(cmd2.Cmd):
 def test_describing_choices_which_are_an_iterator_leaves_them_to_argparse() -> None:
     app = PowerApp()
     app.onecmd_plus_hooks("power on --fan slow")
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     app.onecmd_plus_hooks("power off --fan fast")  # what argparse has left of each iterator
     assert app.given is not None
     assert (app.given.mode, app.given.fan) == ("off", "fast")
@@ -1348,17 +1373,17 @@ def test_describing_choices_which_are_an_iterator_leaves_them_to_argparse() -> N
 
 
 def test_every_answer_says_when_there_is_no_description() -> None:
-    snapshot = ex.failed_snapshot(1, "RuntimeError: a defect")
-    assert ex.answer_list_commands(snapshot).error == "RuntimeError: a defect"
-    assert ex.answer_tables(snapshot).error == "RuntimeError: a defect"
-    with pytest.raises(ex.DescriptionUnavailableError, match="RuntimeError: a defect"):
-        ex.answer_describe_command(snapshot, "help")
-    assert ex.answer_tables(ex.build_snapshot(cmd2.Cmd(), 1)).error is None
+    snapshot = snapshot_api.failed_snapshot(1, "RuntimeError: a defect")
+    assert snapshot_api.answer_list_commands(snapshot).error == "RuntimeError: a defect"
+    assert snapshot_api.answer_tables(snapshot).error == "RuntimeError: a defect"
+    with pytest.raises(snapshot_api.DescriptionUnavailableError, match="RuntimeError: a defect"):
+        snapshot_api.answer_describe_command(snapshot, "help")
+    assert snapshot_api.answer_tables(snapshot_api.build_snapshot(cmd2.Cmd(), 1)).error is None
 
 
 def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:
     app = SpacedApp()
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     # Its name has both quotation marks and a space: the prompt splits every spelling of it.
     name, summary = "a' \"b", "Report which the prompt cannot take."
     for typed in (name, f'"{name}"', f"'{name}'"):
@@ -1371,7 +1396,7 @@ def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_ou
 
 def test_usage_and_help_name_each_subcommand_as_it_is_typed() -> None:
     app = SpacedApp()
-    snapshot = ex.build_snapshot(app, 1)
+    snapshot = snapshot_api.build_snapshot(app, 1)
     spaced = snapshot.descriptions['report "list all"']
     assert spaced.usage == 'Usage: report "list all" [-h]'
     assert spaced.help.startswith(spaced.usage)
@@ -1396,26 +1421,26 @@ def test_usage_and_help_name_each_subcommand_as_it_is_typed() -> None:
 
 
 def test_describing_takes_the_first_word_as_the_prompt_does_as_the_name_of_a_command() -> None:
-    snapshot = ex.build_snapshot(SpacedApp(), 1)
+    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
     # The prompt refuses each: a quoted word is not the name of a command, nor is the path of a subcommand.
     for typed in ('"report list" all', '"report" "list all"', "'report' show", '"report list all"'):
-        with pytest.raises(ex.UnknownCommandError, match="There is no command"):
-            ex.answer_describe_command(snapshot, typed)
+        with pytest.raises(snapshot_api.UnknownCommandError, match="There is no command"):
+            snapshot_api.answer_describe_command(snapshot, typed)
 
 
 def test_describing_a_suppressed_subcommand_is_an_error_as_for_a_hidden_command() -> None:
-    snapshot = ex.build_snapshot(SnapshotApp(), 3)
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 3)
     account = next(command for command in snapshot.commands if command.name == "account")
     assert set(account.subcommands) == {"list", "show"}
     for missing in ("account purge", "account wipe"):
-        with pytest.raises(ex.UnknownCommandError) as raised:
-            ex.answer_describe_command(snapshot, missing)
+        with pytest.raises(snapshot_api.UnknownCommandError) as raised:
+            snapshot_api.answer_describe_command(snapshot, missing)
         assert set(re.findall(r"\w+", str(raised.value).partition(" has: ")[2])) == {"list", "show"}
 
 
 def test_answer_tables() -> None:
-    snapshot = ex.build_snapshot(SnapshotApp(), 3)
-    answer = ex.answer_tables(snapshot)
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 3)
+    answer = snapshot_api.answer_tables(snapshot)
     assert (answer.generation, answer.shortcuts, answer.aliases, answer.macros) == (
         3,
         snapshot.shortcuts,
@@ -1432,26 +1457,30 @@ class ExtraCommands(cmd2.CommandSet):
 def test_commands_in_a_base_constructor_run_before_the_first_snapshot() -> None:
     class ExistingApp(cmd2.Cmd):
         def __init__(self) -> None:
-            super().__init__(allow_cli_args=False)
+            super().__init__(allow_cli_args=False, mcp_port=0)
             self.onecmd_plus_hooks("alias create usage help")
 
-    class App(ex.McpServerMixin, ExistingApp):
-        pass
-
-    app = App(mcp_port=None)
+    app = ExistingApp()
     assert app.aliases["usage"] == "help"
-    assert app.mcp_snapshot.generation == 0
+    assert app._mcp.mcp_snapshot.generation == 0
+    app._mcp.mcp_port = None  # Exercise snapshot publication without a listener.
     app.mcp_start()
-    assert app.mcp_snapshot.generation == 1
-    assert ex.Alias("usage", "help") in app.mcp_snapshot.aliases
+    assert app._mcp.mcp_snapshot.generation == 1
+    assert snapshot_api.Alias("usage", "help") in app._mcp.mcp_snapshot.aliases
 
 
-class RebuildApp(ex.McpServerMixin, cmd2.Cmd):
+def _snapshot_only(app: cmd2.Cmd, leave_out=()) -> None:
+    """Exercise publication without binding a port or requiring the optional SDK."""
+    app._mcp = server_api.McpServer(app, port=None, name="Test application", leave_out=leave_out)
+
+
+class RebuildApp(cmd2.Cmd):
     """Counts starts and stops, and has commands which change which commands there are."""
 
     def __init__(self, **kwargs: Any) -> None:
-        kwargs.setdefault("mcp_port", None)
         super().__init__(allow_cli_args=False, multiline_commands=["multi"], **kwargs)
+        if self._mcp is None:
+            _snapshot_only(self, kwargs.get("mcp_leave_out", ()))
         self.extra = ExtraCommands()
         self.starts = 0
         self.stops = 0
@@ -1483,19 +1512,19 @@ class RebuildApp(ex.McpServerMixin, cmd2.Cmd):
 
 def _listed(app: Any) -> set[str]:
     """The names of the commands the application's latest snapshot lists."""
-    return _names(app.mcp_snapshot)
+    return _names(app._mcp.mcp_snapshot)
 
 
 def test_rebuilt_when_a_command_registers_and_unregisters_a_command_set() -> None:
     app = RebuildApp()
     app.mcp_start()
-    first = app.mcp_snapshot.generation
+    first = app._mcp.mcp_snapshot.generation
     app.onecmd_plus_hooks("load")
     assert "extra" in _listed(app)
-    assert app.mcp_snapshot.generation == first + 1
+    assert app._mcp.mcp_snapshot.generation == first + 1
     app.onecmd_plus_hooks("unload")
     assert "extra" not in _listed(app)
-    assert app.mcp_snapshot.generation == first + 2
+    assert app._mcp.mcp_snapshot.generation == first + 2
 
 
 def test_a_script_publishes_once(tmp_path: Path) -> None:
@@ -1503,23 +1532,23 @@ def test_a_script_publishes_once(tmp_path: Path) -> None:
     script.write_text("# a comment\nload\n\nunload\n", encoding="utf-8")
     app = RebuildApp()
     app.mcp_start()
-    first = app.mcp_snapshot.generation
+    first = app._mcp.mcp_snapshot.generation
     app.onecmd_plus_hooks(f"run_script {su.quote(str(script))}")
-    assert app.mcp_snapshot.generation == first + 1
+    assert app._mcp.mcp_snapshot.generation == first + 1
     assert "extra" not in _listed(app)
-    assert app._mcp_depth == 0
+    assert app._mcp._mcp_depth == 0
 
 
 @pytest.mark.parametrize("line", ["", 'echo "no closing quote'])
 def test_a_blank_line_and_a_syntax_error_publish_once(line: str) -> None:
     app = RebuildApp()
     app.mcp_start()
-    first = app.mcp_snapshot.generation
+    first = app._mcp.mcp_snapshot.generation
     app.onecmd_plus_hooks(line)
-    assert (app.mcp_snapshot.generation, app._mcp_depth) == (first + 1, 0)
+    assert (app._mcp.mcp_snapshot.generation, app._mcp._mcp_depth) == (first + 1, 0)
 
 
-@pytest.mark.parametrize("registered", ["before the mixin is set up", "after"])
+@pytest.mark.parametrize("registered", ["during construction", "after"])
 def test_a_finalization_hook_which_raises_once_does_not_freeze_the_description(registered: str) -> None:
     calls = []
 
@@ -1530,16 +1559,17 @@ def test_a_finalization_hook_which_raises_once_does_not_freeze_the_description(r
         return data
 
     class RegistersEarly(cmd2.Cmd):
-        """Below the mixin in the bases, so its __init__ has finished before the mixin's has."""
+        """Register a hook before the server starts."""
 
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(**kwargs)
-            if registered == "before the mixin is set up":
+            if registered == "during construction":
                 self.register_cmdfinalization_hook(hook)
 
-    class HookApp(ex.McpServerMixin, RegistersEarly):
+    class HookApp(RegistersEarly):
         def __init__(self) -> None:
-            super().__init__(mcp_port=None, allow_cli_args=False)
+            super().__init__(allow_cli_args=False)
+            _snapshot_only(self)
             self.extra = ExtraCommands()
 
         def do_load(self, _: cmd2.Statement) -> None:
@@ -1550,7 +1580,7 @@ def test_a_finalization_hook_which_raises_once_does_not_freeze_the_description(r
         app.register_cmdfinalization_hook(hook)
     app.mcp_start()
     app.onecmd_plus_hooks("help")  # the hook raises; cmd2 reports it and carries on
-    assert app._mcp_depth == 0
+    assert app._mcp._mcp_depth == 0
     app.onecmd_plus_hooks("load")
     assert "extra" in _listed(app)
 
@@ -1558,10 +1588,10 @@ def test_a_finalization_hook_which_raises_once_does_not_freeze_the_description(r
 def test_a_command_which_raises_out_still_publishes() -> None:
     app = RebuildApp()
     app.mcp_start()
-    first = app.mcp_snapshot.generation
+    first = app._mcp.mcp_snapshot.generation
     with pytest.raises(RuntimeError, match="out of the command"):
         app.onecmd_plus_hooks("fail")
-    assert (app.mcp_snapshot.generation, app._mcp_depth) == (first + 1, 0)
+    assert (app._mcp.mcp_snapshot.generation, app._mcp._mcp_depth) == (first + 1, 0)
 
 
 def test_arguments_are_passed_through_unchanged() -> None:
@@ -1571,18 +1601,18 @@ def test_arguments_are_passed_through_unchanged() -> None:
     assert len(app.history) == before
 
 
-@pytest.mark.parametrize("moment", ["mcp_start", "the start of cmdloop", "pre_prompt", "the end of a command"])
+@pytest.mark.parametrize("moment", ["mcp_start", "the start of cmdloop", "the end of a command"])
 def test_every_rebuild_is_protected_from_ctrl_c(moment: str, monkeypatch: pytest.MonkeyPatch) -> None:
     app = RebuildApp(stdin=io.StringIO(""))  # cmd2 runs its _eof command at the end of the input, and quits
+    if moment == "the end of a command":
+        app.mcp_start()
     protected = []
-    build = app._mcp_build
-    monkeypatch.setattr(app, "_mcp_build", lambda: (protected.append(bool(app.sigint_protection)), build())[1])
+    build = app._mcp._mcp_build
+    monkeypatch.setattr(app._mcp, "_mcp_build", lambda: (protected.append(bool(app.sigint_protection)), build())[1])
     if moment == "mcp_start":
         app.mcp_start()
     elif moment == "the start of cmdloop":
         app.cmdloop()
-    elif moment == "pre_prompt":
-        app.pre_prompt()
     else:
         app.onecmd_plus_hooks("help")
     # cmdloop() builds the first description, then one more when _eof ends.
@@ -1593,71 +1623,75 @@ def test_every_rebuild_is_protected_from_ctrl_c(moment: str, monkeypatch: pytest
 @pytest.mark.usefixtures("signal_handlers_restored")
 def test_a_keyboard_interrupt_from_the_first_build_leaves_the_loop_and_still_stops(monkeypatch: pytest.MonkeyPatch) -> None:
     app = RebuildApp()
-    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=KeyboardInterrupt))
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         app.cmdloop()  # the first build is in _cmdloop(), after cmd2's cmdloop() has installed its handlers
-    assert (app.starts, app.stops, app._mcp_loops, app._mcp_starting) == (1, 1, 0, False)
+    assert (app.starts, app.stops, app._mcp._mcp_loops, app._mcp._mcp_starting) == (1, 1, 0, False)
 
 
 def test_a_build_which_fails_keeps_the_previous_snapshot_and_is_reported_once(monkeypatch, capsys) -> None:
     app = RebuildApp()
     app.mcp_start()
-    previous = app.mcp_snapshot
-    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    previous = app._mcp.mcp_snapshot
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     for _ in range(3):
         app.onecmd_plus_hooks("help")
-    assert app.mcp_snapshot.commands is previous.commands
-    assert app.mcp_snapshot.generation == previous.generation
-    assert app.mcp_snapshot.built_at == previous.built_at
+    assert app._mcp.mcp_snapshot.commands is previous.commands
+    assert app._mcp.mcp_snapshot.generation == previous.generation
+    assert app._mcp.mcp_snapshot.built_at == previous.built_at
     assert capsys.readouterr().err.count("a defect") == 1
 
 
 def test_a_build_failure_is_kept_until_a_build_succeeds_and_is_reported_again_if_it_returns(monkeypatch, capsys) -> None:
     app = RebuildApp()
     app.mcp_start()
-    good = app.mcp_snapshot
-    assert app.mcp_build_error is None
-    build = app._mcp_build
-    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    good = app._mcp.mcp_snapshot
+    assert app._mcp.mcp_build_error is None
+    build = app._mcp._mcp_build
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.onecmd_plus_hooks("help")
 
     def answers() -> tuple[Any, ...]:
-        snapshot = app.mcp_snapshot
-        return ex.answer_list_commands(snapshot), ex.answer_describe_command(snapshot, "help"), ex.answer_tables(snapshot)
+        snapshot = app._mcp.mcp_snapshot
+        return (
+            snapshot_api.answer_list_commands(snapshot),
+            snapshot_api.answer_describe_command(snapshot, "help"),
+            snapshot_api.answer_tables(snapshot),
+        )
 
     assert all(answer.stale_reason == "RuntimeError: a defect" for answer in answers())
-    assert app.mcp_snapshot.descriptions is good.descriptions
-    assert "a defect" in app.mcp_build_error  # and the mixin knows that it is stale
-    monkeypatch.setattr(app, "_mcp_build", build)
+    assert app._mcp.mcp_snapshot.descriptions is good.descriptions
+    assert "a defect" in app._mcp.mcp_build_error  # and the server knows that it is stale
+    monkeypatch.setattr(app._mcp, "_mcp_build", build)
     app.onecmd_plus_hooks("help")
-    assert app.mcp_build_error is None
+    assert app._mcp.mcp_build_error is None
     assert all(answer.stale_reason is None for answer in answers())
-    assert app.mcp_snapshot.generation == good.generation + 1
-    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    assert app._mcp.mcp_snapshot.generation == good.generation + 1
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.onecmd_plus_hooks("help")
     assert capsys.readouterr().err.count("a defect") == 2  # once for each time it began to fail
 
 
 def test_a_first_build_which_fails_publishes_an_empty_snapshot_with_the_error(monkeypatch) -> None:
     app = RebuildApp()
-    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.mcp_start()
-    assert app.mcp_snapshot.commands == ()
-    assert "a defect" in app.mcp_snapshot.error
+    assert app._mcp.mcp_snapshot.commands == ()
+    assert "a defect" in app._mcp.mcp_snapshot.error
 
 
 def test_a_changed_build_failure_is_served_until_the_first_success(monkeypatch) -> None:
     app = RebuildApp()
     errors = [ValueError("first"), RuntimeError("second"), RuntimeError("second")]
-    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=errors))
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=errors))
     app.mcp_start()
-    first = app.mcp_snapshot
+    first = app._mcp.mcp_snapshot
     app.onecmd_plus_hooks("help")
-    second = app.mcp_snapshot
+    second = app._mcp.mcp_snapshot
     assert second.generation == first.generation + 1
-    assert ex.answer_list_commands(second).error == app.mcp_build_error == "RuntimeError: second"
+    assert snapshot_api.answer_list_commands(second).error == app._mcp.mcp_build_error == "RuntimeError: second"
     app.onecmd_plus_hooks("help")
-    assert app.mcp_snapshot is second
+    assert app._mcp.mcp_snapshot is second
 
 
 def test_a_command_which_cannot_be_described_is_reported_once(capsys) -> None:
@@ -1674,7 +1708,7 @@ def test_a_command_which_cannot_be_described_is_reported_once(capsys) -> None:
     assert "1 of them could not be described: broken" in app.mcp_status()
 
 
-def test_the_mixin_leaves_out_the_commands_it_is_told_to() -> None:
+def test_the_server_leaves_out_the_commands_it_is_told_to() -> None:
     app = RebuildApp(mcp_leave_out=["shell"])
     app.mcp_start()
     app.onecmd_plus_hooks("load")
@@ -1689,9 +1723,16 @@ class PromptApp(RebuildApp):
         super().__init__(**kwargs)
         self.at_prompts: list[tuple[int, int, frozenset[str]]] = []  # depth, generation, names
 
-    def pre_prompt(self) -> None:
-        super().pre_prompt()
-        self.at_prompts.append((self._mcp_depth, self.mcp_snapshot.generation, frozenset(_listed(self))))
+    def _read_raw_input(self, *args, **kwargs):
+        before_read = kwargs.get("pre_run")
+        if before_read is not None:
+
+            def record_prompt():
+                before_read()
+                self.at_prompts.append((self._mcp._mcp_depth, self._mcp.mcp_snapshot.generation, frozenset(_listed(self))))
+
+            kwargs["pre_run"] = record_prompt
+        return super()._read_raw_input(*args, **kwargs)
 
 
 class LoopApp(PromptApp):
@@ -1706,12 +1747,12 @@ class LoopApp(PromptApp):
         try:
             return super().onecmd_plus_hooks(line, *args, **kwargs)
         finally:
-            if self._mcp_depth == 0:
-                self.at_ends.append((line, self.mcp_snapshot.generation, frozenset(_listed(self))))
+            if self._mcp._mcp_depth == 0:
+                self.at_ends.append((line, self._mcp.mcp_snapshot.generation, frozenset(_listed(self))))
 
     def do_outer(self, _: cmd2.Statement) -> None:
         """Enable gated, run a multiline command which needs a second line, and disable gated again."""
-        self.seen["outer began"] = (len(self.at_prompts), self.mcp_snapshot.generation)
+        self.seen["outer began"] = (len(self.at_prompts), self._mcp.mcp_snapshot.generation)
         self.enable_command("gated")
         self.onecmd_plus_hooks("multi one")
         self.disable_command("gated", "not now")
@@ -1720,7 +1761,7 @@ class LoopApp(PromptApp):
     def do_inner(self, _: cmd2.Statement) -> None:
         """Run a command loop inside this command."""
         self.cmdloop()
-        self.seen["inner loop returned"] = (self._mcp_loops, frozenset(_listed(self)))
+        self.seen["inner loop returned"] = (self._mcp._mcp_loops, frozenset(_listed(self)))
 
 
 class PreloopApp(LoopApp):
@@ -1778,32 +1819,6 @@ def signal_handlers_restored() -> Iterator[None]:
         signal.signal(signum, handler)
 
 
-def test_pre_prompt_publishes_at_the_top_level() -> None:
-    app = RebuildApp()
-    app.mcp_start()
-    before = app.mcp_snapshot.generation
-    assert app._mcp_depth == 0
-    app.pre_prompt()
-    assert app.mcp_snapshot.generation == before + 1
-
-
-def test_pre_prompt_publishes_nothing_while_a_command_is_in_progress() -> None:
-    class PromptsInside(PromptApp):
-        def do_prompt_inside(self, _: cmd2.Statement) -> None:
-            self.enable_command("gated")
-            self.pre_prompt()
-
-    app = PromptsInside()
-    app.mcp_start()
-    before = app.mcp_snapshot.generation
-    app.onecmd_plus_hooks("prompt_inside")
-    [(depth, generation, names)] = app.at_prompts
-    assert (depth, generation) == (1, before)
-    assert "gated" not in names
-    assert app.mcp_snapshot.generation == before + 1
-    assert "gated" in _listed(app)
-
-
 @needs_a_pipe_prompt
 def test_preloop_which_disables_a_command_is_seen_at_the_first_prompt() -> None:
     app = PreloopApp()
@@ -1825,27 +1840,18 @@ def test_pre_prompt_override_which_changes_commands_before_super() -> None:
     assert "help" in app.at_prompts[1][2]
 
 
-def test_pre_prompt_override_before_super_called_directly() -> None:
-    app = ChangesHelpBeforeSuper()
-    app.mcp_start()
-    app.pre_prompt()
-    app.pre_prompt()
-    assert "help" not in app.at_prompts[0][2]
-    assert "help" in app.at_prompts[1][2]
-
-
-def test_pre_prompt_override_which_changes_commands_after_super_is_too_late() -> None:
-    class ChangesHelpAfterSuper(RebuildApp):
+@needs_a_pipe_prompt
+def test_real_prompt_publishes_changes_made_after_super_returns() -> None:
+    class ChangesHelpAfterSuper(PromptApp):
         def pre_prompt(self) -> None:
             super().pre_prompt()
             self.disable_command("help", "not now")
 
     app = ChangesHelpAfterSuper()
-    app.mcp_start()
-    app.pre_prompt()
-    assert "help" in _listed(app)  # the rebuild came before the change
-    app.onecmd_plus_hooks("")
-    assert "help" not in _listed(app)
+    with piped(app) as pipe_input:
+        type_lines(pipe_input, "quit")
+        app.cmdloop()
+    assert "help" not in app.at_prompts[0][2]
 
 
 @needs_a_pipe_prompt
@@ -1887,10 +1893,10 @@ class ReadsRecorded(io.StringIO):
     def __init__(self, text: str) -> None:
         super().__init__(text)
         self.app: Any = None
-        self.at_reads: list[ex.Snapshot] = []
+        self.at_reads: list[snapshot_api.Snapshot] = []
 
     def readline(self, *args: Any) -> str:
-        self.at_reads.append(self.app.mcp_snapshot)
+        self.at_reads.append(self.app._mcp.mcp_snapshot)
         return super().readline(*args)
 
 
@@ -1899,12 +1905,12 @@ class StartsUp(PreloopApp):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.at_preloop_ends: list[ex.Snapshot] = []
+        self.at_preloop_ends: list[snapshot_api.Snapshot] = []
 
     def preloop(self) -> None:
         self.onecmd_plus_hooks("history")  # a command run while the application starts
         super().preloop()
-        self.at_preloop_ends.append(self.mcp_snapshot)
+        self.at_preloop_ends.append(self._mcp.mcp_snapshot)
 
 
 class LoopsInPreloop(RebuildApp):
@@ -1913,13 +1919,13 @@ class LoopsInPreloop(RebuildApp):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.preloops = 0
-        self.served_after_the_inner_loop: ex.Snapshot | None = None
+        self.served_after_the_inner_loop: snapshot_api.Snapshot | None = None
 
     def preloop(self) -> None:
         self.preloops += 1
         if self.preloops == 1:
             self.cmdloop()  # an inner loop, while the outer one starts
-            self.served_after_the_inner_loop = self.mcp_snapshot
+            self.served_after_the_inner_loop = self._mcp.mcp_snapshot
             self.disable_command("shell", "not now")
 
 
@@ -1930,7 +1936,7 @@ def test_a_loop_run_inside_preloop_does_not_end_the_start() -> None:
     assert during is not None
     assert (during.commands, during.error) == ((), "The description has not been built yet.")
     assert "shell" not in _listed(app)
-    assert (app.starts, app.stops, app._mcp_loops, app._mcp_starting) == (1, 1, 0, False)
+    assert (app.starts, app.stops, app._mcp._mcp_loops, app._mcp._mcp_starting) == (1, 1, 0, False)
 
 
 def test_nothing_is_described_until_preloop_has_returned_when_input_is_not_a_terminal() -> None:
@@ -1948,7 +1954,7 @@ def test_nothing_is_described_until_preloop_has_returned_when_input_is_not_a_ter
 def test_a_second_loop_serves_nothing_from_before_its_own_preloop() -> None:
     app = StartsUp(stdin=io.StringIO("quit\nquit\n"))
     app.cmdloop()
-    last = app.mcp_snapshot
+    last = app._mcp.mcp_snapshot
     assert last.error is None
     app.cmdloop()
     second = app.at_preloop_ends[1]
@@ -1959,27 +1965,27 @@ def test_a_second_loop_serves_nothing_from_before_its_own_preloop() -> None:
 def test_new_loop_clears_the_previous_loops_build_error(monkeypatch: pytest.MonkeyPatch) -> None:
     app = StartsUp(stdin=io.StringIO("quit\nquit\n"))
     with monkeypatch.context() as patch:
-        patch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("previous failure")))
+        patch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("previous failure")))
         app.cmdloop()
-    last = app.mcp_snapshot
+    last = app._mcp.mcp_snapshot
     assert last.error == "RuntimeError: previous failure"
     observed = []
-    monkeypatch.setattr(app, "preloop", lambda: observed.append((app.mcp_snapshot, app.mcp_build_error)))
+    monkeypatch.setattr(app, "preloop", lambda: observed.append((app._mcp.mcp_snapshot, app._mcp.mcp_build_error)))
     app.cmdloop()
     [(during, build_error)] = observed
     assert (during.error, build_error) == ("The description has not been built yet.", None)
     assert during.generation == last.generation + 1
-    assert app.mcp_snapshot.error is None
+    assert app._mcp.mcp_snapshot.error is None
 
 
 def test_a_second_loop_whose_first_build_fails_serves_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
     app = RebuildApp(stdin=io.StringIO("quit\n"))
     app.cmdloop()
-    monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.stdin = io.StringIO("quit\n")
     app.cmdloop()
-    assert app.mcp_snapshot.commands == ()
-    assert app.mcp_snapshot.error == "RuntimeError: a defect"  # not that the description has not been built yet
+    assert app._mcp.mcp_snapshot.commands == ()
+    assert app._mcp.mcp_snapshot.error == "RuntimeError: a defect"  # not that the description has not been built yet
 
 
 def test_preloop_which_disables_a_command_is_seen_when_input_is_not_a_terminal() -> None:
@@ -2001,7 +2007,7 @@ def test_an_exception_which_escapes_the_loop_still_stops_once() -> None:
     with pytest.raises(RuntimeError, match="in preloop"):
         app.cmdloop()
     assert (app.starts, app.stops) == (1, 1)
-    assert app._mcp_loops == 0
+    assert app._mcp._mcp_loops == 0
     app.mcp_stop()  # again: nothing is raised
     RebuildApp().mcp_stop()  # with no start: nothing is raised
 
@@ -2029,27 +2035,47 @@ def test_cmdloop_in_an_embedded_command_preserves_the_manually_started_server() 
     app = LoopApp(stdin=io.StringIO("load\nquit\n"))
     app.mcp_start()
     try:
-        previous = app.mcp_snapshot
+        previous = app._mcp.mcp_snapshot
         app.onecmd_plus_hooks("inner")
         assert app.seen["inner loop returned"] == (0, frozenset(_names(previous)))
         assert (app.starts, app.stops) == (1, 0)
-        assert app.mcp_snapshot.generation == previous.generation + 1
+        assert app._mcp.mcp_snapshot.generation == previous.generation + 1
         assert "extra" in _listed(app)
     finally:
         app.mcp_stop()
 
 
-def test_a_reader_always_sees_a_whole_snapshot() -> None:  # Review Focus 4
+def test_manually_started_listener_survives_a_top_level_cmdloop(sdk) -> None:
+    app = cmd2.Cmd(
+        mcp_port=0, mcp_leave_out="shell", allow_cli_args=False, stdin=io.StringIO("alias create usage help\nquit\n")
+    )
+    try:
+        app.mcp_start()
+        url = app.mcp_url
+        assert url is not None
+        app.cmdloop()
+        assert app.mcp_url == url
+        assert "shell" not in names_listed(ask(url, "list_commands")["structured"])
+        aliases = ask(url, "list_shortcuts_aliases_macros")["structured"]["aliases"]
+        assert {"name": "usage", "value": "help"} in aliases
+    finally:
+        app.mcp_stop()
+    stopped = app._mcp.mcp_snapshot
+    app.onecmd_plus_hooks("alias delete usage")
+    assert app._mcp.mcp_snapshot is stopped
+
+
+def test_a_reader_always_sees_a_whole_snapshot() -> None:
     app = RebuildApp()
     app.mcp_start()
-    loaded = {app.mcp_snapshot.generation: False}  # each generation, and whether it followed a load
+    loaded = {app._mcp.mcp_snapshot.generation: False}  # each generation, and whether it followed a load
     seen: set[tuple[int, bool]] = set()  # each generation the reader saw, and whether extra was listed
     done = threading.Event()
 
     def read() -> None:
         # The wait lets go of the GIL. A reader which never did would slow each build down many times over.
         while not done.wait(0.0005):
-            answer = ex.answer_list_commands(app.mcp_snapshot)
+            answer = snapshot_api.answer_list_commands(app._mcp.mcp_snapshot)
             names = {command.name for category in answer.categories for command in category.commands}
             seen.add((answer.generation, "extra" in names))
 
@@ -2061,7 +2087,7 @@ def test_a_reader_always_sees_a_whole_snapshot() -> None:  # Review Focus 4
             for _ in range(20):
                 for line in ("load", "unload"):
                     app.onecmd_plus_hooks(line)
-                    loaded[app.mcp_snapshot.generation] = line == "load"
+                    loaded[app._mcp.mcp_snapshot.generation] = line == "load"
         finally:
             done.set()
         reading.result()  # raises whatever the reader raised
@@ -2084,30 +2110,30 @@ def logging_state() -> dict[str, tuple[tuple[logging.Handler, ...], int, bool]]:
 def no_hold_on_the_logging_is_left() -> Iterator[None]:
     """After each test, no run holds the logging. A hold which was left is let go first, so the next test starts clean."""
     yield
-    left = ex._shared_logging.holds
+    left = server_api._shared_logging.holds
     for _ in range(left):
-        ex._shared_logging.release()
+        server_api._shared_logging.release()
     assert left == 0, f"the test left {left} hold(s) on the logging"
 
 
 def test_shared_logging_makes_its_changes_once_and_puts_them_back() -> None:
     before = logging_state()
-    ex._shared_logging.take()
+    server_api._shared_logging.take()
     during = logging_state()
-    for name in ex.LIBRARY_LOGGERS:
+    for name in server_api.LIBRARY_LOGGERS:
         assert during[name][2] is False  # propagate
         assert len(during[name][0]) == len(before[name][0]) + 1
         assert during[name][1] == before[name][1]  # the level is not touched
     assert during[""] == before[""]
-    ex._shared_logging.take()
+    server_api._shared_logging.take()
     assert logging_state() == during  # a second hold changes nothing more
-    ex._shared_logging.release()
+    server_api._shared_logging.release()
     assert logging_state() == during  # the first to let go puts nothing back
-    ex._shared_logging.release()
+    server_api._shared_logging.release()
     assert logging_state() == before
-    ex._shared_logging.release()  # redundant cleanup must leave the application's logging intact
+    server_api._shared_logging.release()  # redundant cleanup must leave the application's logging intact
     assert logging_state() == before
-    assert ex._shared_logging.holds == 0
+    assert server_api._shared_logging.holds == 0
 
 
 def test_shared_logging_keeps_records_from_the_root_and_from_the_handler_of_last_resort(capsys) -> None:
@@ -2115,18 +2141,18 @@ def test_shared_logging_keeps_records_from_the_root_and_from_the_handler_of_last
     handler = logging.Handler()
     handler.emit = root_saw.append
     logging.getLogger().addHandler(handler)
-    earlier = ex._shared_logging.records()
-    ex._shared_logging.take()
+    earlier = server_api._shared_logging.records()
+    server_api._shared_logging.take()
     try:
         logging.getLogger("uvicorn.error").error("from the server")
         logging.getLogger("mcp.server.lowlevel").warning("from the sdk")
         logging.getLogger("the.application").error("from the application")
     finally:
-        ex._shared_logging.release()
+        server_api._shared_logging.release()
         logging.getLogger().removeHandler(handler)
     assert [record.getMessage() for record in root_saw] == ["from the application"]
     # Only this test's records: one which another test left need not be one whose message can be formatted.
-    kept_here = [record for record in ex._shared_logging.records() if all(record is not old for old in earlier)]
+    kept_here = [record for record in server_api._shared_logging.records() if all(record is not old for old in earlier)]
     assert {"from the server", "from the sdk"} <= {record.getMessage() for record in kept_here}
     assert capsys.readouterr().err == ""
 
@@ -2138,10 +2164,10 @@ def test_shared_logging_leaves_the_applications_own_handlers_alone() -> None:
     logger = logging.getLogger("mcp.server.streamable_http_manager")
     logger.addHandler(own)
     try:
-        ex._shared_logging.take()
+        server_api._shared_logging.take()
         logger.warning("asked for")
         assert own in logger.handlers
-        ex._shared_logging.release()
+        server_api._shared_logging.release()
         assert own in logger.handlers
     finally:
         logger.removeHandler(own)
@@ -2153,7 +2179,7 @@ def test_root_logger_left_alone_when_it_has_no_handler() -> None:
     saved, root.handlers = root.handlers, []
     try:
         level = root.level
-        with ex._root_logger_left_alone():
+        with server_api._root_logger_left_alone():
             logging.basicConfig(level=logging.INFO)  # what MCPServer() does
         assert (root.handlers, root.level) == ([], level)
     finally:
@@ -2163,9 +2189,9 @@ def test_root_logger_left_alone_when_it_has_no_handler() -> None:
 def test_shared_logging_release_is_safe_from_two_threads() -> None:
     before = logging_state()
     for _ in range(200):
-        ex._shared_logging.take()
-        ex._shared_logging.take()
-        threads = [threading.Thread(target=ex._shared_logging.release) for _ in range(2)]
+        server_api._shared_logging.take()
+        server_api._shared_logging.take()
+        threads = [threading.Thread(target=server_api._shared_logging.release) for _ in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -2175,12 +2201,12 @@ def test_shared_logging_release_is_safe_from_two_threads() -> None:
 
 def test_shared_logging_records_are_copied_under_the_handlers_lock() -> None:
     """A server's thread appends a record while holding the handler's lock; the copy waits for it to finish."""
-    handler = ex._shared_logging._handler
+    handler = server_api._shared_logging._handler
     handler.acquire()
     held = True
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
-            copying = executor.submit(ex._shared_logging.records)
+            copying = executor.submit(server_api._shared_logging.records)
             with pytest.raises(TimeoutError):
                 copying.result(timeout=0.2)
             handler.release()
@@ -2192,7 +2218,7 @@ def test_shared_logging_records_are_copied_under_the_handlers_lock() -> None:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# The server itself. These tests need the MCP SDK: "uv run --group examples pytest ...".
+# The server itself. These tests need the MCP SDK: "uv run --extra mcp pytest ...".
 # ---------------------------------------------------------------------------------------------------------------------
 
 
@@ -2202,8 +2228,8 @@ def _require_sdk() -> None:
     mcp.server.mcpserver is new in version 2, and the example imports it, so it is what is asked for: "mcp" alone would
     let version 1 through, and the test would fail when the server started instead of being skipped.
     """
-    if os.environ.get("CMD2_EXAMPLE_TESTS_NEED_SDK"):
-        import mcp.server.mcpserver  # noqa: F401  (a failure here fails the test: the CI job of Task 10 sets the variable)
+    if os.environ.get("CMD2_MCP_TESTS_NEED_SDK"):
+        import mcp.server.mcpserver  # noqa: F401
         import uvicorn  # noqa: F401
 
         return
@@ -2222,10 +2248,10 @@ def test_the_sdk_check_wants_version_2_of_the_sdk(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setitem(sys.modules, "mcp", ModuleType("mcp"))
     monkeypatch.setitem(sys.modules, "uvicorn", ModuleType("uvicorn"))
     monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
-    monkeypatch.delenv("CMD2_EXAMPLE_TESTS_NEED_SDK", raising=False)
+    monkeypatch.delenv("CMD2_MCP_TESTS_NEED_SDK", raising=False)
     with pytest.raises(pytest.skip.Exception):
         _require_sdk()
-    monkeypatch.setenv("CMD2_EXAMPLE_TESTS_NEED_SDK", "1")
+    monkeypatch.setenv("CMD2_MCP_TESTS_NEED_SDK", "1")
     with pytest.raises(ImportError):
         _require_sdk()
 
@@ -2299,6 +2325,7 @@ def run_without_sdk(body: str) -> subprocess.CompletedProcess[str]:
         "sys.modules['uvicorn'] = None\n"
         "import importlib.util, json, logging\n"
         "import cmd2\n"
+        "from cmd2 import _mcp_server as server_api, _mcp_snapshot as snapshot_api\n"
         f"spec = importlib.util.spec_from_file_location('ex', {str(EXAMPLE)!r})\n"
         "ex = importlib.util.module_from_spec(spec)\n"
         "sys.modules['ex'] = ex\n"
@@ -2325,6 +2352,7 @@ def run_with_the_example(body: str, *args: str) -> subprocess.CompletedProcess[s
     preamble = (
         "import importlib.util, json, logging, signal, sys, threading\n"
         "import cmd2\n"
+        "from cmd2 import _mcp_server as server_api, _mcp_snapshot as snapshot_api\n"
         f"spec = importlib.util.spec_from_file_location('ex', {str(EXAMPLE)!r})\n"
         "ex = importlib.util.module_from_spec(spec)\n"
         "sys.modules['ex'] = ex\n"
@@ -2392,7 +2420,7 @@ class ProbeApp(LoopApp):
 
     def do_probe(self, _: cmd2.Statement) -> None:
         url = self.mcp_url
-        self.probes.append((self._mcp_run, url, ask(url, "list_commands")["structured"] if url else None))
+        self.probes.append((self._mcp._mcp_run, url, ask(url, "list_commands")["structured"] if url else None))
 
 
 def test_serves_three_read_only_tools(serving) -> None:
@@ -2405,11 +2433,11 @@ def test_serves_three_read_only_tools(serving) -> None:
 def test_tools_return_what_the_snapshot_holds(serving) -> None:
     listed = ask(serving.mcp_url, "list_commands")
     assert listed["is_error"] is False
-    assert listed["structured"] == as_json(ex.answer_list_commands(serving.mcp_snapshot))
+    assert listed["structured"] == as_json(snapshot_api.answer_list_commands(serving._mcp.mcp_snapshot))
     described = ask(serving.mcp_url, "describe_command", {"command": "help"})
-    assert described["structured"] == as_json(ex.answer_describe_command(serving.mcp_snapshot, "help"))
+    assert described["structured"] == as_json(snapshot_api.answer_describe_command(serving._mcp.mcp_snapshot, "help"))
     tables = ask(serving.mcp_url, "list_shortcuts_aliases_macros")
-    assert tables["structured"] == as_json(ex.answer_tables(serving.mcp_snapshot))
+    assert tables["structured"] == as_json(snapshot_api.answer_tables(serving._mcp.mcp_snapshot))
 
 
 def test_describe_command_preserves_a_nonfinite_default_over_mcp(sdk) -> None:
@@ -2458,7 +2486,9 @@ def test_surrogate_escaped_paths_serialize_over_mcp(sdk) -> None:
 
 
 def test_every_tool_says_when_there_is_no_description(serving) -> None:
-    serving.mcp_snapshot = ex.failed_snapshot(serving.mcp_snapshot.generation + 1, "RuntimeError: a defect")
+    serving._mcp.mcp_snapshot = snapshot_api.failed_snapshot(
+        serving._mcp.mcp_snapshot.generation + 1, "RuntimeError: a defect"
+    )
     assert ask(serving.mcp_url, "list_commands")["structured"]["error"] == "RuntimeError: a defect"
     described = ask(serving.mcp_url, "describe_command", {"command": "help"})
     assert described["is_error"] is True
@@ -2474,7 +2504,7 @@ def test_describing_an_unknown_command_is_a_tool_error_which_names_what_exists(s
 
 def test_stale_snapshot_warns_clients_about_changes_until_recovery(serving, monkeypatch) -> None:
     with monkeypatch.context() as patch:
-        patch.setattr(serving, "_mcp_build", mock.Mock(side_effect=[RuntimeError("first"), RuntimeError("second")]))
+        patch.setattr(serving._mcp, "_mcp_build", mock.Mock(side_effect=[RuntimeError("first"), RuntimeError("second")]))
         serving.onecmd_plus_hooks("load")
         assert ask(serving.mcp_url, "list_commands")["structured"]["stale_reason"] == "RuntimeError: first"
         serving.onecmd_plus_hooks("")
@@ -2515,7 +2545,7 @@ def test_stopping_ends_the_worker_frees_the_port_and_writes_nothing(sdk, capfd) 
     before = logging_state()
     app = RebuildApp(mcp_port=0)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     ask(app.mcp_url, "list_commands")
     app.mcp_stop()
     assert not run.worker.is_alive()
@@ -2548,12 +2578,12 @@ def test_an_inner_cmdloop_starts_no_second_server_and_leaves_the_first_serving(s
     (inside_run, inside_url, inside), (after_run, after_url, after) = app.probes
     assert inside is not None
     assert after is not None
-    assert inside_run is after_run is app._mcp_run
-    assert inside_url == after_url == app._mcp_run.url
+    assert inside_run is after_run is app._mcp._mcp_run
+    assert inside_url == after_url == app._mcp._mcp_run.url
 
 
 def test_a_second_application_on_the_same_port_warns_and_runs_without_a_server(serving, capsys) -> None:
-    port = serving._mcp_run.port
+    port = serving._mcp._mcp_run.port
     capsys.readouterr()
     second = RebuildApp(mcp_port=port)
     second.mcp_start()
@@ -2563,7 +2593,7 @@ def test_a_second_application_on_the_same_port_warns_and_runs_without_a_server(s
     assert str(port) in err
     assert ask(serving.mcp_url, "list_commands")["is_error"] is False
     status = second.mcp_status()
-    assert status[0] == f"No MCP server: {second._mcp_run.problem}"
+    assert status[0] == f"No MCP server: {second._mcp._mcp_run.problem}"
     assert f"port {port}: OSError" in status[0]
 
 
@@ -2571,7 +2601,7 @@ def test_a_replacement_binds_at_once_while_a_client_is_still_connected(sdk) -> N
     first = RebuildApp(mcp_port=0)
     first.mcp_start()
     assert first.mcp_url is not None, first.mcp_status()
-    port = first._mcp_run.port
+    port = first._mcp._mcp_run.port
     with socket.create_connection(("127.0.0.1", port), timeout=10):
         first.mcp_stop()
         second = RebuildApp(mcp_port=port)
@@ -2603,10 +2633,10 @@ def test_without_the_sdk_the_application_warns_and_carries_on(monkeypatch, capsy
     app = RebuildApp(mcp_port=0)
     app.mcp_start()
     assert app.mcp_url is None
-    assert app.mcp_snapshot.commands
+    assert app._mcp.mcp_snapshot.commands
     err = capsys.readouterr().err
     assert err.count("MCP server not started") == 1
-    assert "--group examples" in err
+    assert "pip install 'cmd2[mcp]'" in err
     assert app.mcp_status()[0].startswith("No MCP server")
     assert logging_state() == before
 
@@ -2620,7 +2650,7 @@ def test_a_start_which_fails_part_of_the_way_is_undone(step: str, sdk, capsys, m
     handler = signal.getsignal(signal.SIGINT)
     app = RebuildApp(mcp_port=0)
     if step == "_mcp_asgi_app()":
-        monkeypatch.setattr(app, "_mcp_asgi_app", mock.Mock(side_effect=part_way))
+        monkeypatch.setattr(app._mcp, "_mcp_asgi_app", mock.Mock(side_effect=part_way))
     elif step == "uvicorn.Server":
         monkeypatch.setattr(uvicorn, "Server", mock.Mock(side_effect=part_way))
     else:
@@ -2633,10 +2663,10 @@ def test_a_start_which_fails_part_of_the_way_is_undone(step: str, sdk, capsys, m
 
         monkeypatch.setattr(threading.Thread, "start", start_any_but_a_worker)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     assert run.port != 0  # the socket was bound before the step failed
     assert can_bind(run.port)
-    assert ex._shared_logging.holds == 0
+    assert server_api._shared_logging.holds == 0
     assert logging_state() == before
     err = capsys.readouterr().err
     assert err.count("MCP server not started") == 1
@@ -2652,16 +2682,16 @@ def test_a_start_which_fails_part_of_the_way_is_undone(step: str, sdk, capsys, m
 def test_ctrl_c_part_of_the_way_through_a_start_is_undone_by_the_loop(sdk, monkeypatch) -> None:
     before = logging_state()
     app = RebuildApp(mcp_port=0)
-    monkeypatch.setattr(app, "_mcp_asgi_app", mock.Mock(side_effect=KeyboardInterrupt))
-    releases = mock.Mock(wraps=ex._shared_logging.release)
-    monkeypatch.setattr(ex._shared_logging, "release", releases)
-    with pytest.raises(KeyboardInterrupt):
+    monkeypatch.setattr(app._mcp, "_mcp_asgi_app", mock.Mock(side_effect=KeyboardInterrupt))
+    releases = mock.Mock(wraps=server_api._shared_logging.release)
+    monkeypatch.setattr(server_api._shared_logging, "release", releases)
+    with mock.patch.object(app._mcp, "mcp_stop", wraps=app._mcp.mcp_stop) as stop, pytest.raises(KeyboardInterrupt):
         app.cmdloop()
-    assert app.stops == 2  # the start undid what it got done, and then the loop's stop found nothing left to do
+    assert stop.call_count == 2  # the start undid what it got done, and then the loop's stop found nothing left to do
     releases.assert_called_once()  # so the hold on the logging was let go of once
-    assert app._mcp_run.port != 0  # the socket was bound before the interrupt
-    assert can_bind(app._mcp_run.port)
-    assert ex._shared_logging.holds == 0
+    assert app._mcp._mcp_run.port != 0  # the socket was bound before the interrupt
+    assert can_bind(app._mcp._mcp_run.port)
+    assert server_api._shared_logging.holds == 0
     assert logging_state() == before
 
 
@@ -2693,22 +2723,22 @@ def test_nothing_is_published_at_a_continuation_prompt_as_a_client_sees_it(sdk) 
 
 
 def test_status_lines(serving, monkeypatch) -> None:
-    snapshot = serving.mcp_snapshot
+    snapshot = serving._mcp.mcp_snapshot
     categories = {command.category for command in snapshot.commands}
     status = serving.mcp_status()
-    assert status[0] == f"Serving http://127.0.0.1:{serving._mcp_run.port}/mcp"
+    assert status[0] == f"Serving http://127.0.0.1:{serving._mcp._mcp_run.port}/mcp"
     [description] = [line for line in status if line.startswith(f"Description {snapshot.generation}, built ")]
     assert re.fullmatch(rf"Description {snapshot.generation}, built \d\d:\d\d:\d\d: .*", description)
     assert description.endswith(f": {len(snapshot.commands)} commands in {len(categories)} categories")
-    build = serving._mcp_build
-    monkeypatch.setattr(serving, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    build = serving._mcp._mcp_build
+    monkeypatch.setattr(serving._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     serving.onecmd_plus_hooks("help")
     failed = serving.mcp_status()
     assert failed[0] == status[0]
     [stale] = [line for line in failed if line.startswith("The description is out of date")]
     assert "a defect" in stale
     assert description in failed  # the generation shown is unchanged
-    monkeypatch.setattr(serving, "_mcp_build", build)
+    monkeypatch.setattr(serving._mcp, "_mcp_build", build)
     serving.onecmd_plus_hooks("help")
     assert not any(line.startswith("The description is out of date") for line in serving.mcp_status())
     serving.mcp_stop()
@@ -2716,15 +2746,15 @@ def test_status_lines(serving, monkeypatch) -> None:
 
 
 def test_a_start_while_serving_makes_no_new_run_binds_nothing_and_warns_of_nothing(serving, capfd, monkeypatch) -> None:
-    run = serving._mcp_run
+    run = serving._mcp._mcp_run
     capfd.readouterr()
     binds = mock.Mock(wraps=socket.create_server)
     monkeypatch.setattr(socket, "create_server", binds)
     serving.mcp_start()
-    assert serving._mcp_run is run
+    assert serving._mcp._mcp_run is run
     assert serving.mcp_url == run.url
     binds.assert_not_called()
-    assert ex._shared_logging.holds == 1
+    assert server_api._shared_logging.holds == 1
     assert capfd.readouterr() == ("", "")
 
 
@@ -2732,20 +2762,24 @@ def test_ctrl_c_part_of_the_way_through_a_direct_start_is_undone_by_the_start(sd
     before = logging_state()
     app = RebuildApp(mcp_port=0)
     try:
-        with mock.patch.object(app, "_mcp_asgi_app", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        with (
+            mock.patch.object(app._mcp, "mcp_stop", wraps=app._mcp.mcp_stop) as stop,
+            mock.patch.object(app._mcp, "_mcp_asgi_app", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
             app.mcp_start()  # called directly, so no cmdloop() is there to undo what it got done
-        interrupted = app._mcp_run
-        assert app.stops == 1  # the start's own
+        interrupted = app._mcp._mcp_run
+        stop.assert_called_once()
         assert interrupted.port != 0  # it had bound its socket and taken a hold on the logging
         assert interrupted.stop_requested
         assert can_bind(interrupted.port)
-        assert ex._shared_logging.holds == 0
+        assert server_api._shared_logging.holds == 0
         assert logging_state() == before
         assert app.mcp_status()[0] == "No MCP server: it was stopped"
         app.mcp_start()
         assert app.mcp_url is not None, app.mcp_status()
-        assert app._mcp_run is not interrupted
-        assert ex._shared_logging.holds == 1  # the new run's alone
+        assert app._mcp._mcp_run is not interrupted
+        assert server_api._shared_logging.holds == 1  # the new run's alone
     finally:
         app.mcp_stop()  # whichever run is the last, even when an assertion above failed
     assert logging_state() == before
@@ -2771,7 +2805,7 @@ def test_status_says_a_run_ended_by_itself_once_its_worker_has_recorded_how(sdk)
     entered, release = threading.Event(), threading.Event()
     app = RebuildApp(mcp_port=0)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     try:
         hold_the_worker_as_it_lets_go_of_the_logging(run, entered, release)
         assert app.mcp_status()[0] == f"Serving {run.url}"
@@ -2791,10 +2825,11 @@ def test_status_says_a_run_ended_by_itself_once_its_worker_has_recorded_how(sdk)
 
 
 def test_status_prefers_a_problem_then_a_failure_then_a_stop_then_how_the_worker_ended() -> None:
-    assert RebuildApp(mcp_port=None).mcp_status()[0] == "No MCP server: --no-mcp was given"
+    assert RebuildApp(mcp_port=None).mcp_status()[0] == "No MCP server: no port was configured"
     app = RebuildApp(mcp_port=0)
     assert app.mcp_status()[0] == "No MCP server: it has not been started"
-    run = app._mcp_run = ex._Run(0)  # a run with no worker, whose fields are set here as its threads would set them
+    # Set the fields as the worker would set them when it exits.
+    run = app._mcp._mcp_run = server_api._Run(0)
     assert app.mcp_status()[0] == "No MCP server: it has not been started"  # nothing recorded: not "ended by itself"
     run.outcome = "stopped"
     assert app.mcp_status()[0] == "No MCP server: it ended by itself (stopped)"
@@ -2808,7 +2843,7 @@ def test_status_prefers_a_problem_then_a_failure_then_a_stop_then_how_the_worker
 
 def test_a_stop_which_ctrl_c_cut_short_is_finished_by_the_next_stop() -> None:
     app = RebuildApp(mcp_port=0)
-    run = app._mcp_run = ex._Run(0)  # a run whose fields are set here as a start would set them
+    run = app._mcp._mcp_run = server_api._Run(0)  # a run whose fields are set here as a start would set them
     told = threading.Event()
 
     class Server:
@@ -2835,7 +2870,7 @@ def test_a_stop_which_ctrl_c_cut_short_is_finished_by_the_next_stop() -> None:
     run.sock = socket.socket()
     run.take_logging()
     # The real worker's target, which records how it ended and lets go of the logging as its last act.
-    run.worker = threading.Thread(target=ex.McpServerMixin._mcp_serve, args=(run,), name="mcp-server-test", daemon=True)
+    run.worker = threading.Thread(target=server_api.McpServer._mcp_serve, args=(run,), name="mcp-server-test", daemon=True)
     run.worker.start()
     try:
         with pytest.raises(KeyboardInterrupt):
@@ -2855,7 +2890,7 @@ def test_a_stop_which_ctrl_c_cut_short_is_finished_by_the_next_stop() -> None:
 
 def test_a_wait_which_ctrl_c_cut_short_leaves_the_logging_to_a_worker_which_runs_on() -> None:
     app = RebuildApp(mcp_port=0)
-    run = app._mcp_run = ex._Run(0)  # a run whose fields are set here as a start would set them
+    run = app._mcp._mcp_run = server_api._Run(0)  # a run whose fields are set here as a start would set them
     resume = threading.Event()
 
     class Server:
@@ -2869,9 +2904,9 @@ def test_a_wait_which_ctrl_c_cut_short_leaves_the_logging_to_a_worker_which_runs
 
     run.server = Server()
     run.sock = socket.socket()
-    holds = ex._shared_logging.holds
+    holds = server_api._shared_logging.holds
     run.take_logging()
-    worker = threading.Thread(target=ex.McpServerMixin._mcp_serve, args=(run,), name="mcp-server-test", daemon=True)
+    worker = threading.Thread(target=server_api.McpServer._mcp_serve, args=(run,), name="mcp-server-test", daemon=True)
     worker.start()
     run.worker = worker
 
@@ -2887,22 +2922,23 @@ def test_a_wait_which_ctrl_c_cut_short_leaves_the_logging_to_a_worker_which_runs
             app.mcp_stop()
         assert run.abandoned is True  # given up on: it had recorded no outcome
         assert run._holds_logging is True  # still the worker's to let go of, as its last act
-        assert ex._shared_logging.holds == holds + 1
+        assert server_api._shared_logging.holds == holds + 1
         assert app.mcp_status()[1] == f"The worker of run {run.number} was cancelled, and has not ended yet"
     finally:
         resume.set()
         threading.Thread.join(worker, 30)
         run.sock.close()
     assert run.outcome == "cancelled"
-    assert (run._holds_logging, ex._shared_logging.holds) == (False, holds)
+    assert (run._holds_logging, server_api._shared_logging.holds) == (False, holds)
 
 
 def test_a_release_of_the_logging_which_ctrl_c_interrupts_is_finished_all_the_same(monkeypatch: pytest.MonkeyPatch) -> None:
     app = RebuildApp(mcp_port=0)
-    run = app._mcp_run = ex._Run(0)  # a start which failed before it had a worker: the main thread lets go of the logging
-    holds = ex._shared_logging.holds
+    # Startup failed before a worker started, so the main thread must release the logging.
+    run = app._mcp._mcp_run = server_api._Run(0)
+    holds = server_api._shared_logging.holds
     run.take_logging()
-    release = ex._shared_logging.release
+    release = server_api._shared_logging.release
     interrupted: list[bool] = []
 
     def interrupt_then_release() -> None:
@@ -2911,16 +2947,16 @@ def test_a_release_of_the_logging_which_ctrl_c_interrupts_is_finished_all_the_sa
             signal.raise_signal(signal.SIGINT)  # Ctrl-C, just as the run lets go of its hold
         release()
 
-    monkeypatch.setattr(ex._shared_logging, "release", interrupt_then_release)
+    monkeypatch.setattr(server_api._shared_logging, "release", interrupt_then_release)
     handler = signal.signal(signal.SIGINT, signal.default_int_handler)  # Python's own, whatever the test runner installed
     try:
         with pytest.raises(KeyboardInterrupt):
             app.mcp_stop()
         app.mcp_stop()  # the stop was cut short, so this one finishes it
-        left = (run._holds_logging, ex._shared_logging.holds)  # read before the clean-up below can change it
+        left = (run._holds_logging, server_api._shared_logging.holds)  # read before the clean-up below can change it
     finally:
         signal.signal(signal.SIGINT, handler)
-        while ex._shared_logging.holds > holds:
+        while server_api._shared_logging.holds > holds:
             release()  # so that no later test finds the logging changed
     assert interrupted == [True]
     assert left == (False, holds)
@@ -2930,13 +2966,13 @@ def test_a_release_of_the_logging_which_ctrl_c_interrupts_is_finished_all_the_sa
 def test_status_shows_a_library_record_whose_arguments_do_not_fit_its_format() -> None:
     app = RebuildApp()
     malformed = logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 0, "%s and %s", ("only one",), None)
-    handler = ex._shared_logging._handler
+    handler = server_api._shared_logging._handler
     try:
-        ex._shared_logging.take()
+        server_api._shared_logging.take()
         try:
             logging.getLogger("uvicorn.error").handle(malformed)
         finally:
-            ex._shared_logging.release()
+            server_api._shared_logging.release()
         status = app.mcp_status()
     finally:
         # The kept records are the whole process's: take this one out again, so that no later test meets it.
@@ -2950,7 +2986,14 @@ def test_status_shows_a_library_record_whose_arguments_do_not_fit_its_format() -
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-class FailsAtOnce(RebuildApp):
+def _with_server(server_class: type[server_api.McpServer]) -> RebuildApp:
+    """Use a transport with controlled startup or shutdown in an otherwise ordinary cmd2 application."""
+    app = RebuildApp(mcp_port=0)
+    app._mcp = server_class(app=app, port=0, name="test server", leave_out=())
+    return app
+
+
+class FailsAtOnce(server_api.McpServer):
     """Its server fails its startup, so uvicorn ends with SystemExit and never takes the socket."""
 
     def _mcp_asgi_app(self) -> Any:
@@ -2964,7 +3007,7 @@ class FailsAtOnce(RebuildApp):
         return Starlette(lifespan=lifespan)
 
 
-class StartsTooSlowly(RebuildApp):
+class StartsTooSlowly(server_api.McpServer):
     """Its server's startup is held until the test lets it go, past both of the main thread's waits."""
 
     MCP_START_TIMEOUT = 0.3
@@ -3006,13 +3049,13 @@ def no_thread_exceptions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.fixture
 def given_up_on(sdk: None) -> Iterator[Any]:
     """A StartsTooSlowly whose start was given up on, with its worker still held."""
-    app = StartsTooSlowly(mcp_port=0)
+    app = _with_server(StartsTooSlowly)
     app.mcp_start()
-    worker = app._mcp_run.worker
+    worker = app._mcp._mcp_run.worker
     try:
         yield app
     finally:
-        app.hold.set()
+        app._mcp.hold.set()
         worker.join(timeout=30)
         assert not worker.is_alive()
 
@@ -3045,19 +3088,19 @@ def recorded_at_the_root(level: int) -> Iterator[list[logging.LogRecord]]:
 
 def from_the_libraries(records: list[logging.LogRecord]) -> list[str]:
     """The names of the loggers which logged those of the records that came from a library the server uses."""
-    return [record.name for record in records if record.name.partition(".")[0] in ex.LIBRARY_LOGGERS]
+    return [record.name for record in records if record.name.partition(".")[0] in server_api.LIBRARY_LOGGERS]
 
 
 def propagating() -> list[str]:
     """The library loggers whose propagate is on."""
-    return [name for name in ex.LIBRARY_LOGGERS if logging.getLogger(name).propagate]
+    return [name for name in server_api.LIBRARY_LOGGERS if logging.getLogger(name).propagate]
 
 
 def test_a_server_which_fails_at_once(sdk, capfd, no_thread_exceptions) -> None:
     before = logging_state()
-    app = FailsAtOnce(mcp_port=0)
+    app = _with_server(FailsAtOnce)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     assert run.port != 0  # the socket was bound, so can_bind() below is not vacuous
     assert not run.worker.is_alive()
     assert (run.outcome, run.abandoned) == ("failed", False)
@@ -3072,9 +3115,9 @@ def test_a_server_which_fails_at_once(sdk, capfd, no_thread_exceptions) -> None:
 
 def test_a_server_which_starts_too_slowly_is_given_up_on(sdk, capfd, no_thread_exceptions) -> None:
     before = logging_state()
-    app = StartsTooSlowly(mcp_port=0)
+    app = _with_server(StartsTooSlowly)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     try:
         assert run.worker.is_alive()
         assert (run.stop_requested, run.abandoned, run.outcome) == (True, True, None)
@@ -3089,19 +3132,19 @@ def test_a_server_which_starts_too_slowly_is_given_up_on(sdk, capfd, no_thread_e
         assert propagating() == []
         assert capfd.readouterr() == ("", f"{run.problem}\n")
     finally:
-        app.hold.set()
+        app._mcp.hold.set()
         run.worker.join(timeout=30)
         assert not run.worker.is_alive()
 
 
 def test_the_worker_which_was_given_up_on_ends_quietly_when_released(sdk, capfd, no_thread_exceptions) -> None:
     before = logging_state()
-    app = StartsTooSlowly(mcp_port=0)
+    app = _with_server(StartsTooSlowly)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     try:
         capfd.readouterr()  # the warning, which the test above looks at
-        app.hold.set()
+        app._mcp.hold.set()
         run.worker.join(timeout=30)
         assert not run.worker.is_alive()
         assert run.outcome == "cancelled"
@@ -3113,7 +3156,7 @@ def test_the_worker_which_was_given_up_on_ends_quietly_when_released(sdk, capfd,
         assert f"The worker of run {run.number} was cancelled, and has ended (cancelled: {run.detail})" in status
         assert logging_state() == before
     finally:
-        app.hold.set()
+        app._mcp.hold.set()
         run.worker.join(timeout=30)
         assert not run.worker.is_alive()
 
@@ -3121,9 +3164,9 @@ def test_the_worker_which_was_given_up_on_ends_quietly_when_released(sdk, capfd,
 def test_two_runs_alive_at_once_first_ends_first(sdk, no_thread_exceptions) -> None:
     with recorded_at_the_root(logging.DEBUG) as root_saw:
         before = logging_state()
-        first = StartsTooSlowly(mcp_port=0)
+        first = _with_server(StartsTooSlowly)
         first.mcp_start()
-        held = first._mcp_run.worker
+        held = first._mcp._mcp_run.worker
         try:
             assert held.is_alive()
             assert propagating() == []  # the held worker still holds the logging
@@ -3131,16 +3174,16 @@ def test_two_runs_alive_at_once_first_ends_first(sdk, no_thread_exceptions) -> N
             second.mcp_start()
             try:
                 assert ask(second.mcp_url, "list_commands")["is_error"] is False
-                first.hold.set()
+                first._mcp.hold.set()
                 held.join(timeout=30)
                 assert not held.is_alive()
-                assert first._mcp_run.outcome == "cancelled"
+                assert first._mcp._mcp_run.outcome == "cancelled"
                 assert propagating() == []  # the second still holds it
                 assert ask(second.mcp_url, "list_commands")["is_error"] is False
             finally:
                 second.mcp_stop()
         finally:
-            first.hold.set()
+            first._mcp.hold.set()
             held.join(timeout=30)
             assert not held.is_alive()
         assert from_the_libraries(root_saw) == []
@@ -3150,9 +3193,9 @@ def test_two_runs_alive_at_once_first_ends_first(sdk, no_thread_exceptions) -> N
 def test_two_runs_alive_at_once_second_ends_first(sdk, no_thread_exceptions) -> None:
     with recorded_at_the_root(logging.DEBUG) as root_saw:
         before = logging_state()
-        first = StartsTooSlowly(mcp_port=0)
+        first = _with_server(StartsTooSlowly)
         first.mcp_start()
-        held = first._mcp_run.worker
+        held = first._mcp._mcp_run.worker
         try:
             second = RebuildApp(mcp_port=0)
             second.mcp_start()
@@ -3160,14 +3203,14 @@ def test_two_runs_alive_at_once_second_ends_first(sdk, no_thread_exceptions) -> 
                 assert ask(second.mcp_url, "list_commands")["is_error"] is False
             finally:
                 second.mcp_stop()
-            assert second._mcp_run.outcome == "stopped"
+            assert second._mcp._mcp_run.outcome == "stopped"
             assert held.is_alive()
             assert propagating() == []  # the first worker can still log, so it still holds the logging
-            first.hold.set()
+            first._mcp.hold.set()
             held.join(timeout=30)
-            assert first._mcp_run.outcome == "cancelled"
+            assert first._mcp._mcp_run.outcome == "cancelled"
         finally:
-            first.hold.set()
+            first._mcp.hold.set()
             held.join(timeout=30)
             assert not held.is_alive()
         assert from_the_libraries(root_saw) == []
@@ -3175,21 +3218,21 @@ def test_two_runs_alive_at_once_second_ends_first(sdk, no_thread_exceptions) -> 
 
 
 def test_status_of_one_run_is_not_changed_by_another_runs_error(no_thread_exceptions, given_up_on) -> None:
-    first = given_up_on._mcp_run
+    first = given_up_on._mcp._mcp_run
     second = RebuildApp(mcp_port=0)
     second.mcp_start()
     try:
         assert ask(second.mcp_url, "list_commands")["is_error"] is False
-        given_up_on.hold.set()
+        given_up_on._mcp.hold.set()
         first.worker.join(timeout=30)
         assert first.outcome == "cancelled"
         status = second.mcp_status()
-        assert status[0] == f"Serving {second._mcp_run.url}"
+        assert status[0] == f"Serving {second._mcp._mcp_run.url}"
         heading = status.index("Recent log records from every MCP server this process has run:")
         from_first = [index for index, line in enumerate(status) if f" mcp-server-{first.number} ERROR: " in line]
         assert from_first  # the error which the released worker logged: nothing has been logged since
         assert min(from_first) > heading
-        assert (second._mcp_run.problem, second._mcp_run.detail, second._mcp_run.outcome) == (None, None, None)
+        assert (second._mcp._mcp_run.problem, second._mcp._mcp_run.detail, second._mcp._mcp_run.outcome) == (None, None, None)
         assert ask(second.mcp_url, "list_commands")["is_error"] is False
     finally:
         second.mcp_stop()
@@ -3204,14 +3247,14 @@ def test_no_other_library_logs_at_info_or_above(sdk, no_thread_exceptions) -> No
             assert ask(app.mcp_url, "describe_command", {"command": "nonesuch"})["is_error"] is True
         finally:
             app.mcp_stop()
-        FailsAtOnce(mcp_port=0).mcp_start()
-        slow = StartsTooSlowly(mcp_port=0)
+        _with_server(FailsAtOnce).mcp_start()
+        slow = _with_server(StartsTooSlowly)
         slow.mcp_start()
-        held = slow._mcp_run.worker
+        held = slow._mcp._mcp_run.worker
         try:
             assert held.is_alive()
         finally:
-            slow.hold.set()  # what a worker logs when it resumes after it was given up on is looked at too
+            slow._mcp.hold.set()  # what a worker logs when it resumes after it was given up on is looked at too
             held.join(timeout=30)
             assert not held.is_alive()
     assert [(record.name, record.levelname, record.getMessage()) for record in root_saw] == []
@@ -3242,9 +3285,10 @@ def test_logging_is_as_it_was(state: str, ending: str, sdk, capfd, no_thread_exc
     own_message = ""
     try:
         before = logging_state()
-        app = {"stopped": RebuildApp, "failed at once": FailsAtOnce, "started too slowly": StartsTooSlowly}[ending](mcp_port=0)
+        server_class = {"stopped": server_api.McpServer, "failed at once": FailsAtOnce, "started too slowly": StartsTooSlowly}
+        app = _with_server(server_class[ending])
         app.mcp_start()
-        run = app._mcp_run
+        run = app._mcp._mcp_run
         try:
             assert (app.mcp_url is not None) == (ending == "stopped"), app.mcp_status()
             if state == "root with no handler":
@@ -3262,8 +3306,8 @@ def test_logging_is_as_it_was(state: str, ending: str, sdk, capfd, no_thread_exc
                 own_message = "the.application: its own message\n"
         finally:
             app.mcp_stop()
-            if isinstance(app, StartsTooSlowly):
-                app.hold.set()
+            if isinstance(app._mcp, StartsTooSlowly):
+                app._mcp.hold.set()
                 run.worker.join(timeout=30)
                 assert not run.worker.is_alive()
         if state == "handlers the application attached":
@@ -3273,7 +3317,9 @@ def test_logging_is_as_it_was(state: str, ending: str, sdk, capfd, no_thread_exc
                 # The application's handler received each of those records, as the server's own handler did.
                 manager = attached["mcp.server.streamable_http_manager"].records
                 kept = [
-                    record for record in ex._shared_logging.records() if record.name == "mcp.server.streamable_http_manager"
+                    record
+                    for record in server_api._shared_logging.records()
+                    if record.name == "mcp.server.streamable_http_manager"
                 ]
                 assert manager
                 assert kept[-len(manager) :] == manager
@@ -3301,7 +3347,7 @@ import asyncio, contextlib, io, socket
 hold = threading.Event()
 
 
-class App(ex.McpServerMixin, cmd2.Cmd):
+class HeldServer(server_api.McpServer):
     MCP_START_TIMEOUT = 0.3
     MCP_STOP_TIMEOUT = 0.3
 
@@ -3317,6 +3363,12 @@ class App(ex.McpServerMixin, cmd2.Cmd):
 
         app.router.lifespan_context = lifespan
         return app
+
+
+def make_app(**kwargs):
+    app = cmd2.Cmd(mcp_port=0, allow_cli_args=False, **kwargs)
+    app._mcp = HeldServer(app, port=0, name="interrupt test", leave_out=())
+    return app
 
 
 def logging_state():
@@ -3350,7 +3402,7 @@ def start_then_interrupt(thread):
 
 
 threading.Thread.start = start_then_interrupt
-app = App(mcp_port=0, allow_cli_args=False, stdin=io.StringIO("quit\\n"))
+app = make_app(stdin=io.StringIO("quit\\n"))
 try:
     getattr(app, sys.argv[1])()
 except KeyboardInterrupt:
@@ -3359,7 +3411,7 @@ else:
     interrupted = False
 finally:
     threading.Thread.start = start
-run = app._mcp_run
+run = app._mcp._mcp_run
 found = {
     "interrupted": interrupted,
     "handler restored": signal.getsignal(signal.SIGINT) is handler,
@@ -3368,8 +3420,8 @@ found = {
     "alive": launched[0].is_alive() if launched else None,
     "port bound": run.port != 0,
     "can bind": can_bind(run.port),
-    "holds": ex._shared_logging.holds,
-    "propagating": [name for name in ex.LIBRARY_LOGGERS if logging.getLogger(name).propagate],
+    "holds": server_api._shared_logging.holds,
+    "propagating": [name for name in server_api.LIBRARY_LOGGERS if logging.getLogger(name).propagate],
     "stop requested, abandoned, outcome": [run.stop_requested, run.abandoned, run.outcome],
 }
 hold.set()
@@ -3383,7 +3435,7 @@ print(json.dumps(found))
 
 # Ctrl-C just after the start has taken the logging, or bound its socket: sys.argv[1] says which.
 INTERRUPTED_AS_IT_TAKES = """
-take, create_server = ex._shared_logging.take, socket.create_server
+take, create_server = server_api._shared_logging.take, socket.create_server
 
 
 def take_then_interrupt():
@@ -3398,10 +3450,10 @@ def bind_then_interrupt(*args, **kwargs):
 
 
 if sys.argv[1] == "taking the logging":
-    ex._shared_logging.take = take_then_interrupt
+    server_api._shared_logging.take = take_then_interrupt
 else:
     socket.create_server = bind_then_interrupt
-app = App(mcp_port=0, allow_cli_args=False)
+app = make_app()
 try:
     app.mcp_start()
 except KeyboardInterrupt:
@@ -3409,12 +3461,12 @@ except KeyboardInterrupt:
 else:
     interrupted = False
 finally:
-    ex._shared_logging.take, socket.create_server = take, create_server
-run = app._mcp_run
+    server_api._shared_logging.take, socket.create_server = take, create_server
+run = app._mcp._mcp_run
 found = {
     "interrupted": interrupted,
     "handler restored": signal.getsignal(signal.SIGINT) is handler,
-    "holds": ex._shared_logging.holds,
+    "holds": server_api._shared_logging.holds,
     "logging as it was": logging_state() == before,
     "socket": None if run.sock is None else run.sock.fileno(),
     "can bind": can_bind(run.port) if run.port != 0 else None,
@@ -3466,7 +3518,7 @@ def test_ctrl_c_as_a_start_takes_what_it_owns_is_delivered_once_the_run_has_reco
     }
 
 
-class HoldsItsFirstShutdown(RebuildApp):
+class HoldsItsFirstShutdown(server_api.McpServer):
     """The lifespan shutdown of its first server, which uvicorn begins once it has closed the listener, is held.
 
     It is held until the test sets release. Every later server of the application shuts down as usual.
@@ -3498,15 +3550,15 @@ class HoldsItsFirstShutdown(RebuildApp):
 
 def test_abandonment_wins_and_a_restart_serves_on_the_same_port_while_the_old_worker_ends(sdk, no_thread_exceptions) -> None:
     before = logging_state()
-    app = HoldsItsFirstShutdown(mcp_port=0)
+    app = _with_server(HoldsItsFirstShutdown)
     app.mcp_start()
-    first = app._mcp_run
+    first = app._mcp._mcp_run
     try:
         assert app.mcp_url is not None, app.mcp_status()
-        app.MCP_STOP_TIMEOUT = 0.3  # for this stop alone, whose wait is meant to end while the worker is held
+        app._mcp.MCP_STOP_TIMEOUT = 0.3  # for this stop alone, whose wait is meant to end while the worker is held
         app.mcp_stop()  # its wait ends while the shutdown is held, before the worker can record how it ended
-        app.MCP_STOP_TIMEOUT = ex.McpServerMixin.MCP_STOP_TIMEOUT  # the second run's stop is meant to complete
-        assert app.shutting_down.wait(30)  # uvicorn has closed the listener
+        app._mcp.MCP_STOP_TIMEOUT = server_api.McpServer.MCP_STOP_TIMEOUT  # the second run's stop is meant to complete
+        assert app._mcp.shutting_down.wait(30)  # uvicorn has closed the listener
         assert first.worker.is_alive()
         assert first.server.started  # uvicorn still says it started
         assert (first.stop_requested, first.abandoned, first.outcome) == (True, True, None)
@@ -3514,26 +3566,26 @@ def test_abandonment_wins_and_a_restart_serves_on_the_same_port_while_the_old_wo
         status = app.mcp_status()
         assert status[0] == "No MCP server: it was stopped"
         assert f"The worker of run {first.number} was cancelled, and has not ended yet" in status
-        app.mcp_port = first.port
+        app._mcp.mcp_port = first.port
         app.mcp_start()
-        second = app._mcp_run
+        second = app._mcp._mcp_run
         assert second is not first
         assert app.mcp_url == f"http://127.0.0.1:{first.port}/mcp", app.mcp_status()
         assert ask(app.mcp_url, "list_commands")["is_error"] is False  # while the old worker is still alive
         assert first.worker.is_alive()
-        app.release.set()
+        app._mcp.release.set()
         first.worker.join(timeout=30)
         assert not first.worker.is_alive()
         assert first.outcome == "cancelled"
         assert ask(app.mcp_url, "list_commands")["is_error"] is False
-        assert ex._shared_logging.holds == 1  # the new run's
+        assert server_api._shared_logging.holds == 1  # the new run's
         assert propagating() == []
         app.mcp_stop()
         assert (second.outcome, second.abandoned) == ("stopped", False)
     finally:
-        app.release.set()
+        app._mcp.release.set()
         app.mcp_stop()  # the current run's: the second's, once the restart has made it
-        for run in (first, app._mcp_run):  # so that no worker, nor the hold one still has, outlives the test on any path
+        for run in (first, app._mcp._mcp_run):  # so that no worker, nor the hold one still has, outlives the test on any path
             if run.worker is not None:
                 run.worker.join(timeout=30)
     assert not first.worker.is_alive()
@@ -3545,13 +3597,13 @@ def test_completion_wins_when_the_worker_recorded_how_it_ended_before_the_wait_e
     sdk, no_thread_exceptions, monkeypatch
 ) -> None:
     before = logging_state()
-    releases = mock.Mock(wraps=ex._shared_logging.release)
-    monkeypatch.setattr(ex._shared_logging, "release", releases)
+    releases = mock.Mock(wraps=server_api._shared_logging.release)
+    monkeypatch.setattr(server_api._shared_logging, "release", releases)
     entered, release = threading.Event(), threading.Event()
     app = RebuildApp(mcp_port=0)
-    app.MCP_STOP_TIMEOUT = 0.3
+    app._mcp.MCP_STOP_TIMEOUT = 0.3
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     worker = run.worker
     join = worker.join
     try:
@@ -3566,7 +3618,7 @@ def test_completion_wins_when_the_worker_recorded_how_it_ended_before_the_wait_e
         assert entered.is_set()
         assert worker.is_alive()
         assert (run.outcome, run.abandoned) == ("stopped", False)  # it recorded how it ended first: not given up on
-        assert ex._shared_logging.holds == 1  # the worker's, which it lets go of itself
+        assert server_api._shared_logging.holds == 1  # the worker's, which it lets go of itself
         releases.assert_not_called()
         status = app.mcp_status()
         assert status[0] == "No MCP server: it was stopped"
@@ -3603,7 +3655,7 @@ def test_a_failure_after_readiness_is_reported_and_a_restart_serves_on_the_same_
     before = logging_state()
     app = RebuildApp(mcp_port=0)
     app.mcp_start()
-    first = app._mcp_run
+    first = app._mcp._mcp_run
     try:
         assert app.mcp_url is not None, app.mcp_status()  # mcp_start() returned with the server serving
         assert entered.wait(30)
@@ -3615,13 +3667,13 @@ def test_a_failure_after_readiness_is_reported_and_a_restart_serves_on_the_same_
         assert (first.outcome, first.detail, first.abandoned) == ("failed", "RuntimeError: after startup", False)
         assert app.mcp_status()[0] == "No MCP server: it failed (RuntimeError: after startup)"
         assert can_bind(first.port)  # the worker has ended, but nobody has stopped or restarted the server yet
-        app.mcp_port = first.port
+        app._mcp.mcp_port = first.port
         app.mcp_start()
-        assert app._mcp_run is not first
+        assert app._mcp._mcp_run is not first
         assert first.stop_requested  # the start undid the old run first
         assert app.mcp_url == f"http://127.0.0.1:{first.port}/mcp", app.mcp_status()
         assert ask(app.mcp_url, "list_commands")["is_error"] is False
-        assert ex._shared_logging.holds == 1  # the new run's
+        assert server_api._shared_logging.holds == 1  # the new run's
     finally:
         fail.set()
         app.mcp_stop()
@@ -3649,7 +3701,7 @@ def test_a_server_which_returns_before_it_has_started_has_failed(sdk, capsys, mo
     app = RebuildApp(mcp_port=0)
     try:
         app.mcp_start()
-        run = app._mcp_run
+        run = app._mcp._mcp_run
         run.worker.join(timeout=30)
         assert not run.worker.is_alive()
         assert (run.outcome, run.abandoned) == ("failed", False)
@@ -3683,7 +3735,7 @@ class NotesTheWorkersAsking:
 def test_the_worker_records_how_it_ended_under_the_runs_lock(sdk, no_thread_exceptions) -> None:
     app = RebuildApp(mcp_port=0)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     try:
         lock = run.lock
         watched = run.lock = NotesTheWorkersAsking(run)
@@ -3704,7 +3756,7 @@ def test_the_worker_records_how_it_ended_under_the_runs_lock(sdk, no_thread_exce
 def test_a_stop_waits_for_the_worker_without_holding_the_runs_lock(sdk, no_thread_exceptions) -> None:
     app = RebuildApp(mcp_port=0)
     app.mcp_start()
-    run = app._mcp_run
+    run = app._mcp._mcp_run
     worker = run.worker
     join = worker.join
     held_while_waiting: list[bool] = []
@@ -3727,20 +3779,21 @@ def test_a_stop_waits_for_the_worker_without_holding_the_runs_lock(sdk, no_threa
 @pytest.fixture
 def fleet() -> Any:
     app = ex.FleetConsole(mcp_port=None, allow_cli_args=False)
+    _snapshot_only(app)
     app.mcp_start()
     return app
 
 
 def test_the_demonstration_is_described_without_an_error(fleet) -> None:
-    snapshot = fleet.mcp_snapshot
+    snapshot = fleet._mcp.mcp_snapshot
     assert snapshot.error is None
     assert [command.name for command in snapshot.commands if command.error] == []
     assert_plain(snapshot)
 
 
 def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
-    found = fleet.mcp_snapshot.descriptions
-    categories = {command.category for command in fleet.mcp_snapshot.commands}
+    found = fleet._mcp.mcp_snapshot.descriptions
+    categories = {command.category for command in fleet._mcp.mcp_snapshot.commands}
     assert {"Servers", "Deployments", "Plugins", "MCP"} <= categories
     assert {"server list", "server add", "server tag add"} <= set(found)
     deploy = {argument.name: argument for argument in found["deploy"].arguments}
@@ -3750,7 +3803,7 @@ def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
     assert deploy["dry_run"].max_values == 0
     lines = next(argument for argument in found["logs"].arguments if argument.name == "lines")
     assert (lines.type, lines.flags) == ("int", ("-n", "--lines"))
-    assert found["logs"].exclusive_groups == (ex.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
+    assert found["logs"].exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
     restart = found["restart"].arguments[0]
     assert (restart.min_values, restart.max_values) == (1, 3)
     assert any(argument.dynamic_choices for description in found.values() for argument in description.arguments)
@@ -3761,14 +3814,14 @@ def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
 
 
 def test_the_demonstration_loads_and_unloads_a_command_set(fleet) -> None:
-    before = {command.name for command in fleet.mcp_snapshot.commands}
+    before = {command.name for command in fleet._mcp.mcp_snapshot.commands}
     fleet.onecmd_plus_hooks("plugin load backups")
-    loaded = {command.name for command in fleet.mcp_snapshot.commands}
+    loaded = {command.name for command in fleet._mcp.mcp_snapshot.commands}
     assert loaded > before
     assert run_cmd(fleet, "backup api") == (["Would back up api."], [])
     assert run_cmd(fleet, "restore api") == (["Would restore api from its latest backup."], [])
     fleet.onecmd_plus_hooks("plugin unload backups")
-    assert {command.name for command in fleet.mcp_snapshot.commands} == before
+    assert {command.name for command in fleet._mcp.mcp_snapshot.commands} == before
 
 
 def test_the_demonstration_says_when_the_plugin_is_loaded_already_or_is_not_loaded(fleet) -> None:
@@ -3781,9 +3834,9 @@ def test_the_demonstration_says_when_the_plugin_is_loaded_already_or_is_not_load
 
 def test_the_demonstration_disables_and_enables_a_category(fleet) -> None:
     fleet.onecmd_plus_hooks("maintenance on")
-    assert "deploy" not in {command.name for command in fleet.mcp_snapshot.commands}
+    assert "deploy" not in {command.name for command in fleet._mcp.mcp_snapshot.commands}
     fleet.onecmd_plus_hooks("maintenance off")
-    assert "deploy" in {command.name for command in fleet.mcp_snapshot.commands}
+    assert "deploy" in {command.name for command in fleet._mcp.mcp_snapshot.commands}
 
 
 def test_added_server_is_listed_counted_and_offered_for_completion(fleet) -> None:
@@ -3829,18 +3882,18 @@ def test_demonstration_commands_run_at_the_prompt(fleet, command: str, output: s
 
 def test_mcp_status_prints_the_status_lines(fleet) -> None:
     expected = fleet.mcp_status()  # before: the command sees this description, and its end publishes the next
-    generation = fleet.mcp_snapshot.generation
+    generation = fleet._mcp.mcp_snapshot.generation
     out, _ = run_cmd(fleet, "mcp status")
     # A log record kept from an earlier test in this process is shown too, and it may be several lines: compare as lines.
     assert out == "\n".join(expected).splitlines()
     assert out[0].startswith("No MCP server")
-    assert fleet.mcp_snapshot.generation == generation + 1
+    assert fleet._mcp.mcp_snapshot.generation == generation + 1
 
 
 def test_main_without_the_sdk_says_how_to_install_it() -> None:
     done = run_without_sdk("raise SystemExit(ex.main([]))\n")
     assert done.returncode not in (0, 2)
-    assert "uv run --group examples examples/mcp_server.py" in done.stderr
+    assert "uv run --extra mcp examples/mcp_server.py" in done.stderr
     assert len(done.stderr.strip().splitlines()) == 1
 
 
@@ -3852,7 +3905,7 @@ def test_main_with_version_1_of_the_sdk_says_how_to_install_version_2(monkeypatc
     monkeypatch.setattr(sys, "stdin", io.StringIO("quit\n"))  # were the console to start, it would end at once
     assert ex.main([]) == 1
     captured = capsys.readouterr()
-    assert "uv run --group examples examples/mcp_server.py" in captured.err
+    assert "uv run --extra mcp examples/mcp_server.py" in captured.err
     assert captured.out == ""  # the console never started
 
 
@@ -3877,3 +3930,43 @@ def test_main_refuses_a_port_which_is_not_a_number() -> None:
     with pytest.raises(SystemExit) as stopped:
         ex.main(["--mcp-port", "x"])
     assert stopped.value.code == 2
+
+
+def test_concurrent_stop_releases_a_listener_still_starting(sdk, monkeypatch) -> None:
+    app = cmd2.Cmd(mcp_port=0, allow_cli_args=False)
+    start_entered = threading.Event()
+    stop_attempted = threading.Event()
+    stop_finished = threading.Event()
+    start_serving = app._mcp._mcp_start_serving
+
+    def pause_start(run) -> None:
+        # The run exists but has not yet acquired its listener, worker or logging hold.
+        start_entered.set()
+        assert stop_attempted.wait(10)
+        stop_finished.wait(0.2)  # Give an unsynchronized stop time to abandon the empty run.
+        start_serving(run)
+
+    def concurrent_stop() -> None:
+        assert start_entered.wait(10)
+        stop_attempted.set()
+        app.mcp_stop()
+        stop_finished.set()
+
+    monkeypatch.setattr(app._mcp, "_mcp_start_serving", pause_start)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stopped = executor.submit(concurrent_stop)
+        app.mcp_start()
+        stopped.result(timeout=10)
+
+    run = app._mcp._mcp_run
+    try:
+        assert run.worker is not None
+        assert not run.worker.is_alive()
+        assert can_bind(run.port)
+        assert app.mcp_url is None
+        assert server_api._shared_logging.holds == 0
+    finally:
+        # Release a leaked worker even if this regression returns.
+        if run.worker is not None and run.worker.is_alive():
+            run.server.should_exit = True
+            run.worker.join(10)

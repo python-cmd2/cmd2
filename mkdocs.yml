@@ -170,6 +170,7 @@ nav:
       - features/history.md
       - features/hooks.md
       - features/initialization.md
+      - features/mcp_server.md
       - features/misc.md
       - features/modular_commands.md
       - features/multiline_commands.md
