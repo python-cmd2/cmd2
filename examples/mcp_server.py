@@ -60,7 +60,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from types import FrameType
@@ -176,7 +176,7 @@ def _plain_data(value: Any) -> Any:
 def _describe_default(action: argparse.Action) -> Any:
     """Return the default as data which JSON can hold: a copy, never the parser's own object."""
     default = action.default
-    if default is None or default == argparse.SUPPRESS:
+    if default is None or default is argparse.SUPPRESS:
         return None
     try:
         # A round trip makes a copy of plain data, so a later change to the application's list does not reach it. NaN and
@@ -529,24 +529,22 @@ def _describe_subcommands(
     return bool(action.required), shown
 
 
-def _child_prog_prefix(parser: Cmd2ArgumentParser, rendered: Cmd2ArgumentParser, omitted: Sequence[argparse.Action]) -> str:
+def _child_prog_prefix(rendered: Cmd2ArgumentParser) -> str:
     """Show the parent arguments needed before the child, using their display actions."""
-    prefix = parser.get_subparsers_action()._prog_prefix
-    # Rich may have expanded a tab in the cached name or wrapped the first positional onto a new line.
-    cached_prog = parser.prog if prefix.startswith(parser.prog) else parser.prog.expandtabs()
-    if prefix != cached_prog and (not prefix.startswith(cached_prog) or not prefix[len(cached_prog)].isspace()):
-        return prefix  # an application-supplied prefix
+    if rendered._custom_subparsers_prog:
+        return rendered.get_subparsers_action()._prog_prefix
     groups = rendered._mutually_exclusive_groups
     group_members = {id(action) for group in groups if group.required for action in group._group_actions}
     required = [a for a in rendered._actions if a.option_strings and (a.required or id(a) in group_members)]
-    if required or any(action in omitted for action in _preceding_positionals(parser)):
-        prog = rendered.prog
-        rendering = prog if _TAB_STAND_IN in prog else prog.replace("\t", _TAB_STAND_IN)
-        formatter = rendered.formatter_class(prog=rendering)
-        formatter.add_usage(None, [*required, *_preceding_positionals(rendered)], groups, prefix="")
-        usage = plain_text(formatter.format_help()).strip()
-        return usage if rendering == prog else usage.replace(_TAB_STAND_IN, "\t")
-    return rendered.prog + prefix[len(cached_prog) :]
+    preceding = _preceding_positionals(rendered)
+    if not required and not preceding:
+        return rendered.prog
+    prog = rendered.prog
+    rendering = prog if _TAB_STAND_IN in prog else prog.replace("\t", _TAB_STAND_IN)
+    formatter = rendered.formatter_class(prog=rendering)
+    formatter.add_usage(None, [*required, *preceding], groups, prefix="")
+    usage = plain_text(formatter.format_help()).strip()
+    return usage if rendering == prog else usage.replace(_TAB_STAND_IN, "\t")
 
 
 # A noncharacter: Unicode keeps these for a program's own use, out of text written for people, such as help.
@@ -592,7 +590,14 @@ def describe_parser(
 
 
 def _describe_parser_as(
-    parser: Cmd2ArgumentParser, path: str, summary: str, reading: _Reading, prog: str, file_prefixes: str
+    parser: Cmd2ArgumentParser,
+    path: str,
+    summary: str,
+    reading: _Reading,
+    prog: str,
+    file_prefixes: str,
+    trailing: Sequence[argparse.Action] = (),
+    trailing_groups: Sequence[argparse._MutuallyExclusiveGroup] = (),
 ) -> dict[str, Description]:
     """describe_parser(), for a parser whose prog is rendered as the one given, under parsers with those file prefixes."""
     # argparse has no public way to list a parser's arguments or its mutually exclusive groups.
@@ -608,6 +613,16 @@ def _describe_parser_as(
     omitted = [action for action in actions if described[id(action)].more_choices]
     rendered = _to_render(parser, shown, omitted)
     rendered.prog = prog
+    if trailing:
+        # argparse reserves these words for the parent after the child has parsed its own arguments.
+        # Include them in usage, but keep the child's argument help and the live parser untouched.
+        rendered._actions = [*rendered._actions, *trailing]
+        rendered._mutually_exclusive_groups = [*rendered._mutually_exclusive_groups, *trailing_groups]
+        if rendered.usage is not None and rendered.usage is not argparse.SUPPRESS:
+            formatter = rendered.formatter_class(prog="")
+            formatter.add_usage(None, trailing, trailing_groups, prefix="")
+            suffix = plain_text(formatter.format_help()).strip().replace("%", "%%")
+            rendered.usage = f"{rendered.usage} {suffix}".rstrip()
     usage, help_text = _usage_and_help(rendered)
     result = {
         path: Description(
@@ -625,7 +640,10 @@ def _describe_parser_as(
     }
     if not shown:
         return result
-    prefix = _child_prog_prefix(parser, rendered, omitted)
+    prefix = _child_prog_prefix(rendered)
+    subparsers_index = next(i for i, action in enumerate(rendered._actions) if isinstance(action, argparse._SubParsersAction))
+    child_trailing = [action for action in rendered._actions[subparsers_index + 1 :] if not action.option_strings]
+    child_groups = [g for g in rendered._mutually_exclusive_groups if all(a in child_trailing for a in g._group_actions)]
     original_prefix = parser.get_subparsers_action()._prog_prefix
     inner_prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
     for each in shown:
@@ -636,7 +654,16 @@ def _describe_parser_as(
             child_prog = f"{prefix}{separator}{typed}"
         child_path = f"{path} {typed}"
         result.update(
-            _describe_parser_as(each.parser, child_path, each.subcommand.summary, reading, child_prog, inner_prefixes)
+            _describe_parser_as(
+                each.parser,
+                child_path,
+                each.subcommand.summary,
+                reading,
+                child_prog,
+                inner_prefixes,
+                child_trailing,
+                child_groups,
+            )
         )
     return result
 
@@ -711,6 +738,7 @@ class Snapshot:
     typing: TypingRules
     quotes_kept: frozenset[str]  # the commands whose preserve_quotes is set; not served, but used to find a path
     error: str | None  # why the whole build failed; else None
+    stale_reason: str | None = None  # latest rebuild failure when serving a previous successful build
 
 
 def _now() -> str:
@@ -864,6 +892,7 @@ class CommandList:
     help_topics: tuple[str, ...]
     typing: TypingRules
     error: str | None  # why there is no description to answer from: none has been built yet, or a build failed
+    stale_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -873,6 +902,7 @@ class CommandDescription:
     generation: int
     built_at: str
     description: Description
+    stale_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -885,6 +915,7 @@ class Tables:
     aliases: tuple[Alias, ...]
     macros: tuple[Macro, ...]
     error: str | None  # why there is no description to answer from: none has been built yet, or a build failed
+    stale_reason: str | None = None
 
 
 class UnknownCommandError(LookupError):
@@ -904,6 +935,7 @@ def answer_list_commands(snapshot: Snapshot) -> CommandList:
         help_topics=snapshot.help_topics,
         typing=snapshot.typing,
         error=snapshot.error,
+        stale_reason=snapshot.stale_reason,
     )
 
 
@@ -941,7 +973,9 @@ def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescript
             if names:
                 raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
             raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
-    return CommandDescription(generation=snapshot.generation, built_at=snapshot.built_at, description=description)
+    return CommandDescription(
+        generation=snapshot.generation, built_at=snapshot.built_at, description=description, stale_reason=snapshot.stale_reason
+    )
 
 
 def answer_tables(snapshot: Snapshot) -> Tables:
@@ -953,6 +987,7 @@ def answer_tables(snapshot: Snapshot) -> Tables:
         aliases=snapshot.aliases,
         macros=snapshot.macros,
         error=snapshot.error,
+        stale_reason=snapshot.stale_reason,
     )
 
 
@@ -973,7 +1008,8 @@ RECORDS_SHOWN = 5  # by mcp_status()
 INSTRUCTIONS = (
     "This server describes the commands of an interactive command-line application which a person is using. It cannot "
     "run them. To help the person, answer with a command line for them to type. Call list_commands first, and "
-    "describe_command before giving a command's arguments. The description may be one command old."
+    "describe_command before giving a command's arguments. The description reflects the last successful rebuild. "
+    "If stale_reason is set, tell the person that the available commands may have changed."
 )
 
 
@@ -1230,7 +1266,7 @@ class McpServerMixin(_Base):
         before then is served, a description left from an earlier loop included: the server answers that the
         description has not been built yet. _cmdloop() builds the first one.
         """
-        outermost = self._mcp_loops == 0  # False for a call made from inside a command, or from inside preloop()
+        outermost = self._mcp_loops == 0 and self._mcp_depth == 0
         self._mcp_loops += 1
         try:
             if outermost:
@@ -1511,6 +1547,8 @@ class McpServerMixin(_Base):
             try:
                 return answer_describe_command(snapshot, command)
             except (UnknownCommandError, DescriptionUnavailableError) as error:
+                if snapshot.stale_reason is not None:
+                    raise ToolError(f"{error} The description is out of date: {snapshot.stale_reason}") from error
                 raise ToolError(str(error)) from error
 
         @server.tool(annotations=read_only)
@@ -1540,8 +1578,12 @@ class McpServerMixin(_Base):
                 snapshot = self._mcp_build()
             except Exception as error:  # noqa: BLE001 - a rebuild never raises
                 message = plain_text(f"{type(error).__name__}: {error}")
-                if self.mcp_snapshot.error is not None and self.mcp_snapshot.error != message:
-                    self.mcp_snapshot = failed_snapshot(self.mcp_snapshot.generation + 1, message)
+                previous = self.mcp_snapshot
+                if previous.error is None:
+                    if previous.stale_reason != message:
+                        self.mcp_snapshot = replace(previous, stale_reason=message)
+                elif previous.error != message:
+                    self.mcp_snapshot = failed_snapshot(previous.generation + 1, message)
                 if message != self.mcp_build_error:
                     warnings.append(f"MCP: the description could not be built: {message}")
                 self.mcp_build_error = message

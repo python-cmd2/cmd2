@@ -230,7 +230,10 @@ The server has three tools. Each one is marked read-only, and each answer carrie
 
 Until the first description has been built, or when a build fails and there is none, the answers of
 `list_commands` and `list_shortcuts_aliases_macros` have an `error` which says why, and
-`describe_command` is an error which says why.
+`describe_command` is an error which says why. If a later rebuild fails, all three tools keep
+serving the last successful description with its original `generation` and `built_at`. Their
+`stale_reason` field reports the latest failure until a rebuild succeeds, when it returns to `null`.
+A failed command lookup also tells the client when its description is out of date.
 
 The server's instructions, which a client gives its model, say that the server describes the
 commands of an application which a person is using, that it can't run them, and that the answer is a
@@ -354,11 +357,12 @@ The mixin asks a few things of your application:
 
 ## Limits and Safety
 
-- **How fresh the description is.** It is as of the last top-level prompt or the end of the last
-  outermost command, whichever came later. A change made part of the way through a long command or a
+- **How fresh the description is.** The server rebuilds the description at each top-level prompt and
+  at the end of each outermost command. A change made part of the way through a long command or a
   script, or at the continuation prompt of a multiline command, shows when the outermost command
-  ends. A change made by another thread shows at the next of those two moments. A command run by
-  calling `onecmd()` directly, and not through `onecmd_plus_hooks()`, does not refresh it.
+  ends and the rebuild succeeds. A change made by another thread shows at the next successful
+  rebuild. A command run by calling `onecmd()` directly, and not through `onecmd_plus_hooks()`, does
+  not refresh it.
 - **A command loop inside a command.** An application which calls its own `cmdloop()` from inside
   one of its commands is inside that command for as long as the inner loop runs. The description is
   not refreshed until the outer command returns, and the inner loop neither starts nor stops the

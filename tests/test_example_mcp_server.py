@@ -135,6 +135,17 @@ def test_argument_default_which_json_cannot_hold() -> None:
     assert _argument("--out", default=Path("out")).parser_default == repr(Path("out"))
 
 
+def test_default_with_non_scalar_equality_uses_repr() -> None:
+    class ArrayDefault:
+        __hash__ = None
+
+        def __eq__(self, other: object) -> bool:
+            raise ValueError("equality has no scalar truth value")
+
+    default = ArrayDefault()
+    assert _argument("--values", default=default).parser_default == repr(default)
+
+
 def test_argument_default_is_a_copy_which_later_changes_do_not_reach() -> None:
     default = {"tags": ["a", "\x1b[31mred\x1b[0m"]}
     argument = _argument("--meta", default=default)
@@ -396,11 +407,65 @@ def test_child_help_reuses_the_bounded_parent_positionals() -> None:
     assert child.prog == original
 
 
-def test_child_help_preserves_an_explicit_subparser_prefix() -> None:
+@pytest.mark.parametrize("prefix", ["custom invocation", "pick custom"])
+def test_child_help_preserves_an_explicit_subparser_prefix(prefix: str) -> None:
     parser = cmd2.Cmd2ArgumentParser(prog="pick")
-    parser.add_subparsers(prog="custom invocation").add_parser("show")
+    parser.add_subparsers(prog=prefix).add_parser("show")
+    child = ex.describe_parser(parser, "pick", "")["pick show"]
+    assert child.usage == f"Usage: {prefix} show [-h]"
+
+
+def test_child_help_preserves_a_custom_prefix_built_by_update_prog() -> None:
+    class CustomParser(cmd2.Cmd2ArgumentParser):
+        def _build_subparsers_prog_prefix(self, positionals: list[argparse.Action]) -> str:
+            return "custom invocation"
+
+    parser = CustomParser()
+    parser.add_subparsers().add_parser("show")
+    parser.update_prog("pick")
     child = ex.describe_parser(parser, "pick", "")["pick show"]
     assert child.usage == "Usage: custom invocation show [-h]"
+
+
+def test_child_help_reflects_changed_parent_choices() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="pick")
+    choice = parser.add_argument("value", choices=("foo", "bar"))
+    parser.add_subparsers().add_parser("go")
+    choice.choices = ("baz",)
+    assert parser.parse_args(["baz", "go"]).value == "baz"
+    child = ex.describe_parser(parser, "pick", "")["pick go"]
+    assert child.usage == "Usage: pick {baz} go [-h]"
+    assert child.help.startswith(child.usage)
+
+
+def test_child_usage_orders_trailing_parent_positionals_at_each_depth() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="run")
+    child = parser.add_subparsers().add_parser("show")
+    leaf = child.add_subparsers().add_parser("line")
+    leaf.add_argument("number")
+    child.add_argument("section")
+    parser.add_argument("file")
+    assert vars(parser.parse_args(["show", "line", "5", "header", "notes"])) == {
+        "number": "5",
+        "section": "header",
+        "file": "notes",
+    }
+    found = ex.describe_parser(parser, "run", "")
+    assert found["run show"].usage == "Usage: run show [-h] {line} ... section file"
+    description = found["run show line"]
+    assert description.usage == "Usage: run show line [-h] number section file"
+    assert description.help.startswith(description.usage)
+    assert leaf.format_usage().strip() == "Usage: run show line [-h] number"
+
+
+def test_child_custom_usage_includes_trailing_parent_positional() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="run")
+    child = parser.add_subparsers().add_parser("show", usage="%(prog)s ROW")
+    child.add_argument("row")
+    parser.add_argument("file", metavar="FILE")
+    description = ex.describe_parser(parser, "run", "")["run show"]
+    assert description.usage == "Usage: run show ROW FILE"
+    assert description.help.startswith(description.usage)
 
 
 @pytest.mark.parametrize("positional", [False, True])
@@ -1451,7 +1516,9 @@ def test_a_build_which_fails_keeps_the_previous_snapshot_and_is_reported_once(mo
     monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     for _ in range(3):
         app.onecmd_plus_hooks("help")
-    assert app.mcp_snapshot is previous
+    assert app.mcp_snapshot.commands is previous.commands
+    assert app.mcp_snapshot.generation == previous.generation
+    assert app.mcp_snapshot.built_at == previous.built_at
     assert capsys.readouterr().err.count("a defect") == 1
 
 
@@ -1463,11 +1530,18 @@ def test_a_build_failure_is_kept_until_a_build_succeeds_and_is_reported_again_if
     build = app._mcp_build
     monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.onecmd_plus_hooks("help")
-    assert app.mcp_snapshot is good  # the last good one is still served
+
+    def answers() -> tuple[Any, ...]:
+        snapshot = app.mcp_snapshot
+        return ex.answer_list_commands(snapshot), ex.answer_describe_command(snapshot, "help"), ex.answer_tables(snapshot)
+
+    assert all(answer.stale_reason == "RuntimeError: a defect" for answer in answers())
+    assert app.mcp_snapshot.descriptions is good.descriptions
     assert "a defect" in app.mcp_build_error  # and the mixin knows that it is stale
     monkeypatch.setattr(app, "_mcp_build", build)
     app.onecmd_plus_hooks("help")
     assert app.mcp_build_error is None
+    assert all(answer.stale_reason is None for answer in answers())
     assert app.mcp_snapshot.generation == good.generation + 1
     monkeypatch.setattr(app, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.onecmd_plus_hooks("help")
@@ -1859,6 +1933,20 @@ def test_cmdloop_twice_starts_and_stops_twice() -> None:
     app.cmdloop()
     app.cmdloop()
     assert (app.starts, app.stops) == (2, 2)
+
+
+def test_cmdloop_in_an_embedded_command_preserves_the_manually_started_server() -> None:
+    app = LoopApp(stdin=io.StringIO("load\nquit\n"))
+    app.mcp_start()
+    try:
+        previous = app.mcp_snapshot
+        app.onecmd_plus_hooks("inner")
+        assert app.seen["inner loop returned"] == (0, frozenset(_names(previous)))
+        assert (app.starts, app.stops) == (1, 0)
+        assert app.mcp_snapshot.generation == previous.generation + 1
+        assert "extra" in _listed(app)
+    finally:
+        app.mcp_stop()
 
 
 def test_a_reader_always_sees_a_whole_snapshot() -> None:  # Review Focus 4
@@ -2292,6 +2380,21 @@ def test_describing_an_unknown_command_is_a_tool_error_which_names_what_exists(s
     result = ask(serving.mcp_url, "describe_command", {"command": "nonesuch"})
     assert result["is_error"] is True
     assert "help" in result["text"][0]
+
+
+def test_stale_snapshot_warns_clients_about_changes_until_recovery(serving, monkeypatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(serving, "_mcp_build", mock.Mock(side_effect=[RuntimeError("first"), RuntimeError("second")]))
+        serving.onecmd_plus_hooks("load")
+        assert ask(serving.mcp_url, "list_commands")["structured"]["stale_reason"] == "RuntimeError: first"
+        serving.onecmd_plus_hooks("")
+        missing = ask(serving.mcp_url, "describe_command", {"command": "extra"})
+        assert missing["is_error"]
+        assert "out of date: RuntimeError: second" in missing["text"][0]
+    serving.onecmd_plus_hooks("")
+    current = ask(serving.mcp_url, "describe_command", {"command": "extra"})
+    assert current["structured"]["stale_reason"] is None
+    assert current["structured"]["description"]["path"] == "extra"
 
 
 def test_the_next_call_shows_a_command_set_which_a_command_registered(serving) -> None:

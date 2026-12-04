@@ -696,6 +696,17 @@ class Cmd2ArgumentParser(argparse.ArgumentParser):
 
     # Thread-local storage shared by all parser instances (including subparsers)
     _thread_locals: ClassVar[_ParserThreadLocals] = _ParserThreadLocals()
+    _custom_subparsers_prog: bool = False
+
+    # Keep argparse's overloads for callers. At runtime argparse caches both explicit and
+    # generated prefixes in the same attribute, so remember which came from the application.
+    if not TYPE_CHECKING:
+
+        def add_subparsers(self, **kwargs: Any) -> "argparse._SubParsersAction":
+            """Add a subparsers action and remember any explicitly supplied usage prefix."""
+            action = super().add_subparsers(**kwargs)
+            self._custom_subparsers_prog = kwargs.get("prog") is not None
+            return action
 
     @contextlib.contextmanager
     def output_to(self, file: IO[str] | None) -> Generator[None]:
@@ -892,6 +903,9 @@ class Cmd2ArgumentParser(argparse.ArgumentParser):
         # Update _prog_prefix. This ensures that any subcommands added later via
         # add_parser() will have the correct prog value.
         subparsers_action._prog_prefix = self._build_subparsers_prog_prefix(positionals)
+        self._custom_subparsers_prog = (
+            type(self)._build_subparsers_prog_prefix is not Cmd2ArgumentParser._build_subparsers_prog_prefix
+        )
 
         # subparsers_action._name_parser_map includes aliases. Since primary names are inserted
         # first, we skip already updated parsers to ensure primary names are used in 'prog'.
