@@ -267,14 +267,17 @@ docstring:
 def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -> Snapshot:
     commands: list[Command] = []
     descriptions: dict[str, Description] = {}
+    quotes_kept: set[str] = set()
     visible = sorted(app.get_visible_commands(), key=DEFAULT_STR_SORT_KEY)
-    for name in visible:
-        if name in leave_out:
-            continue
+    included = [name for name in visible if name not in leave_out]
+    for name in included:
         try:
-            command, found = _describe_command(app, name)
+            command, found, keeps_quotes = _describe_command(app, name)
         except Exception as exc:  # noqa: BLE001 - one command's failure is its own
             command, found = _failed_command(app, name, exc)
+        else:
+            if keeps_quotes:
+                quotes_kept.add(command.name)
         commands.append(command)
         descriptions.update(found)
     # ... then the help topics, shortcuts, aliases, macros and the rules for typing a command line

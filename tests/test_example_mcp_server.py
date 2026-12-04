@@ -380,15 +380,19 @@ def test_many_subcommand_names_do_not_restore_hidden_help(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("aliases", [[], ["end"]])
-def test_end_of_options_is_never_a_subcommand_name(aliases) -> None:
+def test_literal_end_of_options_as_a_subcommand_name(aliases) -> None:
     parser = cmd2.Cmd2ArgumentParser(prefix_chars="+")
     parser.add_subparsers(required=True).add_parser("--", aliases=aliases)
     found = ex.describe_parser(parser, "p", "")
-    assert [child.name for child in found["p"].subcommands] == aliases
-    assert "p --" not in found
+    if ex._subparser_consumes_separator():
+        assert parser.parse_args(["--", "--"]) == argparse.Namespace()
+        assert found["p --"].usage == "Usage: p -- -- [-h]"
+        assert found["p"].subcommands[0].aliases == tuple(aliases)
+    else:
+        assert [child.name for child in found["p"].subcommands] == aliases
+        assert "p --" not in found
     if aliases:
         assert parser.parse_args(["end"]) == argparse.Namespace()
-        assert "p end" in found
 
 
 def test_child_help_reuses_the_bounded_parent_positionals() -> None:
@@ -468,6 +472,23 @@ def test_child_custom_usage_includes_trailing_parent_positional() -> None:
     assert description.help.startswith(description.usage)
 
 
+@pytest.mark.parametrize(
+    ("nargs", "reserved", "suffix"), [("?", 0, ""), ("*", 0, ""), ("+", 1, " file"), ((2, 4), 2, " file{2}")]
+)
+def test_child_usage_shows_only_reserved_parent_words(nargs, reserved, suffix) -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="run", exit_on_error=False)
+    child = parser.add_subparsers().add_parser("show")
+    child.add_argument("row")
+    parser.add_argument("file", nargs=nargs)
+    words = ["show", "1", *(["notes"] * reserved)]
+    assert parser.parse_args(words).row == "1"
+    with pytest.raises((argparse.ArgumentError, SystemExit)):
+        parser.parse_args([*words, "extra"])
+    description = ex.describe_parser(parser, "run", "")["run show"]
+    assert description.usage == f"Usage: run show [-h] row{suffix}"
+    assert description.help.startswith(description.usage)
+
+
 @pytest.mark.parametrize("positional", [False, True])
 def test_child_help_includes_required_parent_options(positional: bool) -> None:
     parser = cmd2.Cmd2ArgumentParser(prog="pick")
@@ -502,6 +523,21 @@ def test_option_like_subcommand_after_a_positional_is_reachable(name) -> None:
     assert parser.parse_args(["--", "alice", name]).action == name
     child = ex.describe_parser(parser, "owner", "")[f"owner {name}"]
     assert child.usage == f"Usage: owner user -- {name} [-h]"
+
+
+def test_option_like_subcommand_without_a_positional_matches_running_argparse() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="run", exit_on_error=False)
+    parser.add_subparsers(dest="sub", required=True).add_parser("-x")
+    found = ex.describe_parser(parser, "run", "")
+    try:
+        parsed = parser.parse_args(["--", "-x"])
+    except argparse.ArgumentError:
+        assert found["run"].subcommands == ()
+        assert "run -x" not in found
+    else:
+        assert parsed.sub == "-x"
+        assert [s.typed for s in found["run"].subcommands] == ["-x"]
+        assert found["run -x"].usage == "Usage: run -- -x [-h]"
 
 
 def test_help_width_is_local_to_the_formatter(monkeypatch) -> None:
@@ -707,6 +743,36 @@ def test_snapshot_lists_a_command_which_cannot_be_described() -> None:
     assert "boom" in snapshot.descriptions["broken"].error
     assert snapshot.error is None
     assert snapshot.descriptions["status"].error is None
+
+
+def test_multiline_rules_only_name_published_commands() -> None:
+    app = SnapshotApp(multiline_commands=["note", "secret", "gated", "bare"])
+    app.disable_command("gated", "disabled")
+    snapshot = ex.build_snapshot(app, 1, leave_out=["bare"])
+    assert ex.answer_list_commands(snapshot).typing.multiline_commands == ("note",)
+
+
+def test_quote_mode_is_looked_up_once_per_parsed_command() -> None:
+    class SpecApp(SpacedApp):
+        def get_argparse_command_spec(self, func):
+            if func == self.do_parserless:
+                raise ValueError("parserless command has no spec")
+            if func == self.do_report:
+                raise ValueError("broken spec")
+            if func == self.do_kept:
+                self.kept_lookups += 1
+            return super().get_argparse_command_spec(func)
+
+        def do_parserless(self, _: cmd2.Statement) -> None:
+            """A free-form command."""
+
+    app = SpecApp()
+    app.kept_lookups = 0
+    snapshot = ex.build_snapshot(app, 1)
+    assert snapshot.descriptions["parserless"].error is None
+    assert "broken spec" in snapshot.descriptions["report"].error
+    assert app.kept_lookups == 1
+    assert ex.answer_describe_command(snapshot, 'kept "list all"').description.path == 'kept "list all"'
 
 
 def test_command_lookup_errors_are_reported_without_losing_other_descriptions() -> None:
@@ -1004,13 +1070,15 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
         )
 
 
-def test_every_path_served_runs_at_the_prompt_the_subcommand_which_it_describes() -> None:
+def test_usage_for_each_lookup_path_invokes_the_described_subcommand() -> None:
     app = SpacedApp()
     snapshot = ex.build_snapshot(app, 1)
     for path, description in snapshot.descriptions.items():
         if path.startswith(("report ", "kept ", "odd ", "files ")):
             app.ran = None
-            app.onecmd_plus_hooks(path)
+            # These commands take no required arguments. The usage prefix includes any necessary --.
+            invocation = description.usage.removeprefix("Usage: ").split(" [-h]", 1)[0]
+            app.onecmd_plus_hooks(invocation)
             assert app.ran == description.summary, path
             assert ex.answer_describe_command(snapshot, path).description is description
 
@@ -1071,21 +1139,26 @@ def test_the_subcommands_of_a_command_which_keeps_its_quotes_are_typed_as_argpar
     assert ex.answer_describe_command(snapshot, "report 'list all'").description.path == 'report "list all"'
 
 
-def test_a_subcommand_name_which_argparse_takes_as_an_option_is_left_out(capsys: pytest.CaptureFixture[str]) -> None:
+def test_subcommands_that_look_like_options_reflect_argparse_reachability(capsys: pytest.CaptureFixture[str]) -> None:
     snapshot = ex.build_snapshot(SpacedApp(), 1)
     odd = snapshot.descriptions["odd"]
     # -h is the parent's help option, -x an unknown option, --ver an abbreviation of two options, and -- the end of the
     # options. argparse takes -1 as a negative number, and a lone dash and a name with a space in it as positionals.
+    if ex._subparser_consumes_separator():
+        expected = [("-h", ("expand",)), ("-x", ()), ("--ver", ()), ("--", ())]
+        assert "-h (expand)" in odd.help
+    else:
+        expected = [("expand", ())]
+        assert re.search(r"expand +Expand, by the name", odd.help)
+        for left_out in ("unknown option", "abbreviates", "ends the options"):
+            assert left_out not in odd.help
     assert [(each.name, each.aliases) for each in odd.subcommands] == [
-        ("expand", ()),
+        *expected,
         ("-1", ()),
         ("-", ()),
         ("- x", ()),
         ("ab", ()),
     ]
-    assert re.search(r"expand +Expand, by the name", odd.help)
-    for left_out in ("unknown option", "abbreviates", "ends the options"):
-        assert left_out not in odd.help
     assert capsys.readouterr().err == ""  # Python 3.11 reports an ambiguous abbreviation with error(), which prints
 
 
@@ -1354,6 +1427,23 @@ def test_answer_tables() -> None:
 class ExtraCommands(cmd2.CommandSet):
     def do_extra(self, _: cmd2.Statement) -> None:
         """A command which comes and goes."""
+
+
+def test_commands_in_a_base_constructor_run_before_the_first_snapshot() -> None:
+    class ExistingApp(cmd2.Cmd):
+        def __init__(self) -> None:
+            super().__init__(allow_cli_args=False)
+            self.onecmd_plus_hooks("alias create usage help")
+
+    class App(ex.McpServerMixin, ExistingApp):
+        pass
+
+    app = App(mcp_port=None)
+    assert app.aliases["usage"] == "help"
+    assert app.mcp_snapshot.generation == 0
+    app.mcp_start()
+    assert app.mcp_snapshot.generation == 1
+    assert ex.Alias("usage", "help") in app.mcp_snapshot.aliases
 
 
 class RebuildApp(ex.McpServerMixin, cmd2.Cmd):

@@ -62,7 +62,7 @@ from collections import deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import cache, partial
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
@@ -456,17 +456,43 @@ def _needs_end_of_options(parser: Cmd2ArgumentParser, name: str) -> bool:
         return True
 
 
-def _keeps_quotes(app: Cmd, name: str) -> bool:
-    """Whether argparse is given the command's arguments with their quotation marks: its preserve_quotes."""
-    func = app.get_command_func(name)
-    spec = None if func is None else app.get_argparse_command_spec(func)
-    return spec is not None and spec.preserve_quotes
+@cache
+def _subparser_consumes_separator() -> bool:
+    """Whether this argparse strips a leading -- from a subparser action. The fix was backported."""
+    probe = argparse.ArgumentParser(prog="probe", add_help=False, exit_on_error=False)
+    probe.add_subparsers(dest="child", required=True).add_parser("-x")
+    try:
+        return probe.parse_args(["--", "-x"]).child == "-x"
+    except argparse.ArgumentError:
+        return False
 
 
 def _preceding_positionals(parser: Cmd2ArgumentParser) -> list[argparse.Action]:
     """Positionals that argparse assigns before handing the remaining words to a child parser."""
     preceding = itertools.takewhile(lambda action: not isinstance(action, argparse._SubParsersAction), parser._actions)
     return [action for action in preceding if not action.option_strings]
+
+
+def _reserved_positionals(rendered: Cmd2ArgumentParser) -> list[argparse.Action]:
+    """Render trailing parent positionals at their minimum arity. The subparser consumes all additional words."""
+    subparsers_index = next(i for i, action in enumerate(rendered._actions) if isinstance(action, argparse._SubParsersAction))
+    reserved = []
+    for action in rendered._actions[subparsers_index + 1 :]:
+        if action.option_strings or action.help is argparse.SUPPRESS:
+            continue
+        minimum, maximum = _value_range(action)
+        if minimum == 0:
+            continue
+        if minimum == maximum:
+            reserved.append(action)
+            continue
+        display = copy.copy(action)
+        display.nargs = minimum
+        display.set_nargs_range(None)
+        if isinstance(display.metavar, tuple):
+            display.metavar = display.metavar[:minimum]
+        reserved.append(display)
+    return reserved
 
 
 def _describe_subcommands(
@@ -494,8 +520,7 @@ def _describe_subcommands(
     for name, subparser in action.choices.items():
         by_parser.setdefault(id(subparser), []).append(name)
     prefixes = tuple(file_prefixes + (parser.fromfile_prefix_chars or ""))
-    # A preceding positional can consume --. Without one, argparse hands the marker itself to the subparser action.
-    can_end_options = "-" not in prefixes and bool(_preceding_positionals(parser))
+    can_end_options = "-" not in prefixes and (bool(_preceding_positionals(parser)) or _subparser_consumes_separator())
     shown: list[_ShownSubcommand] = []
     for names in by_parser.values():
         help_text = helps.get(names[0])  # argparse adds the primary name before its aliases
@@ -641,8 +666,7 @@ def _describe_parser_as(
     if not shown:
         return result
     prefix = _child_prog_prefix(rendered)
-    subparsers_index = next(i for i, action in enumerate(rendered._actions) if isinstance(action, argparse._SubParsersAction))
-    child_trailing = [action for action in rendered._actions[subparsers_index + 1 :] if not action.option_strings]
+    child_trailing = _reserved_positionals(rendered)
     child_groups = [g for g in rendered._mutually_exclusive_groups if all(a in child_trailing for a in g._group_actions)]
     original_prefix = parser.get_subparsers_action()._prog_prefix
     inner_prefixes = file_prefixes + (parser.fromfile_prefix_chars or "")
@@ -771,7 +795,7 @@ def _unparsed_description(path: str, summary: str, help_text: str, error: str | 
     )
 
 
-def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Description]]:
+def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Description], bool]:
     """Describe one command. Raise whatever cmd2 raises when it cannot be done."""
     func = app.get_command_func(name)
     if func is None:
@@ -780,11 +804,14 @@ def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Descripti
     parser = app.command_parsers.get(func)
     summary = _command_summary(func.__doc__, parser)
     if parser is None:
+        keeps_quotes = False
         text = plain_text(inspect.cleandoc(func.__doc__)) if func.__doc__ else ""
         descriptions = {name: _unparsed_description(name, summary, text, None)}
     else:
+        spec = app.get_argparse_command_spec(func)
+        keeps_quotes = spec is not None and spec.preserve_quotes
         terminators = app.statement_parser.terminators
-        descriptions = describe_parser(parser, name, summary, terminators, keeps_quotes=_keeps_quotes(app, name))
+        descriptions = describe_parser(parser, name, summary, terminators, keeps_quotes=keeps_quotes)
     top = descriptions[name]
     command = Command(
         name=plain_text(name),
@@ -794,7 +821,7 @@ def _describe_command(app: Cmd, name: str) -> tuple[Command, dict[str, Descripti
         subcommands=tuple(subcommand.typed for subcommand in top.subcommands),
         error=None,
     )
-    return command, descriptions
+    return command, descriptions, keeps_quotes
 
 
 def _failed_command(app: Cmd, name: str, exc: Exception) -> tuple[Command, dict[str, Description]]:
@@ -816,16 +843,15 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
     quotes_kept: set[str] = set()
     sort_key = cmd2.utils.DEFAULT_STR_SORT_KEY
     visible = sorted(app.get_visible_commands(), key=sort_key)
+    included = [name for name in visible if name not in leave_out]
     by_category: dict[str, list[Command]] = {}
-    for name in visible:
-        if name in leave_out:
-            continue
+    for name in included:
         try:
-            command, found = _describe_command(app, name)
+            command, found, keeps_quotes = _describe_command(app, name)
         except Exception as exc:  # noqa: BLE001 - one command's failure is its own
             command, found = _failed_command(app, name, exc)
         else:
-            if _keeps_quotes(app, name):
+            if keeps_quotes:
                 quotes_kept.add(command.name)
         commands.append(command)
         by_category.setdefault(command.category, []).append(command)
@@ -853,7 +879,7 @@ def build_snapshot(app: Cmd, generation: int, leave_out: Collection[str] = ()) -
         typing=TypingRules(
             allow_redirection=bool(app.allow_redirection),
             terminators=tuple(plain_text(t) for t in parser.terminators),
-            multiline_commands=tuple(plain_text(c) for c in parser.multiline_commands),
+            multiline_commands=tuple(plain_text(c) for c in parser.multiline_commands if c in included),
         ),
         quotes_kept=frozenset(quotes_kept),
         error=None,
@@ -1248,7 +1274,6 @@ class McpServerMixin(_Base):
         :param mcp_name: the name the server gives itself to a client
         :param mcp_leave_out: the names of commands which are never described
         """
-        super().__init__(*args, **kwargs)
         self.mcp_port = mcp_port
         self.mcp_name = mcp_name
         self.mcp_leave_out = frozenset(mcp_leave_out)
@@ -1258,6 +1283,10 @@ class McpServerMixin(_Base):
         self._mcp_loops = 0
         self._mcp_starting = False
         self._mcp_run = None
+        # The next constructor may call our command hooks while it is still configuring the application.
+        self._mcp_initializing = True
+        super().__init__(*args, **kwargs)
+        self._mcp_initializing = False
 
     def cmdloop(self, intro: RenderableType = "") -> int:
         """Start before the loop starts, describe the application once preloop() has returned, and stop when it ends.
@@ -1266,7 +1295,7 @@ class McpServerMixin(_Base):
         before then is served, a description left from an earlier loop included: the server answers that the
         description has not been built yet. _cmdloop() builds the first one.
         """
-        outermost = self._mcp_loops == 0 and self._mcp_depth == 0
+        outermost = self._mcp_loops == 0 and self._mcp_depth == 0 and not self._mcp_initializing
         self._mcp_loops += 1
         try:
             if outermost:
@@ -1570,7 +1599,7 @@ class McpServerMixin(_Base):
         mcp_start() which the application calls itself, before cmdloop() or without it, comes before that, so Ctrl-C there
         raises KeyboardInterrupt, which leaves the start before it has taken anything.
         """
-        if self._mcp_depth != 0 or self._mcp_starting:
+        if self._mcp_depth != 0 or self._mcp_starting or self._mcp_initializing:
             return
         with self.sigint_protection:
             warnings: list[str] = []
