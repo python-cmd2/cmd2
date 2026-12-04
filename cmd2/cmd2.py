@@ -2033,7 +2033,9 @@ class Cmd:
         """Print output using a pager.
 
         A pager is used when the terminal is interactive and may exit immediately if the output
-        fits on the screen. A pager is not used inside a script (Python or text) or when output is
+        fits on the screen. On Windows, text with non-ASCII characters is printed directly when
+        using ``more``, which can silently drop Unicode output. A custom pager can still be used.
+        A pager is not used inside a script (Python or text) or when output is
         redirected or piped, and in these cases, output is sent to `poutput`.
 
         If the pager program cannot be run, for example because it is not installed, the output
@@ -2092,6 +2094,11 @@ class Cmd:
             if console.legacy_windows:
                 # A legacy Windows console prints ANSI style sequences as text when an external pager writes them.
                 output = su.strip_style(output)
+            if sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"} and not output.isascii():
+                # Windows more can silently drop Unicode text while returning exit code 0.
+                print(output, end="", file=self.stdout, flush=True)
+                return
+
             # As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 while it runs.
             output_bytes = output.encode("utf-8", "replace")
 
