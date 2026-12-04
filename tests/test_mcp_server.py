@@ -493,6 +493,19 @@ def test_child_custom_usage_includes_trailing_parent_positional() -> None:
     assert description.help.startswith(description.usage)
 
 
+def test_reserved_positionals_keep_only_the_first_metavar_for_one_or_more_values() -> None:
+    parser = cmd2.Cmd2ArgumentParser(prog="run")
+    child = parser.add_subparsers().add_parser("show")
+    child.add_argument("row")
+    parser.add_argument("--verbose", action="store_true")
+    files = parser.add_argument("files", nargs="+", metavar=("FIRST", "MORE"))
+
+    assert vars(parser.parse_args(["--verbose", "show", "1", "notes"])) == {"row": "1", "files": ["notes"], "verbose": True}
+    [reserved] = snapshot_api._reserved_positionals(parser)
+    assert (reserved.dest, reserved.nargs, reserved.metavar) == ("files", 1, ("FIRST",))
+    assert (files.nargs, files.metavar) == ("+", ("FIRST", "MORE"))
+
+
 @pytest.mark.parametrize(
     ("nargs", "reserved", "suffix"), [("?", 0, ""), ("*", 0, ""), ("+", 1, " file"), ((2, 4), 2, " file{2}")]
 )
@@ -1627,6 +1640,22 @@ def test_a_keyboard_interrupt_from_the_first_build_leaves_the_loop_and_still_sto
     with pytest.raises(KeyboardInterrupt):
         app.cmdloop()  # the first build is in _cmdloop(), after cmd2's cmdloop() has installed its handlers
     assert (app.starts, app.stops, app._mcp._mcp_loops, app._mcp._mcp_starting) == (1, 1, 0, False)
+
+
+@pytest.mark.parametrize("already_active", [False, True])
+def test_interrupted_manual_start_preserves_previous_publication_state(already_active, monkeypatch) -> None:
+    app = RebuildApp()
+    if already_active:
+        app.mcp_start()
+    previous = app._mcp.mcp_snapshot
+    with monkeypatch.context() as patch:
+        patch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            app.mcp_start()
+
+    assert app._mcp.mcp_snapshot is previous
+    app.onecmd_plus_hooks("load")
+    assert ("extra" in _listed(app)) == already_active
 
 
 def test_a_build_which_fails_keeps_the_previous_snapshot_and_is_reported_once(monkeypatch, capsys) -> None:
