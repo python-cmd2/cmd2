@@ -4336,6 +4336,17 @@ def paging_app(outsim_app, monkeypatch, tmp_path):
         yield outsim_app, shown
 
 
+def test_ppaged_windows_more_escapes_only_unencodable_characters(paging_app, monkeypatch) -> None:
+    app, shown = paging_app
+    app.stdout.reconfigure(encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "platform", "win32")
+    app.pager = "more.com"
+
+    app.ppaged("café 漢🙂 end")
+
+    assert shown() == "café \\u6f22\\U0001f642 end\n"
+
+
 @pytest.mark.parametrize("chop", [True, False])
 def test_ppaged_shows_the_output_when_the_pager_cannot_be_run(paging_app, capfd, chop) -> None:
     """A pager which is not installed must not cost the user the output.

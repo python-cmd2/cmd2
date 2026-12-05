@@ -2036,7 +2036,8 @@ class Cmd:
 
         A pager is used when the terminal is interactive and may exit immediately if the output
         fits on the screen. On Windows, text with non-ASCII characters is printed directly when
-        using ``more``, which can silently drop Unicode output. A custom pager can still be used.
+        using ``more``, which can silently drop Unicode output. If the output stream rejects a
+        character, it is shown as a backslash escape. A custom pager can still be used.
         A pager is not used inside a script (Python or text) or when output is
         redirected or piped, and in these cases, output is sent to `poutput`.
 
@@ -2098,7 +2099,12 @@ class Cmd:
                 output = su.strip_style(output)
             if sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"} and not output.isascii():
                 # Windows more can silently drop Unicode text while returning exit code 0.
-                print(output, end="", file=self.stdout, flush=True)
+                try:
+                    self.stdout.write(output)
+                except UnicodeEncodeError:
+                    encoding = getattr(self.stdout, "encoding", None) or "ascii"
+                    self.stdout.write(output.encode(encoding, errors="backslashreplace").decode(encoding))
+                self.stdout.flush()
                 return
 
             # As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 while it runs.
