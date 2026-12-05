@@ -1747,19 +1747,29 @@ def test_history_file_bad_compression(capsys, tmp_path) -> None:
     assert "Error decompressing persistent history data" in err
 
 
-def test_history_file_bad_json(capsys, tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (b"THIS IS NOT JSON", "Error processing persistent history data"),
+        (b"[]", "Error processing persistent history data"),
+        (b"null", "Error processing persistent history data"),
+        (b"42", "Error processing persistent history data"),
+        (b"\xff", "Error decompressing persistent history data"),
+    ],
+)
+def test_history_file_bad_json(capsys, tmp_path, data, error) -> None:
     import lzma
 
-    data = b"THIS IS NOT JSON"
     compressed_data = lzma.compress(data)
 
     history_file = tmp_path / "doesntmatter"
     history_file.write_bytes(compressed_data)
 
-    cmd2.Cmd(persistent_history_file=str(history_file))
+    app = cmd2.Cmd(persistent_history_file=str(history_file))
     out, err = capsys.readouterr()
     assert not out
-    assert "Error processing persistent history data" in err
+    assert error in err
+    assert len(app.history) == 0
 
 
 def test_history_populates_pt(hist_file) -> None:

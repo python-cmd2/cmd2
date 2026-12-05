@@ -1,6 +1,8 @@
 ## 4.5.0 (TBD)
 
 - Bug Fixes
+    - Invalid UTF-8 and malformed JSON values in persistent history files now produce a warning and
+      start with empty history instead of preventing application startup.
     - Rich theme styles now display `white` and `bright_white` correctly in prompt-toolkit.
       Previously, `white` appeared bright white, and using `bright_white` raised a `ValueError` when
       cmd2 applied the theme. The fix covers both foreground and background colors.
