@@ -3932,6 +3932,16 @@ def test_macro_create_with_escaped_args(base_app) -> None:
     assert err[0].startswith("No help on {1}")
 
 
+def test_macro_escaped_arg_after_normal_arg(base_app) -> None:
+    # Create a macro with a normal argument followed by an escaped one
+    out, _err = run_cmd(base_app, 'macro create fake {1} "{{1}}"')
+    assert out == normalize("Macro 'fake' created")
+
+    # The normal argument resolves and the escaped one becomes a literal {1}
+    _out, err = run_cmd(base_app, "fake help")
+    assert err[0].startswith("No help on {1}")
+
+
 def test_macro_usage_with_missing_args(base_app) -> None:
     # Create the macro
     out, err = run_cmd(base_app, "macro create fake help {1} {2}")

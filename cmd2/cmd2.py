@@ -297,6 +297,8 @@ class CommandParsers:
                 return None
             command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
 
+            # The argparse decorators pass their own function here, which is not bound, so the spec is read from it
+            # directly: Cmd.get_argparse_command_spec() is given only bound methods.
             spec: ArgparseCommandSpec | None = getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
             if spec is None:
                 return None
@@ -2697,14 +2699,15 @@ class Cmd:
 
                     if command_func is not None and parser is not None:
                         # Get arguments for complete()
-                        spec: ArgparseCommandSpec = getattr(command_func, constants.ARGPARSE_COMMAND_ATTR_SPEC)
+                        spec = self.get_argparse_command_spec(command_func)
+                        preserve_quotes = spec is not None and spec.preserve_quotes
                         cmd_set = self.find_commandset_for_command(command)
 
                         # Create the argparse completer
                         completer = parser.completer_class(parser, self)
 
                         completer_func = functools.partial(
-                            completer.complete, tokens=raw_tokens[1:] if spec.preserve_quotes else tokens[1:], cmd_set=cmd_set
+                            completer.complete, tokens=raw_tokens[1:] if preserve_quotes else tokens[1:], cmd_set=cmd_set
                         )
                     else:
                         completer_func = self.completedefault  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
@@ -3399,8 +3402,11 @@ class Cmd:
                 to_replace = "{" + macro_arg.number_str + "}"
                 replacement = statement.argv[int(macro_arg.number_str)]
 
-            parts = resolved.rsplit(to_replace, maxsplit=1)
-            resolved = parts[0] + replacement + parts[1]
+            # Replace the occurrence at the recorded index instead of searching for the last
+            # one. A replacement's text can contain what looks like another placeholder (such
+            # as an unescaped one), which would fool a search and resolve the wrong instance.
+            end_index = macro_arg.start_index + len(to_replace)
+            resolved = resolved[: macro_arg.start_index] + replacement + resolved[end_index:]
 
         # Append extra arguments and use statement.arg_list since these arguments need their quotes preserved
         for stmt_arg in statement.arg_list[macro.minimum_arg_count :]:
@@ -3682,6 +3688,30 @@ class Cmd:
             category = getattr(defining_cls, "DEFAULT_CATEGORY", self.DEFAULT_CATEGORY)
 
         return category
+
+    def get_argparse_command_spec(self, func: BoundCommandFunc[...]) -> ArgparseCommandSpec | None:
+        """Return the spec which an argparse decorator recorded for a command.
+
+        [@with_argparser][cmd2.with_argparser] and [@with_annotated][cmd2.with_annotated] record
+        the source of the command's parser and whether argparse is given the command's arguments
+        with their quotes (``preserve_quotes``). The spec's fields cannot be reassigned. Its
+        ``parser_source`` is shared by every application:
+
+        - for ``@with_argparser``, the parser or the factory which the decorator was given
+        - for ``@with_annotated``, a factory which cmd2 made from the command's type hints, not the
+          command's function
+
+        The parser which this application's command uses is ``self.command_parsers.get(func)``, and
+        is the one to change.
+
+        :param func: the bound ``do_*`` method of the command, as returned by
+                     [get_command_func()][cmd2.Cmd.get_command_func]. While a command is disabled,
+                     the function which stands in for it carries its spec.
+        :return: the command's spec, or None for a command which neither decorator made, such as one
+                 made with [@with_argument_list][cmd2.with_argument_list]
+        """
+        spec: ArgparseCommandSpec | None = getattr(func, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
+        return spec
 
     def onecmd(self, statement: Statement | str, *, add_to_history: bool = True) -> bool:
         """Execute the actual do_* method for a command.
@@ -5766,7 +5796,7 @@ class Cmd:
         Index and range errors propagate to the caller. Empty selections return an empty dictionary.
         """
         if args.arg:
-            if args.arg.startswith(r"/") and args.arg.endswith(r"/"):
+            if len(args.arg) > 1 and args.arg.startswith(r"/") and args.arg.endswith(r"/"):
                 return self.history.regex_search(args.arg, args.all)
             if re.fullmatch(r"-?[0-9]+", args.arg):
                 try:
@@ -5839,7 +5869,7 @@ class Cmd:
         try:
             import lzma as decompress_lib
 
-            decompress_exceptions: tuple[type[Exception], ...] = (decompress_lib.LZMAError,)
+            decompress_exceptions: tuple[type[Exception], ...] = (decompress_lib.LZMAError, UnicodeDecodeError)
         except ModuleNotFoundError:  # pragma: no cover
             import bz2 as decompress_lib  # type: ignore[no-redef]
 
@@ -5859,7 +5889,7 @@ class Cmd:
 
         try:
             self.history = History.from_json(history_json)
-        except (json.JSONDecodeError, KeyError, ValueError) as ex:
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as ex:
             self.perror(
                 f"Error processing persistent history data '{hist_file}': {ex}\n"
                 f"The history file will be recreated when this application exits."
