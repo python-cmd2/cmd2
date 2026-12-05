@@ -5862,7 +5862,7 @@ class Cmd:
         try:
             import lzma as decompress_lib
 
-            decompress_exceptions: tuple[type[Exception], ...] = (decompress_lib.LZMAError,)
+            decompress_exceptions: tuple[type[Exception], ...] = (decompress_lib.LZMAError, UnicodeDecodeError)
         except ModuleNotFoundError:  # pragma: no cover
             import bz2 as decompress_lib  # type: ignore[no-redef]
 
@@ -5882,7 +5882,7 @@ class Cmd:
 
         try:
             self.history = History.from_json(history_json)
-        except (json.JSONDecodeError, KeyError, ValueError) as ex:
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as ex:
             self.perror(
                 f"Error processing persistent history data '{hist_file}': {ex}\n"
                 f"The history file will be recreated when this application exits."
