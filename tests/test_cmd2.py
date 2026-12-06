@@ -4213,11 +4213,31 @@ def test_ppaged_with_pager(outsim_app, monkeypatch, chop) -> None:
     assert expected_cmd == popen_mock.call_args_list[0].args[0]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows more.exe behavior")
+@pytest.mark.parametrize("chop", [False, True])
+def test_ppaged_preserves_unicode_with_windows_more(outsim_app, monkeypatch, chop) -> None:
+    """Windows more can exit successfully without printing the Unicode text."""
+    monkeypatch.setattr(outsim_app, "stdin", mock.MagicMock())
+    stdout = mock.MagicMock()
+    monkeypatch.setattr(outsim_app, "stdout", stdout)
+    monkeypatch.setattr(outsim_app, "pager", "more")
+    monkeypatch.setattr(outsim_app, "pager_chop", "more")
+    popen = mock.MagicMock()
+    monkeypatch.setattr("subprocess.Popen", popen)
+
+    text = "\u6f22" * 100 + " END"
+    outsim_app.ppaged(text, chop=chop)
+
+    popen.assert_not_called()
+    assert text in "".join(call.args[0] for call in stdout.write.call_args_list)
+
+
 def test_ppaged_pages_utf8_in_a_utf8_console(outsim_app, monkeypatch) -> None:
     """As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 until the pager has exited.
 
-    The pager there is more, which decodes with the console's code page.
+    A custom pager still receives UTF-8 on Windows.
     """
+    monkeypatch.setattr(outsim_app, "pager", "custom-pager")
     stdin_mock = mock.MagicMock()
     stdin_mock.isatty.return_value = True
     monkeypatch.setattr(outsim_app, "stdin", stdin_mock)
@@ -4314,6 +4334,17 @@ def paging_app(outsim_app, monkeypatch, tmp_path):
             return terminal.read()
 
         yield outsim_app, shown
+
+
+def test_ppaged_windows_more_escapes_only_unencodable_characters(paging_app, monkeypatch) -> None:
+    app, shown = paging_app
+    app.stdout.reconfigure(encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "platform", "win32")
+    app.pager = "more.com"
+
+    app.ppaged("café 漢🙂 end")
+
+    assert shown() == "café \\u6f22\\U0001f642 end\n"
 
 
 @pytest.mark.parametrize("chop", [True, False])
