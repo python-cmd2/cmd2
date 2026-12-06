@@ -64,6 +64,9 @@ each:
       command
 - [hooks.py](https://github.com/python-cmd2/cmd2/blob/main/examples/hooks.py)
     - Shows how to use various `cmd2` application lifecycle hooks
+- [mcp_server.py](https://github.com/python-cmd2/cmd2/blob/main/examples/mcp_server.py)
+    - A fleet console that enables the built-in read-only MCP server. Run it with
+      `uv run --extra mcp examples/mcp_server.py`
 - [migrating.py](https://github.com/python-cmd2/cmd2/blob/main/examples/migrating.py)
     - A simple `cmd` application that you can migrate to `cmd2` by changing one line
 - [modular_commandsets.py](https://github.com/python-cmd2/cmd2/blob/main/examples/modular_commandsets.py)

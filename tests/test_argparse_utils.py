@@ -633,6 +633,25 @@ def test_update_prog() -> None:
             assert action.choices["alias1"].prog == sub1.prog
 
 
+def test_update_prog_lists_finite_choices_in_child_usage() -> None:
+    parser = Cmd2ArgumentParser()
+    parser.add_argument("color", choices=("red", "blue"))
+    child = parser.add_subparsers().add_parser("show")
+    parser.update_prog("pick")
+    assert child.prog == "pick {red,blue} show"
+    assert parser.parse_args(["blue", "show"]).color == "blue"
+
+
+def test_update_prog_leaves_one_shot_choices_for_parsing() -> None:
+    parser = Cmd2ArgumentParser()
+    color = parser.add_argument("color")
+    child = parser.add_subparsers().add_parser("show")
+    color.choices = iter(["red", "blue"])
+    parser.update_prog("pick")
+    assert child.prog == "pick color show"
+    assert parser.parse_args(["red", "show"]).color == "red"
+
+
 def test_parser_output_to_context_manager() -> None:
     """Test that output_to() correctly shadows and restores current_output_file."""
     import io

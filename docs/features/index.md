@@ -16,6 +16,7 @@
 - [History](history.md)
 - [Hooks](hooks.md)
 - [Initialization](initialization.md)
+- [MCP Server](mcp_server.md)
 - [Miscellaneous Features](misc.md)
 - [Modular Commands](modular_commands.md)
 - [Multiline Commands](multiline_commands.md)

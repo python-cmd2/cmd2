@@ -50,6 +50,7 @@ from code import InteractiveConsole
 from collections import deque
 from collections.abc import (
     Callable,
+    Collection,
     Iterable,
     Mapping,
     Sequence,
@@ -224,6 +225,8 @@ from .utils import (
 if TYPE_CHECKING:  # pragma: no cover
     from prompt_toolkit.buffer import Buffer
 
+    from ._mcp_server import McpServer
+
 
 # Errors raised when prompt-toolkit can't use a terminal. For example, GitHub Actions on Windows reports
 # isatty() as True but has no real console.
@@ -397,6 +400,9 @@ class Cmd:
         include_ipy: bool = False,
         include_py: bool = False,
         intro: RenderableType = "",
+        mcp_port: int | None = None,
+        mcp_name: str = "cmd2 application",
+        mcp_leave_out: Collection[str] = (),
         multiline_commands: Iterable[str] | None = None,
         persistent_history_file: str = "",
         persistent_history_length: int = 1000,
@@ -441,6 +447,11 @@ class Cmd:
         :param include_ipy: should the "ipy" command be included for an embedded IPython shell
         :param include_py: should the "py" command be included for an embedded Python shell
         :param intro: introduction to display at startup
+        :param mcp_port: enable the read-only, loopback MCP server on this port during cmdloop().
+                         Use 0 for an available port. The default, None, disables MCP.
+                         Install the optional ``cmd2[mcp]`` extra to run the server.
+        :param mcp_name: application name reported to MCP clients
+        :param mcp_leave_out: command names to exclude from MCP discovery
         :param multiline_commands: Iterable of commands allowed to accept multi-line input
         :param persistent_history_file: file path to load a persistent cmd2 command history from
         :param persistent_history_length: max number of history items to write
@@ -465,6 +476,8 @@ class Cmd:
                             and you want terminators to be treated as literals by the parser,
                             then set this to None.
         """
+        self._mcp: McpServer | None = None
+
         # Check if py or ipy need to be disabled in this instance
         if not include_py:
             setattr(self, "do_py", None)  # noqa: B010
@@ -753,6 +766,34 @@ class Cmd:
 
         # the current command being executed
         self.current_command: Statement | None = None
+
+        if mcp_port is not None:
+            from . import _mcp_server
+
+            self._mcp = _mcp_server.McpServer(self, port=mcp_port, name=mcp_name, leave_out=mcp_leave_out)
+
+    def mcp_start(self) -> None:
+        """Start the configured read-only MCP server when driving commands without cmdloop().
+
+        Use [cmd2.Cmd.mcp_url][] or [cmd2.Cmd.mcp_status][] to check startup.
+        """
+        if self._mcp is None:
+            raise ValueError("Configure mcp_port when constructing Cmd to enable the MCP server")
+        self._mcp.mcp_start()
+
+    def mcp_stop(self) -> None:
+        """Stop this application's MCP server and release its listener. Safe to call repeatedly."""
+        if self._mcp is not None:
+            self._mcp.mcp_stop()
+
+    @property
+    def mcp_url(self) -> str | None:
+        """Loopback URL of the running MCP server, or None if it is not serving."""
+        return self._mcp.mcp_url if self._mcp is not None else None
+
+    def mcp_status(self) -> list[str]:
+        """Return human-readable lines describing the MCP listener and its latest snapshot."""
+        return self._mcp.mcp_status() if self._mcp is not None else ["No MCP server: no port was configured"]
 
     def _should_continue_multiline(self) -> bool:
         """Return whether prompt-toolkit should continue prompting the user for a multiline command."""
@@ -3118,6 +3159,9 @@ class Cmd:
         stop = False
         statement = None
 
+        mcp = self._mcp
+        if mcp is not None:
+            mcp._mcp_depth += 1
         try:
             # Convert the line into a Statement
             statement = self._input_line_to_statement(line)
@@ -3221,6 +3265,10 @@ class Cmd:
                 raise ex.wrapped_ex from None
             except Exception as ex:  # noqa: BLE001
                 self.pexcept(ex)
+            finally:
+                if mcp is not None:
+                    mcp._mcp_depth -= 1
+                    mcp._mcp_rebuild()
 
         return stop
 
@@ -4075,6 +4123,8 @@ class Cmd:
             # pre_prompt() are considered current.
             self._alert_prompt_timestamp = time.monotonic()
             self.pre_prompt()
+            if self._mcp is not None:
+                self._mcp._mcp_rebuild()
 
             # Start alerter thread if it's not already running.
             if self._alert_thread is None or not self._alert_thread.is_alive():
@@ -6442,33 +6492,30 @@ class Cmd:
             original_sigterm_handler = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGTERM, self.termination_signal_handler)
 
-        # Always run the preloop first
-        for func in self._preloop_hooks:
-            func()
-        self.preloop()
+        mcp = self._mcp
+        try:
+            with mcp.command_loop() if mcp is not None else contextlib.nullcontext():
+                for func in self._preloop_hooks:
+                    func()
+                self.preloop()
 
-        # If an intro was supplied in the method call, allow it to override the default
-        if intro:
-            self.intro = intro
+                if intro:
+                    self.intro = intro
+                if self.intro:
+                    self.poutput(self.intro)
 
-        # Print the intro, if there is one, right after the preloop
-        if self.intro:
-            self.poutput(self.intro)
+                if mcp is not None:
+                    mcp.preloop_finished()
+                self._cmdloop()
 
-        # And then call _cmdloop() to enter the main loop
-        self._cmdloop()
-
-        # Run the postloop() no matter what
-        for func in self._postloop_hooks:
-            func()
-        self.postloop()
-
-        # Restore original signal handlers
-        signal.signal(signal.SIGINT, original_sigint_handler)
-
-        if not sys.platform.startswith("win"):
-            signal.signal(signal.SIGHUP, original_sighup_handler)
-            signal.signal(signal.SIGTERM, original_sigterm_handler)
+                for func in self._postloop_hooks:
+                    func()
+                self.postloop()
+        finally:
+            signal.signal(signal.SIGINT, original_sigint_handler)
+            if not sys.platform.startswith("win"):
+                signal.signal(signal.SIGHUP, original_sighup_handler)
+                signal.signal(signal.SIGTERM, original_sigterm_handler)
 
         return self.exit_code
 

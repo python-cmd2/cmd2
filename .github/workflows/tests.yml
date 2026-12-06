@@ -68,6 +68,10 @@ jobs:
           allow-prereleases: true
       - name: Install the project
         run: uv sync --no-default-groups --group test
+      - name: Verify the base installation has no MCP SDK
+        run:
+          uv run --no-sync python -c "from importlib.util import find_spec; assert find_spec('mcp')
+          is None"
 
       # faulthandler_timeout in pyproject.toml makes pytest print the stack of every thread once a
       # test has run for a minute. A test which hangs keeps the job going until its timeout, above.
@@ -92,14 +96,58 @@ jobs:
           use_oidc: true
           verbose: true
 
+  mcp-tests:
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.15"]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      # With this set, a test which needs the SDK fails where the SDK is missing. It is not skipped.
+      CMD2_MCP_TESTS_NEED_SDK: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Needed for setuptools_scm to work correctly
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+      - name: Install the project with the MCP extra
+        run: uv sync --no-default-groups --group test --extra mcp
+
+      - name: Run MCP server and example tests
+        run: >-
+          uv run --no-sync python -Xutf8 -m pytest tests/test_mcp_server.py -rs
+      - name: Upload MCP coverage to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage.xml
+          flags: unittests
+          use_oidc: true
+
   # Single stable status check for the whole test matrix, so branch protection
   # doesn't need updating every time the OS/Python matrix changes.
   all-tests-passed:
     name: All Tests Passed
     if: always()
-    needs: [tests]
+    needs: [tests, mcp-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any matrix job did not succeed
-        if: needs.tests.result != 'success'
+        if: needs.tests.result != 'success' || needs.mcp-tests.result != 'success'
         run: exit 1
