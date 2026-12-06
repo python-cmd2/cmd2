@@ -45,7 +45,8 @@ jobs:
         run: |
           # Count the test jobs no runner took, and the ones which did not pass for another reason.
           counts=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '
-            [.jobs[] | select(.name | startswith("tests (")) | select(.conclusion != "success")] as $bad
+            [.jobs[] | select(.name | startswith("tests (") or startswith("example-tests ("))
+                     | select(.conclusion != "success")] as $bad
             | [$bad[] | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)] as $unacquired
             | "\($unacquired | length) \(($bad | length) - ($unacquired | length))"')
           read -r unacquired failed <<< "$counts"

@@ -32,6 +32,11 @@ dashboards and panels that show realtime status and other information. See
 [Embedding in Textual](https://cmd2.readthedocs.io/en/latest/examples/embedding_in_textual/) for an
 example.
 
+An AI assistant can use the Model Context Protocol (MCP) to discover the commands, arguments, and
+aliases available in a running `cmd2` application. The read-only
+[MCP server example](examples/mcp_server.py) shows how. Follow the
+[setup guide](docs/examples/mcp_server.md) to connect a client or add the server to your own app.
+
 ## Quick start
 
 Install `cmd2`:
