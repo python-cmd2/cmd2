@@ -72,6 +72,42 @@ def test_natural_sort() -> None:
     assert cu.natural_sort(my_list) == ["a1", "A2", "a3", "A11", "a22"]
 
 
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_quote_specific_tokens_iterable(use_iterator: bool) -> None:
+    tokens = ["unchanged", "first token", "second token", "first token"]
+    selected = ["first token", "second token"]
+
+    cu.quote_specific_tokens(tokens, iter(selected) if use_iterator else selected)
+
+    assert tokens == ["unchanged", '"first token"', '"second token"', '"first token"']
+
+
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_unquote_specific_tokens_iterable(use_iterator: bool) -> None:
+    tokens = ['"unchanged"', '"first token"', "'second token'", "'first token'"]
+    selected = ["first token", "second token"]
+
+    cu.unquote_specific_tokens(tokens, iter(selected) if use_iterator else selected)
+
+    assert tokens == ['"unchanged"', "first token", "second token", "first token"]
+
+
+def test_quote_specific_tokens_string_selection() -> None:
+    tokens = ["first", "first token", "second token", "unchanged", ""]
+
+    cu.quote_specific_tokens(tokens, "first token second token")
+
+    assert tokens == ['"first"', '"first token"', '"second token"', "unchanged", '""']
+
+
+def test_unquote_specific_tokens_string_selection() -> None:
+    tokens = ['"first"', '"first token"', "'second token'", '"unchanged"', '""']
+
+    cu.unquote_specific_tokens(tokens, "first token second token")
+
+    assert tokens == ["first", "first token", "second token", '"unchanged"', ""]
+
+
 @pytest.fixture
 def stdout_sim():
     return cu.StdSim(sys.stdout, echo=True)
