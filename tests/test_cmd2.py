@@ -337,25 +337,45 @@ def test_set_traceback_width(base_app: cmd2.Cmd) -> None:
     assert "must be an integer or None" in err[0]
 
 
-def test_set_with_choices(base_app) -> None:
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_set_with_choices(base_app, use_iterator: bool) -> None:
     """Test choices validation of Settables"""
     fake_choices = ["valid", "choices"]
     base_app.fake = fake_choices[0]
 
-    fake_settable = cmd2.Settable("fake", type(base_app.fake), "fake description", base_app, choices=fake_choices)
+    fake_settable = cmd2.Settable(
+        "fake",
+        type(base_app.fake),
+        "fake description",
+        base_app,
+        choices=iter(fake_choices) if use_iterator else fake_choices,
+    )
     base_app.add_settable(fake_settable)
 
-    # Try a valid choice
-    out, err = run_cmd(base_app, f"set fake {fake_choices[1]}")
-    assert base_app.last_result is True
-    assert not err
-    assert out[0].startswith("fake")
-    assert out[0].endswith(f"─> {fake_choices[1]!r}")
+    # Repeated completion must not consume the choices used for validation.
+    line = "set fake "
+    for _ in range(2):
+        completions = base_app.complete("", line, len(line), len(line))
+        assert sorted(completions.to_strings()) == sorted(fake_choices)
+
+    # Every choice remains valid after previous successful assignments.
+    for value in [fake_choices[1], fake_choices[0], fake_choices[1]]:
+        out, err = run_cmd(base_app, f"set fake {value}")
+        assert base_app.last_result is True
+        assert not err
+        assert out[0].startswith("fake")
+        assert out[0].endswith(f"─> {value!r}")
 
     # Try an invalid choice
     _out, err = run_cmd(base_app, "set fake bad_value")
     assert base_app.last_result is False
     assert err[0].startswith("Error setting fake: invalid choice")
+    assert all(repr(value) in err[0] for value in fake_choices)
+
+    # An invalid assignment must not consume the allowed choices either.
+    _out, err = run_cmd(base_app, f"set fake {fake_choices[0]}")
+    assert base_app.last_result is True
+    assert not err
 
 
 def test_set_with_rich_description(base_app) -> None:

@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest import (
     mock,
 )
@@ -70,6 +71,26 @@ def test_natural_sort() -> None:
     assert cu.natural_sort(my_list) == ["A", "café", "micro", "unity", "X0", "x1", "X2", "X11", "x22", "µ"]
     my_list = ["a3", "a22", "A2", "A11", "a1"]
     assert cu.natural_sort(my_list) == ["a1", "A2", "a3", "A11", "a22"]
+
+
+def test_settable_iterator_choices_unhashable() -> None:
+    obj = SimpleNamespace(value=[])
+    setting = cu.Settable("value", list, "Values", obj, choices=iter([[1], [2]]))
+
+    for value in [[1], [2], [1]]:
+        setting.value = value
+        assert obj.value == value
+
+
+def test_settable_choices_remain_mutable() -> None:
+    obj = SimpleNamespace(value="first")
+    choices = ["first"]
+    setting = cu.Settable("value", str, "Values", obj, choices=choices)
+    choices.append("second")
+
+    setting.value = "second"
+
+    assert obj.value == "second"
 
 
 @pytest.fixture

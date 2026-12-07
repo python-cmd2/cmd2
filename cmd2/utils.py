@@ -16,6 +16,7 @@ from collections.abc import (
     Callable,
     Generator,
     Iterable,
+    Iterator,
     MutableSequence,
     Sequence,
 )
@@ -153,7 +154,7 @@ class Settable:
         self.settable_obj = settable_object
         self.settable_attrib_name = settable_attrib_name if settable_attrib_name is not None else name
         self.onchange_cb = onchange_cb
-        self.choices = choices
+        self.choices = tuple(choices) if isinstance(choices, Iterator) else choices
         self.choices_provider = choices_provider
         self.completer = completer
 

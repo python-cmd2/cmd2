@@ -1,6 +1,8 @@
 ## 4.5.0 (TBD)
 
 - Bug Fixes
+    - `Settable` choices supplied as an iterator now remain available for repeated assignments,
+      invalid-choice messages, and tab completion.
     - Invalid UTF-8 and malformed JSON values in persistent history files now produce a warning and
       start with empty history instead of preventing application startup.
     - Rich theme styles now display `white` and `bright_white` correctly in prompt-toolkit.
