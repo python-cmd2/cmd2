@@ -18,7 +18,10 @@ from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
 
-from cmd2 import Cmd, command_toolbar
+import cmd2.cmd2
+from cmd2 import Cmd, Color, command_toolbar
+from cmd2 import rich_utils as ru
+from cmd2 import string_utils as su
 
 from .conftest import RecordingOutput, Terminal
 from .test_pager import send_keys
@@ -1277,6 +1280,46 @@ def test_builtin_pager_is_used_after_the_external_pager_could_not_be_run(toolbar
         app.ppaged("row\n" * 200)
     page.assert_called_once()
     external.assert_not_called()
+
+
+class WindowsSys:
+    """The sys module, except that it says the platform is Windows."""
+
+    platform = "win32"
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(sys, name)
+
+
+def test_builtin_pager_is_given_what_windows_keeps_from_an_external_pager(toolbar_app, monkeypatch) -> None:
+    """Two things which ppaged() does on Windows are for an external pager only.
+
+    It strips styles on a legacy console, where an external pager would print them as text. It prints text which is
+    not ASCII without paging when the pager is more, which can drop such text. The built-in pager draws styles itself
+    and runs no program, so it is given the output as it is.
+    """
+    app, _, output = toolbar_app
+    app.use_builtin_pager = True
+    app.pager = app.pager_chop = "more"
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: True)
+    monkeypatch.setattr(ru, "ALLOW_STYLE", ru.AllowStyle.ALWAYS)
+    with (
+        mock.patch.object(command_toolbar.CommandToolbar, "page") as page,
+        mock.patch("subprocess.Popen") as external,
+        app._command_toolbar_context(),
+        monkeypatch.context() as windows,
+    ):
+        # Only ppaged() is told that this is Windows: the change is undone before the toolbar stops.
+        windows.setattr(cmd2.cmd2, "sys", WindowsSys())
+        app.ppaged(su.stylize("\u6f22\u5b57", Color.GREEN))
+    page.assert_called_once()
+    paged = page.call_args.args[0]
+    assert "\u6f22\u5b57" in paged
+    assert "\x1b[" in paged
+    external.assert_not_called()
+    assert "\u6f22" not in output.getvalue()
 
 
 def test_external_pager_suspends_shared_application(toolbar_app, monkeypatch) -> None:
