@@ -134,7 +134,8 @@ class Settable:
         They correspond to the same settings in argparse-based completion. A maximum
         of one of these should be provided.
 
-        :param choices: iterable of accepted values
+        :param choices: iterable of accepted values. Non-container iterables are copied into a tuple when
+                        the Settable is created. Use choices_provider for values that change later.
         :param choices_provider: function that provides choices for this argument
         :param completer: completion function that provides choices for this argument
         """
@@ -154,7 +155,7 @@ class Settable:
         self.settable_obj = settable_object
         self.settable_attrib_name = settable_attrib_name if settable_attrib_name is not None else name
         self.onchange_cb = onchange_cb
-        self.choices = choices
+        self.choices = tuple(choices) if choices is not None and not isinstance(choices, Container) else choices
         self.choices_provider = choices_provider
         self.completer = completer
 

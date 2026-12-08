@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from types import SimpleNamespace
 from unittest import (
     mock,
 )
@@ -109,6 +110,33 @@ def test_specific_tokens_one_shot_iterable(unquote: bool) -> None:
         tokens = ["unchanged", "first token", "second token", "first token"]
         cu.quote_specific_tokens(tokens, OneShotSelection())
         assert tokens == ["unchanged", '"first token"', '"second token"', '"first token"']
+
+
+@pytest.mark.parametrize("use_wrapper", [False, True])
+def test_settable_iterator_choices_unhashable(use_wrapper: bool) -> None:
+    values = iter([[1], [2]])
+
+    class OneShotChoices:
+        def __iter__(self) -> Iterator[list[int]]:
+            return values
+
+    obj = SimpleNamespace(value=[])
+    setting = cu.Settable("value", list, "Values", obj, choices=OneShotChoices() if use_wrapper else values)
+
+    for value in [[1], [2], [1]]:
+        setting.value = value
+        assert obj.value == value
+
+
+def test_settable_choices_remain_mutable() -> None:
+    obj = SimpleNamespace(value="first")
+    choices = ["first"]
+    setting = cu.Settable("value", str, "Values", obj, choices=choices)
+    choices.append("second")
+
+    setting.value = "second"
+
+    assert obj.value == "second"
 
 
 @pytest.fixture
