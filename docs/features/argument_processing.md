@@ -37,6 +37,19 @@ All of these decorators accept an optional **preserve_quotes** argument which de
 Setting this argument to `True` is useful for cases where you are passing the arguments to another
 command which might have its own argument parsing.
 
+For a command made with `@with_argparser` or `@with_annotated`,
+[get_argparse_command_spec()][cmd2.Cmd.get_argparse_command_spec] returns what the decorator
+recorded, so code which describes an application's commands can ask whether argparse is given a
+command's arguments with their quotes. Get the command's function from
+[get_command_func()][cmd2.Cmd.get_command_func], and skip a name for which there is none:
+
+```py
+func = self.get_command_func(name)
+if func is not None:
+    spec = self.get_argparse_command_spec(func)
+    keeps_quotes = spec is not None and spec.preserve_quotes
+```
+
 ## with_argparser decorator
 
 The [@with_argparser][cmd2.with_argparser] decorator can accept the following for its first

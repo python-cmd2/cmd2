@@ -337,25 +337,45 @@ def test_set_traceback_width(base_app: cmd2.Cmd) -> None:
     assert "must be an integer or None" in err[0]
 
 
-def test_set_with_choices(base_app) -> None:
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_set_with_choices(base_app, use_iterator: bool) -> None:
     """Test choices validation of Settables"""
     fake_choices = ["valid", "choices"]
     base_app.fake = fake_choices[0]
 
-    fake_settable = cmd2.Settable("fake", type(base_app.fake), "fake description", base_app, choices=fake_choices)
+    fake_settable = cmd2.Settable(
+        "fake",
+        type(base_app.fake),
+        "fake description",
+        base_app,
+        choices=iter(fake_choices) if use_iterator else fake_choices,
+    )
     base_app.add_settable(fake_settable)
 
-    # Try a valid choice
-    out, err = run_cmd(base_app, f"set fake {fake_choices[1]}")
-    assert base_app.last_result is True
-    assert not err
-    assert out[0].startswith("fake")
-    assert out[0].endswith(f"─> {fake_choices[1]!r}")
+    # Repeated completion must not consume the choices used for validation.
+    line = "set fake "
+    for _ in range(2):
+        completions = base_app.complete("", line, len(line), len(line))
+        assert sorted(completions.to_strings()) == sorted(fake_choices)
+
+    # Every choice remains valid after previous successful assignments.
+    for value in [fake_choices[1], fake_choices[0], fake_choices[1]]:
+        out, err = run_cmd(base_app, f"set fake {value}")
+        assert base_app.last_result is True
+        assert not err
+        assert out[0].startswith("fake")
+        assert out[0].endswith(f"─> {value!r}")
 
     # Try an invalid choice
     _out, err = run_cmd(base_app, "set fake bad_value")
     assert base_app.last_result is False
     assert err[0].startswith("Error setting fake: invalid choice")
+    assert all(repr(value) in err[0] for value in fake_choices)
+
+    # An invalid assignment must not consume the allowed choices either.
+    _out, err = run_cmd(base_app, f"set fake {fake_choices[0]}")
+    assert base_app.last_result is True
+    assert not err
 
 
 def test_set_with_rich_description(base_app) -> None:
@@ -592,6 +612,20 @@ def test_run_script_with_invalid_file(base_app, request) -> None:
     test_dir = os.path.dirname(request.module.__file__)
     _out, err = run_cmd(base_app, f"run_script {test_dir}")
     assert "Problem accessing script from " in err[0]
+    assert base_app.last_result is False
+
+
+def test_run_script_with_directory_of_no_size(base_app, tmp_path, monkeypatch) -> None:
+    """A directory which reports a size of zero is still not an empty script.
+
+    Windows reported that size in CI for the directory these tests are in, and run_script said nothing.
+    """
+    monkeypatch.setattr(os.path, "getsize", lambda path: 0)
+
+    _out, err = run_cmd(base_app, f"run_script {su.quote(str(tmp_path))}")
+
+    assert "Problem accessing script from " in err[0]
+    assert "is a directory" in err[0]
     assert base_app.last_result is False
 
 
@@ -3984,6 +4018,16 @@ def test_macro_create_with_escaped_args(base_app) -> None:
     assert err[0].startswith("No help on {1}")
 
 
+def test_macro_escaped_arg_after_normal_arg(base_app) -> None:
+    # Create a macro with a normal argument followed by an escaped one
+    out, _err = run_cmd(base_app, 'macro create fake {1} "{{1}}"')
+    assert out == normalize("Macro 'fake' created")
+
+    # The normal argument resolves and the escaped one becomes a literal {1}
+    _out, err = run_cmd(base_app, "fake help")
+    assert err[0].startswith("No help on {1}")
+
+
 def test_macro_usage_with_missing_args(base_app) -> None:
     # Create the macro
     out, err = run_cmd(base_app, "macro create fake help {1} {2}")
@@ -4255,11 +4299,31 @@ def test_ppaged_with_pager(outsim_app, monkeypatch, chop) -> None:
     assert expected_cmd == popen_mock.call_args_list[0].args[0]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows more.exe behavior")
+@pytest.mark.parametrize("chop", [False, True])
+def test_ppaged_preserves_unicode_with_windows_more(outsim_app, monkeypatch, chop) -> None:
+    """Windows more can exit successfully without printing the Unicode text."""
+    monkeypatch.setattr(outsim_app, "stdin", mock.MagicMock())
+    stdout = mock.MagicMock()
+    monkeypatch.setattr(outsim_app, "stdout", stdout)
+    monkeypatch.setattr(outsim_app, "pager", "more")
+    monkeypatch.setattr(outsim_app, "pager_chop", "more")
+    popen = mock.MagicMock()
+    monkeypatch.setattr("subprocess.Popen", popen)
+
+    text = "\u6f22" * 100 + " END"
+    outsim_app.ppaged(text, chop=chop)
+
+    popen.assert_not_called()
+    assert text in "".join(call.args[0] for call in stdout.write.call_args_list)
+
+
 def test_ppaged_pages_utf8_in_a_utf8_console(outsim_app, monkeypatch) -> None:
     """As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 until the pager has exited.
 
-    The pager there is more, which decodes with the console's code page.
+    A custom pager still receives UTF-8 on Windows.
     """
+    monkeypatch.setattr(outsim_app, "pager", "custom-pager")
     stdin_mock = mock.MagicMock()
     stdin_mock.isatty.return_value = True
     monkeypatch.setattr(outsim_app, "stdin", stdin_mock)
@@ -4289,6 +4353,49 @@ def test_ppaged_pages_utf8_in_a_utf8_console(outsim_app, monkeypatch) -> None:
     assert events == ["utf-8 console", "pager started", "pager exited", "restored"]
 
 
+@pytest.mark.parametrize(
+    ("legacy_windows", "allow_style", "expect_ansi"),
+    [
+        (True, ru.AllowStyle.TERMINAL, False),
+        (False, ru.AllowStyle.TERMINAL, True),
+        (False, ru.AllowStyle.NEVER, False),
+        (True, ru.AllowStyle.ALWAYS, False),
+    ],
+)
+def test_ppaged_strips_style_only_on_legacy_windows(
+    outsim_app,
+    monkeypatch,
+    legacy_windows: bool,
+    allow_style: ru.AllowStyle,
+    expect_ansi: bool,
+) -> None:
+    """An external pager on a legacy Windows console cannot interpret ANSI style sequences."""
+    stdin_mock = mock.MagicMock()
+    stdin_mock.isatty.return_value = True
+    monkeypatch.setattr(outsim_app, "stdin", stdin_mock)
+    stdout_mock = mock.MagicMock()
+    stdout_mock.isatty.return_value = True
+    monkeypatch.setattr(outsim_app, "stdout", stdout_mock)
+    if not sys.platform.startswith("win") and os.environ.get("TERM") is None:
+        monkeypatch.setenv("TERM", "simulated")
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: legacy_windows)
+    monkeypatch.setattr(ru, "ALLOW_STYLE", allow_style)
+
+    popen_mock = mock.MagicMock(name="Popen")
+    monkeypatch.setattr("subprocess.Popen", popen_mock)
+
+    outsim_app.ppaged(
+        su.stylize("row 0", Color.GREEN),
+        "plain",
+        Text("bold red", style="bold red"),
+    )
+    paged = popen_mock.return_value.communicate.call_args.args[0]
+    if expect_ansi:
+        assert paged == b"\x1b[32mrow 0\x1b[0m plain \x1b[1;31mbold red\x1b[0m\n"
+    else:
+        assert paged == b"row 0 plain bold red\n"
+
+
 class FakeTerminal(io.TextIOWrapper):
     """A real file which says it is a terminal, so that a pager's shell can be given it to write to."""
 
@@ -4313,6 +4420,17 @@ def paging_app(outsim_app, monkeypatch, tmp_path):
             return terminal.read()
 
         yield outsim_app, shown
+
+
+def test_ppaged_windows_more_escapes_only_unencodable_characters(paging_app, monkeypatch) -> None:
+    app, shown = paging_app
+    app.stdout.reconfigure(encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "platform", "win32")
+    app.pager = "more.com"
+
+    app.ppaged("café 漢🙂 end")
+
+    assert shown() == "café \\u6f22\\U0001f642 end\n"
 
 
 @pytest.mark.parametrize("chop", [True, False])

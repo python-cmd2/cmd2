@@ -1415,6 +1415,22 @@ class TestRichToPtColor:
         c = Color.from_ansi(2)
         assert pt_utils.rich_to_pt_color(c) == "ansigreen"
 
+    def test_rich_to_pt_color_white_is_not_bright_white(self):
+        from rich.color import Color
+
+        # Rich's "white" is SGR 37, which prompt_toolkit calls "ansigray". Its "ansiwhite" is SGR 97.
+        assert pt_utils.rich_to_pt_color(Color.parse("white")) == "ansigray"
+        assert pt_utils.rich_to_pt_color(Color.parse("bright_white")) == "ansiwhite"
+
+    def test_rich_to_pt_color_standard_colors_are_valid(self):
+        from prompt_toolkit.styles import Style
+        from rich.color import Color
+
+        # prompt_toolkit raises ValueError for a color name it does not know
+        for number in range(16):
+            pt_color = pt_utils.rich_to_pt_color(Color.from_ansi(number))
+            Style([("x", f"fg:{pt_color}")])
+
     def test_rich_to_pt_color_eight_bit(self):
         from rich.color import Color
 

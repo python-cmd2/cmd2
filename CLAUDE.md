@@ -114,8 +114,12 @@ embedded Python/IPython shells and `run_pyscript` while keeping isolation.
 - Add user-visible changes to `CHANGELOG.md` under the current in-progress version heading.
 - `main` is the branch for the next release, whether PATCH, MINOR, or MAJOR. Feature branches merge
   into `main`, and all releases are tagged and published from it.
-- Do not commit spec, plan, or markdown documents without asking first. Save plans to
-  `~/.superpowers/plans/` rather than the project directory.
+- Design specifications and implementation plans do not go in this repository. They go in the
+  [python-cmd2/design](https://github.com/python-cmd2/design) repository, in its top-level `specs/`
+  and `plans/` directories, as `YYYY-MM-DD-subject.md`. Write them in a clone of that repository,
+  which is usually beside this one at `../design`, and run its `make check` before committing there.
+  Follow that repository's README.
+- Do not commit other Markdown documents to this repository without asking first.
 - This project uses a 127 character maximum line length for all Python code, including for comments.
 - This project uses a 100 character maximum line length for Markdown files.
 
