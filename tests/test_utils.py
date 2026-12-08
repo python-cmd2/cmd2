@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from unittest import (
     mock,
 )
@@ -92,20 +93,22 @@ def test_unquote_specific_tokens_iterable(use_iterator: bool) -> None:
     assert tokens == ['"unchanged"', "first token", "second token", "first token"]
 
 
-def test_quote_specific_tokens_string_selection() -> None:
-    tokens = ["first", "first token", "second token", "unchanged", ""]
+@pytest.mark.parametrize("unquote", [False, True])
+def test_specific_tokens_one_shot_iterable(unquote: bool) -> None:
+    selected = iter(["first token", "second token"])
 
-    cu.quote_specific_tokens(tokens, "first token second token")
+    class OneShotSelection:
+        def __iter__(self) -> Iterator[str]:
+            return selected
 
-    assert tokens == ['"first"', '"first token"', '"second token"', "unchanged", '""']
-
-
-def test_unquote_specific_tokens_string_selection() -> None:
-    tokens = ['"first"', '"first token"', "'second token'", '"unchanged"', '""']
-
-    cu.unquote_specific_tokens(tokens, "first token second token")
-
-    assert tokens == ["first", "first token", "second token", '"unchanged"', ""]
+    if unquote:
+        tokens = ['"unchanged"', '"first token"', "'second token'", "'first token'"]
+        cu.unquote_specific_tokens(tokens, OneShotSelection())
+        assert tokens == ['"unchanged"', "first token", "second token", "first token"]
+    else:
+        tokens = ["unchanged", "first token", "second token", "first token"]
+        cu.quote_specific_tokens(tokens, OneShotSelection())
+        assert tokens == ["unchanged", '"first token"', '"second token"', '"first token"']
 
 
 @pytest.fixture

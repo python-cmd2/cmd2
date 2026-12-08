@@ -14,9 +14,9 @@ import sys
 import threading
 from collections.abc import (
     Callable,
+    Container,
     Generator,
     Iterable,
-    Iterator,
     MutableSequence,
     Sequence,
 )
@@ -278,7 +278,7 @@ def quote_specific_tokens(tokens: MutableSequence[str], tokens_to_quote: Iterabl
     :param tokens: token list being edited
     :param tokens_to_quote: the tokens, which if present in tokens, to quote
     """
-    if isinstance(tokens_to_quote, Iterator):
+    if not isinstance(tokens_to_quote, Container):
         tokens_to_quote = tuple(tokens_to_quote)
     for i, token in enumerate(tokens):
         if token in tokens_to_quote:
@@ -291,7 +291,7 @@ def unquote_specific_tokens(tokens: MutableSequence[str], tokens_to_unquote: Ite
     :param tokens: token list being edited
     :param tokens_to_unquote: the tokens, which if present in tokens, to unquote
     """
-    if isinstance(tokens_to_unquote, Iterator):
+    if not isinstance(tokens_to_unquote, Container):
         tokens_to_unquote = tuple(tokens_to_unquote)
     for i, token in enumerate(tokens):
         unquoted_token = su.strip_quotes(token)
