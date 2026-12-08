@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest import (
     mock,
@@ -73,9 +74,16 @@ def test_natural_sort() -> None:
     assert cu.natural_sort(my_list) == ["a1", "A2", "a3", "A11", "a22"]
 
 
-def test_settable_iterator_choices_unhashable() -> None:
+@pytest.mark.parametrize("use_wrapper", [False, True])
+def test_settable_iterator_choices_unhashable(use_wrapper: bool) -> None:
+    values = iter([[1], [2]])
+
+    class OneShotChoices:
+        def __iter__(self) -> Iterator[list[int]]:
+            return values
+
     obj = SimpleNamespace(value=[])
-    setting = cu.Settable("value", list, "Values", obj, choices=iter([[1], [2]]))
+    setting = cu.Settable("value", list, "Values", obj, choices=OneShotChoices() if use_wrapper else values)
 
     for value in [[1], [2], [1]]:
         setting.value = value
