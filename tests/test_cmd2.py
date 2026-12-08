@@ -12,6 +12,7 @@ from code import InteractiveConsole
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import (
+    Any,
     NoReturn,
     TextIO,
     cast,
@@ -4935,6 +4936,80 @@ def test_exit_code_nonzero(exit_code_repl, monkeypatch) -> None:
     app.cmdloop()
     out = app.stdout.getvalue()
     assert out == expected
+
+
+def cmdloop_signals() -> list[signal.Signals]:
+    """The signals whose handlers cmdloop() replaces while it runs."""
+    if sys.platform.startswith("win"):
+        return [signal.SIGINT]
+    return [signal.SIGINT, signal.SIGHUP, signal.SIGTERM]
+
+
+def installed_handlers() -> dict[signal.Signals, Any]:
+    return {signum: signal.getsignal(signum) for signum in cmdloop_signals()}
+
+
+@pytest.fixture
+def host_handlers() -> Iterator[dict[signal.Signals, Any]]:
+    """Handlers of a program which calls cmdloop(), installed for the test and removed after it."""
+    before = installed_handlers()
+    handlers: dict[signal.Signals, Any] = {signum: lambda _signum, _frame: None for signum in cmdloop_signals()}
+    for signum, handler in handlers.items():
+        signal.signal(signum, handler)
+    try:
+        yield handlers
+    finally:
+        for signum, handler in before.items():
+            signal.signal(signum, handler)
+
+
+def test_cmdloop_keeps_its_signal_handlers_until_the_postloop_has_run(base_app, monkeypatch, host_handlers) -> None:
+    """A signal which arrives during the postloop is still cmd2's to handle.
+
+    Its handler for SIGHUP and SIGTERM exits, so that the persistent history is saved. The handlers of the program
+    which called cmdloop() come back once the postloop has run.
+    """
+    monkeypatch.setattr("cmd2.Cmd._read_command_line", mock.MagicMock(return_value="quit"))
+    seen = {}
+
+    def postloop_hook() -> None:
+        seen["postloop hook"] = installed_handlers()
+
+    def postloop() -> None:
+        seen["postloop"] = installed_handlers()
+
+    base_app.register_postloop_hook(postloop_hook)
+    monkeypatch.setattr(base_app, "postloop", postloop)
+
+    base_app.cmdloop()
+
+    during_the_loop = {
+        signum: base_app.sigint_handler if signum == signal.SIGINT else base_app.termination_signal_handler
+        for signum in cmdloop_signals()
+    }
+    assert seen == {"postloop hook": during_the_loop, "postloop": during_the_loop}
+    assert installed_handlers() == host_handlers
+
+
+@pytest.mark.parametrize("failing", ["preloop hook", "preloop", "postloop hook", "postloop"])
+def test_cmdloop_restores_signal_handlers_when_a_hook_fails(base_app, monkeypatch, host_handlers, failing) -> None:
+    """cmd2's handlers must not outlive cmdloop() in the program which called it, however it ends."""
+    monkeypatch.setattr("cmd2.Cmd._read_command_line", mock.MagicMock(return_value="quit"))
+
+    def fail() -> None:
+        raise RuntimeError(f"{failing} failed")
+
+    if failing == "preloop hook":
+        base_app.register_preloop_hook(fail)
+    elif failing == "postloop hook":
+        base_app.register_postloop_hook(fail)
+    else:
+        monkeypatch.setattr(base_app, failing, fail)
+
+    with pytest.raises(RuntimeError, match=f"{failing} failed"):
+        base_app.cmdloop()
+
+    assert installed_handlers() == host_handlers
 
 
 class AnsiApp(cmd2.Cmd):
