@@ -128,3 +128,54 @@ def test_category_command_set() -> None:
     app.register_command_set(CategoryCommandSet())
     cmds_cats, _help_topics = app._build_command_info()
     assert "cmdset_command" in cmds_cats[CategoryCommandSet.DEFAULT_CATEGORY]
+
+
+class _PlainMixin:
+    """Defines a command and has no DEFAULT_CATEGORY of its own."""
+
+    def do_from_mixin(self, _: cmd2.Statement) -> None:
+        """A command from a plain mixin."""
+
+
+class _CategorySet(cmd2.CommandSet):
+    DEFAULT_CATEGORY = "Set Commands"
+
+    def do_from_set(self, _: cmd2.Statement) -> None:
+        """A command from a command set."""
+
+
+class _CategoryApp(_PlainMixin, cmd2.Cmd):
+    DEFAULT_CATEGORY = "App Commands"
+
+    @cmd2.with_category("Chosen")
+    def do_chosen(self, _: cmd2.Statement) -> None:
+        """A command with a category of its own."""
+
+    def do_own(self, _: cmd2.Statement) -> None:
+        """A command of the application's class."""
+
+
+def _category(app: cmd2.Cmd, command: str) -> str:
+    func = app.get_command_func(command)
+    assert func is not None
+    return app.get_command_category(func)
+
+
+def test_get_command_category_given_by_the_command() -> None:
+    assert _category(_CategoryApp(), "chosen") == "Chosen"
+
+
+def test_get_command_category_of_the_defining_class() -> None:
+    app = _CategoryApp(command_sets=[_CategorySet()])
+    assert _category(app, "own") == "App Commands"
+    assert _category(app, "help") == "Cmd2 Commands"
+    assert _category(app, "from_set") == "Set Commands"
+
+
+def test_get_command_category_falls_back_to_the_application() -> None:
+    # _PlainMixin has no DEFAULT_CATEGORY, so the application's class decides.
+    assert _category(_CategoryApp(), "from_mixin") == "App Commands"
+
+
+def test_the_private_name_is_gone() -> None:
+    assert not hasattr(cmd2.Cmd, "_get_command_category")

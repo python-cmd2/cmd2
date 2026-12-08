@@ -303,6 +303,8 @@ class CommandParsers:
                 return None
             command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
 
+            # The argparse decorators pass their own function here, which is not bound, so the spec is read from it
+            # directly: Cmd.get_argparse_command_spec() is given only bound methods.
             spec: ArgparseCommandSpec | None = getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
             if spec is None:
                 return None
@@ -1070,7 +1072,7 @@ class Cmd:
                 self._cmd_to_command_sets[command] = cmdset
 
                 # If this command is in a disabled category, then disable it
-                command_category = self._get_command_category(command_method)
+                command_category = self.get_command_category(command_method)
                 if command_category in self.disabled_categories:
                     message_to_print = self.disabled_categories[command_category]
                     self.disable_command(command, message_to_print)
@@ -2074,7 +2076,10 @@ class Cmd:
         """Print output using a pager.
 
         A pager is used when the terminal is interactive and may exit immediately if the output
-        fits on the screen. A pager is not used inside a script (Python or text) or when output is
+        fits on the screen. On Windows, text with non-ASCII characters is printed directly when
+        using ``more``, which can silently drop Unicode output. If the output stream rejects a
+        character, it is shown as a backslash escape. A custom pager can still be used.
+        A pager is not used inside a script (Python or text) or when output is
         redirected or piped, and in these cases, output is sent to `poutput`.
 
         While the bottom toolbar is running, the built-in pager keeps it visible and refreshing.
@@ -2146,6 +2151,19 @@ class Cmd:
 
             if builtin_pager is not None:
                 builtin_pager.page(output, chop=chop)
+                return
+
+            if console.legacy_windows:
+                # A legacy Windows console prints ANSI style sequences as text when an external pager writes them.
+                output = su.strip_style(output)
+            if sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"} and not output.isascii():
+                # Windows more can silently drop Unicode text while returning exit code 0.
+                try:
+                    self.stdout.write(output)
+                except UnicodeEncodeError:
+                    encoding = getattr(self.stdout, "encoding", None) or "ascii"
+                    self.stdout.write(output.encode(encoding, errors="backslashreplace").decode(encoding))
+                self.stdout.flush()
                 return
 
             # As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 while it runs.
@@ -2930,14 +2948,15 @@ class Cmd:
 
                     if command_func is not None and parser is not None:
                         # Get arguments for complete()
-                        spec: ArgparseCommandSpec = getattr(command_func, constants.ARGPARSE_COMMAND_ATTR_SPEC)
+                        spec = self.get_argparse_command_spec(command_func)
+                        preserve_quotes = spec is not None and spec.preserve_quotes
                         cmd_set = self.find_commandset_for_command(command)
 
                         # Create the argparse completer
                         completer = parser.completer_class(parser, self)
 
                         completer_func = functools.partial(
-                            completer.complete, tokens=raw_tokens[1:] if spec.preserve_quotes else tokens[1:], cmd_set=cmd_set
+                            completer.complete, tokens=raw_tokens[1:] if preserve_quotes else tokens[1:], cmd_set=cmd_set
                         )
                     else:
                         completer_func = self.completedefault  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
@@ -3633,8 +3652,11 @@ class Cmd:
                 to_replace = "{" + macro_arg.number_str + "}"
                 replacement = statement.argv[int(macro_arg.number_str)]
 
-            parts = resolved.rsplit(to_replace, maxsplit=1)
-            resolved = parts[0] + replacement + parts[1]
+            # Replace the occurrence at the recorded index instead of searching for the last
+            # one. A replacement's text can contain what looks like another placeholder (such
+            # as an unescaped one), which would fool a search and resolve the wrong instance.
+            end_index = macro_arg.start_index + len(to_replace)
+            resolved = resolved[: macro_arg.start_index] + replacement + resolved[end_index:]
 
         # Append extra arguments and use statement.arg_list since these arguments need their quotes preserved
         for stmt_arg in statement.arg_list[macro.minimum_arg_count :]:
@@ -3902,11 +3924,23 @@ class Cmd:
         command_func = getattr(self, command_func_name, None)
         return cast(BoundCommandFunc[...], command_func) if callable(command_func) else None
 
-    def _get_command_category(self, func: BoundCommandFunc[...]) -> str:
-        """Determine the category for a command.
+    def get_command_category(self, func: BoundCommandFunc[...]) -> str:
+        """Return the help category of a command.
 
-        :param func: the do_* function implementing the command
-        :return: category name
+        This is the heading which ``help`` lists the command under. It is, in this order:
+
+        1. the category given to the command with [@with_category][cmd2.with_category] or
+           [categorize()][cmd2.categorize]
+        2. the ``DEFAULT_CATEGORY`` of the class which defines the command, which may be a
+           [CommandSet][cmd2.CommandSet] or a class your application inherits from
+        3. this application's own ``DEFAULT_CATEGORY``, when the defining class has none, as with a
+           plain mixin
+
+        :param func: the bound ``do_*`` method of the command, as returned by
+                     [get_command_func()][cmd2.Cmd.get_command_func] for a command which is not
+                     disabled. While a command is disabled, ``get_command_func()`` returns the
+                     function which reports that, not the command's own.
+        :return: the name of the category
         """
         # Check if the command function has a category.
         if hasattr(func, constants.COMMAND_ATTR_HELP_CATEGORY):
@@ -3918,6 +3952,30 @@ class Cmd:
             category = getattr(defining_cls, "DEFAULT_CATEGORY", self.DEFAULT_CATEGORY)
 
         return category
+
+    def get_argparse_command_spec(self, func: BoundCommandFunc[...]) -> ArgparseCommandSpec | None:
+        """Return the spec which an argparse decorator recorded for a command.
+
+        [@with_argparser][cmd2.with_argparser] and [@with_annotated][cmd2.with_annotated] record
+        the source of the command's parser and whether argparse is given the command's arguments
+        with their quotes (``preserve_quotes``). The spec's fields cannot be reassigned. Its
+        ``parser_source`` is shared by every application:
+
+        - for ``@with_argparser``, the parser or the factory which the decorator was given
+        - for ``@with_annotated``, a factory which cmd2 made from the command's type hints, not the
+          command's function
+
+        The parser which this application's command uses is ``self.command_parsers.get(func)``, and
+        is the one to change.
+
+        :param func: the bound ``do_*`` method of the command, as returned by
+                     [get_command_func()][cmd2.Cmd.get_command_func]. While a command is disabled,
+                     the function which stands in for it carries its spec.
+        :return: the command's spec, or None for a command which neither decorator made, such as one
+                 made with [@with_argument_list][cmd2.with_argument_list]
+        """
+        spec: ArgparseCommandSpec | None = getattr(func, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
+        return spec
 
     def onecmd(self, statement: Statement | str, *, add_to_history: bool = True) -> bool:
         """Execute the actual do_* method for a command.
@@ -4911,7 +4969,7 @@ class Cmd:
             # Store the command within its category
             command_func = self.get_command_func(command)
             if command_func is not None:
-                category = self._get_command_category(command_func)
+                category = self.get_command_category(command_func)
                 cmds_cats.setdefault(category, []).append(command)
 
         return cmds_cats, help_topics
@@ -6063,7 +6121,7 @@ class Cmd:
         Index and range errors propagate to the caller. Empty selections return an empty dictionary.
         """
         if args.arg:
-            if args.arg.startswith(r"/") and args.arg.endswith(r"/"):
+            if len(args.arg) > 1 and args.arg.startswith(r"/") and args.arg.endswith(r"/"):
                 return self.history.regex_search(args.arg, args.all)
             if re.fullmatch(r"-?[0-9]+", args.arg):
                 try:
@@ -6136,7 +6194,7 @@ class Cmd:
         try:
             import lzma as decompress_lib
 
-            decompress_exceptions: tuple[type[Exception], ...] = (decompress_lib.LZMAError,)
+            decompress_exceptions: tuple[type[Exception], ...] = (decompress_lib.LZMAError, UnicodeDecodeError)
         except ModuleNotFoundError:  # pragma: no cover
             import bz2 as decompress_lib  # type: ignore[no-redef]
 
@@ -6156,7 +6214,7 @@ class Cmd:
 
         try:
             self.history = History.from_json(history_json)
-        except (json.JSONDecodeError, KeyError, ValueError) as ex:
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as ex:
             self.perror(
                 f"Error processing persistent history data '{hist_file}': {ex}\n"
                 f"The history file will be recreated when this application exits."
@@ -6281,6 +6339,12 @@ class Cmd:
         """
         self.last_result = False
         expanded_path = os.path.abspath(os.path.expanduser(args.script_path))
+
+        # A directory is not a script. This is checked by itself because a directory can report a size of zero, as
+        # Windows does for some, and it would then be taken for an empty file below.
+        if os.path.isdir(expanded_path):
+            self.perror(f"Problem accessing script from '{expanded_path}': it is a directory")
+            return None
 
         # Add some protection against accidentally running a Python file. The happens when users
         # mix up run_script and run_pyscript.
@@ -6577,7 +6641,7 @@ class Cmd:
 
         for command in list(self.disabled_commands):
             command_func = self.disabled_commands[command].command_func
-            if self._get_command_category(command_func) == category:
+            if self.get_command_category(command_func) == category:
                 self.enable_command(command)
 
         del self.disabled_categories[category]
@@ -6658,7 +6722,7 @@ class Cmd:
 
         for command in all_commands:
             command_func = self.get_command_func(command)
-            if command_func is not None and self._get_command_category(command_func) == category:
+            if command_func is not None and self.get_command_category(command_func) == category:
                 self.disable_command(command, message_to_print)
 
         self.disabled_categories[category] = message_to_print

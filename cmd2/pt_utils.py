@@ -52,7 +52,9 @@ if TYPE_CHECKING:  # pragma: no cover
 
 BASE_DELIMITERS = " \t\n" + "".join(constants.QUOTES) + "".join(constants.REDIRECTION_CHARS)
 
-# prompt_toolkit accepts these standard ANSI color names directly
+# prompt_toolkit accepts these standard ANSI color names directly. Its names for colors 7 and 15 are
+# unusual: normal white (SGR 37) is "ansigray" and bright white (SGR 97) is "ansiwhite". It has no
+# "ansibrightwhite", which it rejects as a bad color format.
 ANSI_NAMES = (
     "ansiblack",
     "ansired",
@@ -61,7 +63,7 @@ ANSI_NAMES = (
     "ansiblue",
     "ansimagenta",
     "ansicyan",
-    "ansiwhite",
+    "ansigray",
     "ansibrightblack",
     "ansibrightred",
     "ansibrightgreen",
@@ -69,7 +71,7 @@ ANSI_NAMES = (
     "ansibrightblue",
     "ansibrightmagenta",
     "ansibrightcyan",
-    "ansibrightwhite",
+    "ansiwhite",
 )
 
 
