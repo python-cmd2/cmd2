@@ -1,4 +1,34 @@
-## 4.4.5 (TBD)
+## 4.5.0 (TBD)
+
+- Bug Fixes
+    - `Settable` choices supplied as an iterator now remain available for repeated assignments,
+      invalid-choice messages, and tab completion.
+    - `quote_specific_tokens()` and `unquote_specific_tokens()` now process every matching token
+      when their selection is a generator or another one-shot iterator.
+    - Invalid UTF-8 and malformed JSON values in persistent history files now produce a warning and
+      start with empty history instead of preventing application startup.
+    - Rich theme styles now display `white` and `bright_white` correctly in prompt-toolkit.
+      Previously, `white` appeared bright white, and using `bright_white` raised a `ValueError` when
+      cmd2 applied the theme. The fix covers both foreground and background colors.
+    - Tab completion now works when a `choices_provider` or `completer` is a module-level lambda.
+      `get_defining_class()` also handles functions whose module cannot be found and unbound methods
+      of nested classes without raising `AttributeError`.
+    - `history /` and `History.regex_search("/")` now return only history entries containing a
+      forward slash. Previously, a lone slash was treated as an empty regex and matched every entry.
+    - Macros now expand `{1}` correctly when it is followed by an escaped `{{1}}`. For example,
+      after `macro create fake {1} "{{1}}"`, running `fake help` calls `help` with the literal
+      argument `{1}`. Placeholder text in a supplied argument is also preserved.
+- Enhancements
+    - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
+      It was the private `_get_command_category()`.
+    - Added `Cmd.get_argparse_command_spec()`, which returns what `@with_argparser` or
+      `@with_annotated` recorded for a command: the source of its parser, and whether argparse is
+      given its arguments with their quotes. `ArgparseCommandSpec` is now frozen, so its fields
+      cannot be reassigned. A parser given to `@with_argparser` is the spec's `parser_source`
+      itself, shared by every application which has not built the command's parser yet: to change
+      one application's parser, change the one which `self.command_parsers.get(func)` returns.
+
+## 4.4.5 (2026-12-02)
 
 - Bug Fixes
     - A secret pasted into `read_secret()` with a newline after it is now submitted by that newline,
@@ -8,6 +38,12 @@
     - `read_input()` and `read_secret()` now remove trailing newlines from what they return when
       reading from a terminal, as their documentation says. Before, a pasted newline could be left
       on the end if the prompt had no key binding of cmd2's for a paste.
+    - `run_script` now reports an error when it is given a directory which reports a size of zero,
+      as Windows does for some directories. Before, it took such a directory for an empty script,
+      printed nothing and set `last_result` to `True`.
+    - When `ppaged()` detects a legacy Windows console, it now strips ANSI style codes before
+      sending text to the external pager. This keeps the default Windows pager from displaying the
+      codes as literal text.
 
 ## 4.4.4 (2026-11-30)
 

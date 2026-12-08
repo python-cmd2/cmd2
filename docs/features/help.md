@@ -159,6 +159,21 @@ def do_findleakers(self, _):
 categorize((do_undeploy, do_stop, do_findleakers), CMD_CAT_APP_MGMT)
 ```
 
+To find out which category a command is listed under, pass its function to
+[get_command_category()][cmd2.Cmd.get_command_category]. Take the command's name from
+[get_visible_commands()][cmd2.Cmd.get_visible_commands], as `help` does. Get its function from
+[get_command_func()][cmd2.Cmd.get_command_func], and skip a name for which there is none:
+
+```py
+for name in self.get_visible_commands():
+    func = self.get_command_func(name)
+    if func is not None:
+        category = self.get_command_category(func)
+```
+
+A disabled command is not among the visible ones. While it is disabled, `get_command_func()` returns
+the function which reports that, so the category found from it may not be the command's own.
+
 The `help` command also has a verbose option (`help -v` or `help --verbose`) that combines the help
 categories with per-command help messages:
 
