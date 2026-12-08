@@ -6600,24 +6600,34 @@ class Cmd:
         mcp = self._mcp
         try:
             with mcp.command_loop() if mcp is not None else contextlib.nullcontext():
+                # Always run the preloop first
                 for func in self._preloop_hooks:
                     func()
                 self.preloop()
 
+                # If an intro was supplied in the method call, allow it to override the default
                 if intro:
                     self.intro = intro
+
+                # Print the intro, if there is one, right after the preloop
                 if self.intro:
                     self.poutput(self.intro)
 
+                # And then call _cmdloop() to enter the main loop
                 if mcp is not None:
                     mcp.preloop_finished()
                 self._cmdloop()
 
+                # Run the postloop() once the loop has ended
                 for func in self._postloop_hooks:
                     func()
                 self.postloop()
         finally:
+            # Restore the original signal handlers however cmdloop() ends, and not before the postloop has run.
+            # Leaving cmd2's handlers installed would outlive the application in its host process. Restoring
+            # them before the postloop would leave it without the handler which exits on SIGHUP and SIGTERM.
             signal.signal(signal.SIGINT, original_sigint_handler)
+
             if not sys.platform.startswith("win"):
                 signal.signal(signal.SIGHUP, original_sighup_handler)
                 signal.signal(signal.SIGTERM, original_sigterm_handler)
