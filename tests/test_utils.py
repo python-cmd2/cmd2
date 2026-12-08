@@ -74,6 +74,44 @@ def test_natural_sort() -> None:
     assert cu.natural_sort(my_list) == ["a1", "A2", "a3", "A11", "a22"]
 
 
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_quote_specific_tokens_iterable(use_iterator: bool) -> None:
+    tokens = ["unchanged", "first token", "second token", "first token"]
+    selected = ["first token", "second token"]
+
+    cu.quote_specific_tokens(tokens, iter(selected) if use_iterator else selected)
+
+    assert tokens == ["unchanged", '"first token"', '"second token"', '"first token"']
+
+
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_unquote_specific_tokens_iterable(use_iterator: bool) -> None:
+    tokens = ['"unchanged"', '"first token"', "'second token'", "'first token'"]
+    selected = ["first token", "second token"]
+
+    cu.unquote_specific_tokens(tokens, iter(selected) if use_iterator else selected)
+
+    assert tokens == ['"unchanged"', "first token", "second token", "first token"]
+
+
+@pytest.mark.parametrize("unquote", [False, True])
+def test_specific_tokens_one_shot_iterable(unquote: bool) -> None:
+    selected = iter(["first token", "second token"])
+
+    class OneShotSelection:
+        def __iter__(self) -> Iterator[str]:
+            return selected
+
+    if unquote:
+        tokens = ['"unchanged"', '"first token"', "'second token'", "'first token'"]
+        cu.unquote_specific_tokens(tokens, OneShotSelection())
+        assert tokens == ['"unchanged"', "first token", "second token", "first token"]
+    else:
+        tokens = ["unchanged", "first token", "second token", "first token"]
+        cu.quote_specific_tokens(tokens, OneShotSelection())
+        assert tokens == ["unchanged", '"first token"', '"second token"', '"first token"']
+
+
 @pytest.mark.parametrize("use_wrapper", [False, True])
 def test_settable_iterator_choices_unhashable(use_wrapper: bool) -> None:
     values = iter([[1], [2]])

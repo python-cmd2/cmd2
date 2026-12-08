@@ -3,6 +3,8 @@
 - Bug Fixes
     - `Settable` choices supplied as an iterator now remain available for repeated assignments,
       invalid-choice messages, and tab completion.
+    - `quote_specific_tokens()` and `unquote_specific_tokens()` now process every matching token
+      when their selection is a generator or another one-shot iterator.
     - Invalid UTF-8 and malformed JSON values in persistent history files now produce a warning and
       start with empty history instead of preventing application startup.
     - Rich theme styles now display `white` and `bright_white` correctly in prompt-toolkit.
