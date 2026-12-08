@@ -1,6 +1,10 @@
 ## 4.5.0 (TBD)
 
 - Bug Fixes
+    - `cmdloop()` now restores the signal handlers it replaced when it ends with an exception,
+      whether a preloop hook, the command loop or a postloop hook raised it. They were left
+      installed, so they outlived the application in a program which calls `cmdloop()` and then
+      carries on.
     - `Settable` choices supplied as an iterator now remain available for repeated assignments,
       invalid-choice messages, and tab completion.
     - `quote_specific_tokens()` and `unquote_specific_tokens()` now process every matching token
