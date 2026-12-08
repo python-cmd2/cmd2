@@ -1,10 +1,14 @@
 """Cmd2 testing for argument parsing"""
 
 import argparse
+import dataclasses
+import inspect
+from typing import Any
 
 import pytest
 
 import cmd2
+from cmd2.argparse_utils import ArgparseCommandSpec
 
 from .conftest import (
     run_cmd,
@@ -518,3 +522,88 @@ def test_pytest_mock_invalid(mocker) -> None:
 def test_pytest_mock_valid(mocker, spec_param) -> None:
     mocker.patch.object(ArgparseApp, "namespace_provider", **spec_param)
     ArgparseApp()
+
+
+def _spec(app: cmd2.Cmd, command: str) -> ArgparseCommandSpec | None:
+    func = app.get_command_func(command)
+    assert func is not None
+    return app.get_argparse_command_spec(func)
+
+
+def test_get_argparse_command_spec_says_whether_argparse_gets_the_quotes(argparse_app) -> None:
+    tag = _spec(argparse_app, "tag")
+    assert tag is not None
+    assert tag.preserve_quotes
+    assert tag.parser_source is ArgparseApp.tag_parser
+    say = _spec(argparse_app, "say")
+    assert say is not None
+    assert not say.preserve_quotes
+
+
+def test_get_argparse_command_spec_of_an_annotated_command() -> None:
+    class AnnotatedApp(cmd2.Cmd):
+        @cmd2.with_annotated(preserve_quotes=True)
+        def do_keep(self, word: str) -> None:
+            self.poutput(word)
+
+    spec = _spec(AnnotatedApp(), "keep")
+    assert spec is not None
+    assert spec.preserve_quotes
+
+
+def test_get_argparse_command_spec_of_a_command_set_command() -> None:
+    class QuotesSet(cmd2.CommandSet):
+        @cmd2.with_argparser(cmd2.Cmd2ArgumentParser(), preserve_quotes=True)
+        def do_kept(self, _: argparse.Namespace) -> None:
+            pass
+
+    spec = _spec(cmd2.Cmd(command_sets=[QuotesSet()]), "kept")
+    assert spec is not None
+    assert spec.preserve_quotes
+
+
+def test_get_argparse_command_spec_of_a_disabled_command(argparse_app) -> None:
+    argparse_app.disable_command("tag", "tag is disabled")
+    spec = _spec(argparse_app, "tag")
+    assert spec is not None
+    assert spec.preserve_quotes
+
+
+def test_get_argparse_command_spec_of_a_command_without_a_parser(argparse_app) -> None:
+    # @with_argument_list takes preserve_quotes too, but makes no parser and records no spec.
+    assert _spec(argparse_app, "preservelist") is None
+    assert _spec(argparse_app, "arglist") is None
+
+    class PlainApp(cmd2.Cmd):
+        def do_plain(self, statement: cmd2.Statement) -> None:
+            self.poutput(statement.args)
+
+    assert _spec(PlainApp(), "plain") is None
+
+
+def test_get_argparse_command_spec_cannot_be_changed_through_one_application(argparse_app) -> None:
+    other = ArgparseApp()
+    spec = _spec(argparse_app, "tag")
+    assert spec is not None
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        spec.preserve_quotes = False  # type: ignore[misc]
+    other_spec = _spec(other, "tag")
+    assert other_spec is not None
+    assert other_spec.preserve_quotes
+
+
+def test_cmd2_gives_get_argparse_command_spec_only_bound_methods() -> None:
+    class WatchedApp(ArgparseApp):
+        def __init__(self) -> None:
+            self.given: list[object] = []
+            super().__init__()
+
+        def get_argparse_command_spec(self, func: Any) -> ArgparseCommandSpec | None:
+            self.given.append(func)
+            return super().get_argparse_command_spec(func)
+
+    app = WatchedApp()
+    run_cmd(app, 'tag mytag "hello"')  # the first use of the command, which builds its parser
+    app.complete("", "tag ", 4, 4)
+    assert app.given
+    assert all(inspect.ismethod(func) for func in app.given)

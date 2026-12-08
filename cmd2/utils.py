@@ -14,6 +14,7 @@ import sys
 import threading
 from collections.abc import (
     Callable,
+    Container,
     Generator,
     Iterable,
     MutableSequence,
@@ -133,7 +134,8 @@ class Settable:
         They correspond to the same settings in argparse-based completion. A maximum
         of one of these should be provided.
 
-        :param choices: iterable of accepted values
+        :param choices: iterable of accepted values. Non-container iterables are copied into a tuple when
+                        the Settable is created. Use choices_provider for values that change later.
         :param choices_provider: function that provides choices for this argument
         :param completer: completion function that provides choices for this argument
         """
@@ -153,7 +155,7 @@ class Settable:
         self.settable_obj = settable_object
         self.settable_attrib_name = settable_attrib_name if settable_attrib_name is not None else name
         self.onchange_cb = onchange_cb
-        self.choices = choices
+        self.choices = tuple(choices) if choices is not None and not isinstance(choices, Container) else choices
         self.choices_provider = choices_provider
         self.completer = completer
 
@@ -277,6 +279,8 @@ def quote_specific_tokens(tokens: MutableSequence[str], tokens_to_quote: Iterabl
     :param tokens: token list being edited
     :param tokens_to_quote: the tokens, which if present in tokens, to quote
     """
+    if not isinstance(tokens_to_quote, Container):
+        tokens_to_quote = tuple(tokens_to_quote)
     for i, token in enumerate(tokens):
         if token in tokens_to_quote:
             tokens[i] = su.quote(token)
@@ -288,6 +292,8 @@ def unquote_specific_tokens(tokens: MutableSequence[str], tokens_to_unquote: Ite
     :param tokens: token list being edited
     :param tokens_to_unquote: the tokens, which if present in tokens, to unquote
     """
+    if not isinstance(tokens_to_unquote, Container):
+        tokens_to_unquote = tuple(tokens_to_unquote)
     for i, token in enumerate(tokens):
         unquoted_token = su.strip_quotes(token)
         if unquoted_token in tokens_to_unquote:
@@ -1589,9 +1595,10 @@ def get_defining_class(meth: Callable[..., Any]) -> type[Any] | None:
                 return cls
         meth = getattr(meth, "__func__", meth)  # fallback to __qualname__ parsing
     if inspect.isfunction(meth):
-        cls = getattr(inspect.getmodule(meth), meth.__qualname__.split(".<locals>", 1)[0].rsplit(".", 1)[0])
-        if isinstance(cls, type):
-            return cls
+        # The name isn't necessarily in the module, as with a module-level lambda whose __qualname__ is "<lambda>"
+        owner = getattr(inspect.getmodule(meth), meth.__qualname__.split(".<locals>", 1)[0].rsplit(".", 1)[0], None)
+        if isinstance(owner, type):
+            return owner
     return cast(type, getattr(meth, "__objclass__", None))  # handle special descriptor objects
 
 

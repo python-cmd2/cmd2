@@ -343,6 +343,23 @@ directory. Unit and integration tests are in the `tests` directory. The `example
 contains examples of how to use cmd2. There are various other files in the root directory, but these
 are primarily related to continuous integration and release deployment.
 
+#### Design specifications and implementation plans
+
+Larger pieces of work on `cmd2` are designed and planned in writing before they are built. Those
+documents are not in this repository. They are in a separate repository,
+[python-cmd2/design](https://github.com/python-cmd2/design):
+
+- `specs/` holds the design specifications: what a piece of work is for, its constraints, the
+  approaches which were considered, the design which was chosen, and how it is to be tested.
+- `plans/` holds the implementation plans, with the notes written while each plan's stages were
+  carried out.
+
+Where an issue or pull request has a design, it links to its documents, so read them before you
+change the code they describe. A bug fix or a small change needs no design document. If you are
+proposing something large enough to need one, it goes in that repository and not in this one. Its
+[README](https://github.com/python-cmd2/design#readme) explains how the documents are written, named
+and checked.
+
 #### Changes to the documentation files
 
 If you made changes to any file in the `/docs` directory, you need to build the Zensical

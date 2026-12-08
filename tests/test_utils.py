@@ -8,6 +8,8 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from types import SimpleNamespace
 from unittest import (
     mock,
 )
@@ -70,6 +72,71 @@ def test_natural_sort() -> None:
     assert cu.natural_sort(my_list) == ["A", "café", "micro", "unity", "X0", "x1", "X2", "X11", "x22", "µ"]
     my_list = ["a3", "a22", "A2", "A11", "a1"]
     assert cu.natural_sort(my_list) == ["a1", "A2", "a3", "A11", "a22"]
+
+
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_quote_specific_tokens_iterable(use_iterator: bool) -> None:
+    tokens = ["unchanged", "first token", "second token", "first token"]
+    selected = ["first token", "second token"]
+
+    cu.quote_specific_tokens(tokens, iter(selected) if use_iterator else selected)
+
+    assert tokens == ["unchanged", '"first token"', '"second token"', '"first token"']
+
+
+@pytest.mark.parametrize("use_iterator", [False, True])
+def test_unquote_specific_tokens_iterable(use_iterator: bool) -> None:
+    tokens = ['"unchanged"', '"first token"', "'second token'", "'first token'"]
+    selected = ["first token", "second token"]
+
+    cu.unquote_specific_tokens(tokens, iter(selected) if use_iterator else selected)
+
+    assert tokens == ['"unchanged"', "first token", "second token", "first token"]
+
+
+@pytest.mark.parametrize("unquote", [False, True])
+def test_specific_tokens_one_shot_iterable(unquote: bool) -> None:
+    selected = iter(["first token", "second token"])
+
+    class OneShotSelection:
+        def __iter__(self) -> Iterator[str]:
+            return selected
+
+    if unquote:
+        tokens = ['"unchanged"', '"first token"', "'second token'", "'first token'"]
+        cu.unquote_specific_tokens(tokens, OneShotSelection())
+        assert tokens == ['"unchanged"', "first token", "second token", "first token"]
+    else:
+        tokens = ["unchanged", "first token", "second token", "first token"]
+        cu.quote_specific_tokens(tokens, OneShotSelection())
+        assert tokens == ["unchanged", '"first token"', '"second token"', '"first token"']
+
+
+@pytest.mark.parametrize("use_wrapper", [False, True])
+def test_settable_iterator_choices_unhashable(use_wrapper: bool) -> None:
+    values = iter([[1], [2]])
+
+    class OneShotChoices:
+        def __iter__(self) -> Iterator[list[int]]:
+            return values
+
+    obj = SimpleNamespace(value=[])
+    setting = cu.Settable("value", list, "Values", obj, choices=OneShotChoices() if use_wrapper else values)
+
+    for value in [[1], [2], [1]]:
+        setting.value = value
+        assert obj.value == value
+
+
+def test_settable_choices_remain_mutable() -> None:
+    obj = SimpleNamespace(value="first")
+    choices = ["first"]
+    setting = cu.Settable("value", str, "Values", obj, choices=choices)
+    choices.append("second")
+
+    setting.value = "second"
+
+    assert obj.value == "second"
 
 
 @pytest.fixture
