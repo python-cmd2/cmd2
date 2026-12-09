@@ -312,6 +312,32 @@ class TextGroup:
         return Group(styled_title, indented_text)
 
 
+def _windows_console_processes_escapes(kernel32: Any = None) -> bool:
+    """Ask the Windows console which is standard output to process escape sequences, and return whether it does.
+
+    A console keeps the mode it is given, as it does when another program asks the same of it. Nothing
+    is changed, and the answer is False, where standard output is no console, where the console is a
+    legacy one which cannot process escape sequences, and on other platforms.
+
+    :param kernel32: the Windows API to use, or None for ctypes.windll.kernel32 on Windows
+    """
+    import ctypes
+
+    if kernel32 is None and sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+    if kernel32 is None:
+        return False
+    std_output_handle = -11
+    enable_virtual_terminal_processing = 0x0004
+    handle = ctypes.c_void_p(kernel32.GetStdHandle(std_output_handle))
+    mode = ctypes.c_ulong()
+    if not kernel32.GetConsoleMode(handle, ctypes.pointer(mode)):
+        return False
+    if mode.value & enable_virtual_terminal_processing:
+        return True
+    return bool(kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal_processing))
+
+
 class Cmd2BaseConsole(Console):
     """Base class for all cmd2 Rich consoles.
 
@@ -368,6 +394,15 @@ class Cmd2BaseConsole(Console):
             allow_style = tmp_console.is_terminal
         elif ALLOW_STYLE == AllowStyle.NEVER:
             force_terminal = False
+
+        # Rich decides once, when its first console is made, whether a Windows console is a legacy one: one
+        # which processes no escape sequences at that moment. A console such as conhost processes them once
+        # it is asked to, and is then no legacy one whatever Rich found earlier. For a legacy console Rich
+        # sets each style with a call to the console before it writes the text, and resets it after. That
+        # colors nothing when the text reaches the console later, as it does while the bottom toolbar is
+        # running during a command.
+        if "legacy_windows" not in kwargs and _windows_console_processes_escapes():
+            kwargs["legacy_windows"] = False
 
         super().__init__(
             file=file,

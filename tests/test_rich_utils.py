@@ -227,6 +227,84 @@ def test_cmd2_base_console_init_never() -> None:
         assert kwargs["force_interactive"] is None
 
 
+def fake_console_api(mode: int | None, *, changeable: bool = True) -> mock.Mock:
+    """What the Windows API has for reading and changing the output mode of a console.
+
+    Its mode is the console's mode now, or None where standard output is no console, and asked_for
+    records each mode it was asked to change to.
+    """
+    kernel32 = mock.Mock(mode=mode, asked_for=[])
+
+    def get_console_mode(handle: Any, pointer: Any) -> int:
+        if kernel32.mode is None:
+            return 0
+        pointer.contents.value = kernel32.mode
+        return 1
+
+    def set_console_mode(handle: Any, new_mode: int) -> int:
+        kernel32.asked_for.append(new_mode)
+        if not changeable:
+            return 0
+        kernel32.mode = new_mode
+        return 1
+
+    kernel32.GetStdHandle.return_value = 7
+    kernel32.GetConsoleMode.side_effect = get_console_mode
+    kernel32.SetConsoleMode.side_effect = set_console_mode
+    return kernel32
+
+
+@pytest.mark.parametrize(
+    ("api", "processes", "asked_for", "mode"),
+    [
+        pytest.param(fake_console_api(0x7), True, [], 0x7, id="a console which already does"),
+        pytest.param(fake_console_api(0x3), True, [0x7], 0x7, id="a console which can, such as conhost"),
+        pytest.param(fake_console_api(0x3, changeable=False), False, [0x7], 0x3, id="a legacy console, which cannot"),
+        pytest.param(fake_console_api(None), False, [], None, id="output which is no console"),
+    ],
+)
+def test_windows_console_is_asked_to_process_escape_sequences(api, processes, asked_for, mode) -> None:
+    """A console which can process escape sequences is told to, and is left as it is otherwise."""
+    assert ru._windows_console_processes_escapes(api) is processes
+    api.GetStdHandle.assert_called_once_with(-11)
+    assert api.asked_for == asked_for
+    assert api.mode == mode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there is a Windows API to ask")
+def test_no_windows_console_processes_escape_sequences_elsewhere() -> None:
+    assert ru._windows_console_processes_escapes() is False
+
+
+@pytest.mark.parametrize(
+    ("processes", "legacy"),
+    [
+        pytest.param(True, False, id="a console which processes escape sequences is not a legacy one"),
+        pytest.param(False, True, id="what Rich decided stands for one which does not"),
+    ],
+)
+def test_cmd2_base_console_is_legacy_only_while_the_console_processes_no_escape_sequences(
+    monkeypatch, processes, legacy
+) -> None:
+    """Rich decides once, with its first console, whether the Windows console is a legacy one.
+
+    In conhost that is before anything has asked it to process escape sequences. Rich then sets styles
+    with calls to the console around each write, which color nothing when the text is written later,
+    as it is while the bottom toolbar is running during a command.
+    """
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: True)
+    monkeypatch.setattr(ru, "_windows_console_processes_escapes", lambda: processes)
+    console = ru.Cmd2BaseConsole(file=sys.stdout, markup=True)
+    assert console.legacy_windows is legacy
+    assert console.matches_config(file=sys.stdout, markup=True)
+
+
+def test_cmd2_base_console_is_as_legacy_as_it_is_told_to_be(monkeypatch) -> None:
+    monkeypatch.setattr(ru, "_windows_console_processes_escapes", mock.Mock(side_effect=AssertionError("asked")))
+    assert ru.Cmd2BaseConsole(legacy_windows=True).legacy_windows is True
+    assert ru.Cmd2BaseConsole(legacy_windows=False).legacy_windows is False
+
+
 def test_text_group_in_parser(capsys: pytest.CaptureFixture[str]) -> None:
     """Print a TextGroup with argparse."""
     parser = Cmd2ArgumentParser(prog="test")
