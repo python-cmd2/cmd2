@@ -17,6 +17,9 @@ from cmd2 import (
 )
 from cmd2 import rich_utils as ru
 
+# The function itself. The suite replaces the module's, so that no test depends on the console it is run in.
+from cmd2.rich_utils import _windows_console_processes_escapes as ask_the_console
+
 from .conftest import with_ansi_style
 
 
@@ -265,7 +268,7 @@ def fake_console_api(mode: int | None, *, changeable: bool = True) -> mock.Mock:
 )
 def test_windows_console_is_asked_to_process_escape_sequences(api, processes, asked_for, mode) -> None:
     """A console which can process escape sequences is told to, and is left as it is otherwise."""
-    assert ru._windows_console_processes_escapes(api) is processes
+    assert ask_the_console(api) is processes
     api.GetStdHandle.assert_called_once_with(-11)
     assert api.asked_for == asked_for
     assert api.mode == mode
@@ -277,7 +280,7 @@ def test_no_windows_console_processes_escape_sequences_without_a_windows_api(mon
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.delattr(ctypes, "windll", raising=False)
-    assert ru._windows_console_processes_escapes() is False
+    assert ask_the_console() is False
 
 
 @pytest.mark.parametrize(
@@ -307,6 +310,63 @@ def test_cmd2_base_console_is_as_legacy_as_it_is_told_to_be(monkeypatch) -> None
     monkeypatch.setattr(ru, "_windows_console_processes_escapes", mock.Mock(side_effect=AssertionError("asked")))
     assert ru.Cmd2BaseConsole(legacy_windows=True).legacy_windows is True
     assert ru.Cmd2BaseConsole(legacy_windows=False).legacy_windows is False
+
+
+def test_cmd2_base_console_decides_for_itself_when_it_is_told_nothing(monkeypatch) -> None:
+    """None is what Rich takes for no answer, so it is one for cmd2 too."""
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: True)
+    monkeypatch.setattr(ru, "_windows_console_processes_escapes", lambda: True)
+    console = ru.Cmd2BaseConsole(legacy_windows=None)
+    assert console.legacy_windows is False
+    assert console.matches_config(file=None, legacy_windows=None)
+
+
+@with_ansi_style(ru.AllowStyle.TERMINAL)
+def test_cmd2_base_console_asks_the_console_before_rich_looks_at_it(monkeypatch) -> None:
+    """Rich decides with the first console it makes, for every console made without being told.
+
+    A console of the application's own, or one of Rich's such as a progress bar's, is made that way. So
+    the console is asked to process escape sequences before the first one is made, which can be the one
+    Cmd2BaseConsole makes to find out whether its file is a terminal.
+    """
+    events = []
+    monkeypatch.setattr(ru, "_windows_console_processes_escapes", lambda: events.append("asked") or True)
+    with (
+        mock.patch("rich.console.Console.__init__", return_value=None),
+        mock.patch("cmd2.rich_utils.Console", side_effect=lambda **kwargs: events.append("console made") or mock.Mock()),
+    ):
+        ru.Cmd2BaseConsole()
+    assert events == ["asked", "console made"]
+
+
+@pytest.mark.parametrize(
+    ("processes", "width"),
+    [
+        pytest.param(True, 80, id="a console which processes escape sequences is as wide as its window"),
+        pytest.param(False, 79, id="Rich keeps out of the last column of a legacy one"),
+    ],
+)
+def test_console_width_is_the_width_cmd2_prints_at(monkeypatch, processes, width) -> None:
+    """Text aligned to the console's width ends where output as wide as the console does."""
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: True)
+    monkeypatch.setattr(ru, "_windows_console_processes_escapes", lambda: processes)
+    assert ru.Cmd2BaseConsole().width == width
+    assert ru.console_width() == width
+
+
+@pytest.mark.parametrize(
+    ("processes", "linked"),
+    [
+        pytest.param(True, True, id="a console which processes escape sequences shows links"),
+        pytest.param(False, False, id="a legacy one does not"),
+    ],
+)
+def test_rich_text_to_string_renders_as_cmd2_prints(monkeypatch, processes, linked) -> None:
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: True)
+    monkeypatch.setattr(ru, "_windows_console_processes_escapes", lambda: processes)
+    string = ru.rich_text_to_string(Text("docs", style="link https://example.com"))
+    assert ("\x1b]8;" in string) is linked
+    assert "docs" in string
 
 
 def test_text_group_in_parser(capsys: pytest.CaptureFixture[str]) -> None:

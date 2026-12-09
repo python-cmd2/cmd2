@@ -37,6 +37,14 @@ def test_terminal_dimensions_do_not_leak_into_tests() -> None:
     assert Console(force_terminal=False, legacy_windows=False).size == (80, 24)
 
 
+def test_the_console_the_suite_runs_in_is_not_asked_to_change() -> None:
+    """Whether Rich takes the console for a legacy one must not depend on where the suite is run."""
+    from cmd2 import rich_utils as ru
+
+    assert ru._windows_console_processes_escapes.__module__ != ru.__name__
+    assert ru._windows_console_processes_escapes() is False
+
+
 class EncodingProbe(cmd2.Cmd):
     """Reports the encoding of whatever stream output is currently going to."""
 

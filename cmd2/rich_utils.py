@@ -340,6 +340,20 @@ def _windows_console_processes_escapes(kernel32: Any = None) -> bool:
     return bool(kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal_processing))
 
 
+def _legacy_windows() -> bool | None:
+    """Return what to tell Rich about whether the console is a legacy Windows one.
+
+    Rich decides that once, when its first console is made, by whether the Windows console processes
+    escape sequences at that moment. A console such as conhost processes them once it is asked to, and
+    is then no legacy one whatever Rich found earlier. Every console cmd2 makes for Rich is told the
+    same, so that they agree on the console's width and on what it can show.
+
+    :return: False for a console which processes escape sequences, now that it has been asked to;
+             None to leave it to Rich
+    """
+    return False if _windows_console_processes_escapes() else None
+
+
 class Cmd2BaseConsole(Console):
     """Base class for all cmd2 Rich consoles.
 
@@ -380,6 +394,14 @@ class Cmd2BaseConsole(Console):
         # Store the configuration key used by cmd2 to cache this console.
         self._config_key = self._build_config_key(file=file, **kwargs)
 
+        # For a legacy console Rich sets each style with a call to the console before it writes the text,
+        # and resets it after. That colors nothing when the text reaches the console later, as it does
+        # while the bottom toolbar is running during a command. Asked before any console is made here,
+        # since the first one Rich makes decides for all those made without being told.
+        legacy_windows: bool | None = kwargs.pop("legacy_windows", None)
+        if legacy_windows is None:
+            legacy_windows = _legacy_windows()
+
         force_terminal: bool | None = None
         force_interactive: bool | None = None
         allow_style = False
@@ -397,20 +419,12 @@ class Cmd2BaseConsole(Console):
         elif ALLOW_STYLE == AllowStyle.NEVER:
             force_terminal = False
 
-        # Rich decides once, when its first console is made, whether a Windows console is a legacy one: one
-        # which processes no escape sequences at that moment. A console such as conhost processes them once
-        # it is asked to, and is then no legacy one whatever Rich found earlier. For a legacy console Rich
-        # sets each style with a call to the console before it writes the text, and resets it after. That
-        # colors nothing when the text reaches the console later, as it does while the bottom toolbar is
-        # running during a command.
-        if "legacy_windows" not in kwargs and _windows_console_processes_escapes():
-            kwargs["legacy_windows"] = False
-
         super().__init__(
             file=file,
             color_system="truecolor" if allow_style else None,
             force_terminal=force_terminal,
             force_interactive=force_interactive,
+            legacy_windows=legacy_windows,
             theme=_get_theme(),
             **kwargs,
         )
@@ -628,7 +642,7 @@ class Cmd2SimpleTable(Table):
 
 def console_width() -> int:
     """Return the width of the console."""
-    return Console().width
+    return Console(legacy_windows=_legacy_windows()).width
 
 
 def rich_text_to_string(text: Text) -> str:
@@ -652,6 +666,7 @@ def rich_text_to_string(text: Text) -> str:
         color_system="truecolor",
         soft_wrap=True,
         no_color=False,
+        legacy_windows=_legacy_windows(),
         theme=_get_theme(),
     )
     with console.capture() as capture:
