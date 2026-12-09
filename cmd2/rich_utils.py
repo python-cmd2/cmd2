@@ -323,10 +323,12 @@ def _windows_console_processes_escapes(kernel32: Any = None) -> bool:
     """
     import ctypes
 
-    if kernel32 is None and sys.platform == "win32":
-        kernel32 = ctypes.windll.kernel32
     if kernel32 is None:
-        return False
+        # Only Windows has one.
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        kernel32 = windll.kernel32
     std_output_handle = -11
     enable_virtual_terminal_processing = 0x0004
     handle = ctypes.c_void_p(kernel32.GetStdHandle(std_output_handle))

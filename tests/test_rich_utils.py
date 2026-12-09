@@ -271,8 +271,12 @@ def test_windows_console_is_asked_to_process_escape_sequences(api, processes, as
     assert api.mode == mode
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="there is a Windows API to ask")
-def test_no_windows_console_processes_escape_sequences_elsewhere() -> None:
+def test_no_windows_console_processes_escape_sequences_without_a_windows_api(monkeypatch) -> None:
+    """There is none on other platforms, whatever sys.platform says: tests set it to try what Windows does."""
+    import ctypes
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delattr(ctypes, "windll", raising=False)
     assert ru._windows_console_processes_escapes() is False
 
 
