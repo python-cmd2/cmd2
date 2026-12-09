@@ -30,6 +30,13 @@
       for input, refreshing at the same `refresh_interval` as the main prompt, instead of the
       toolbar disappearing for the duration of the nested prompt. `Cmd.select()` is unchanged, since
       prompt-toolkit's `choice()` offers no way to configure a refresh interval
+    - On Windows, cmd2 now asks the console to process escape sequences, and no longer treats one
+      which does as a legacy console. The Windows console host (`conhost.exe`) processes them only
+      when asked, so its output was styled the way a legacy console's is. Output there now uses the
+      full width of the window, shows bold text, and keeps its styles in an external pager and while
+      the bottom toolbar is displayed during a command. A console which cannot process escape
+      sequences is still treated as a legacy one. What a command prints there while the toolbar is
+      displayed is not styled.
     - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
       It was the private `_get_command_category()`.
     - Added `Cmd.get_argparse_command_spec()`, which returns what `@with_argparser` or
