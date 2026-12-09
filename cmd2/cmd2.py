@@ -2057,6 +2057,10 @@ class Cmd:
         includes the rest of a command whose toolbar stopped after an error: if that happens while
         the built-in pager is open, the output is paged again with the external pager.
 
+        The built-in pager keeps the last column of each row free, so output is rendered for one
+        column less than its window has. A ``width`` in ``rich_print_kwargs`` narrower than that
+        is kept.
+
         If the external pager program cannot be run, for example because it is not installed, the
         output is printed without one. That pager command is not tried again while the application
         runs. The built-in pager is not affected.
@@ -2100,6 +2104,14 @@ class Cmd:
             # Chopping overrides soft_wrap, but only for what the pager is given
             pager_soft_wrap = soft_wrap or chop
 
+            print_kwargs = dict(rich_print_kwargs) if rich_print_kwargs is not None else {}
+            if builtin_pager is not None:
+                # The built-in pager shows fewer columns of a line on a row than the terminal has. Whatever Rich
+                # makes as wide as it is given room for, such as a table, has to be given that much room.
+                width = print_kwargs.get("width")
+                columns = builtin_pager.pager_columns()
+                print_kwargs["width"] = columns if width is None else min(width, columns)
+
             # Generate the bytes to send to the pager
             console = self._get_core_print_console(
                 file=self.stdout,
@@ -2115,7 +2127,7 @@ class Cmd:
                     style=style,
                     justify=justify,
                     soft_wrap=pager_soft_wrap,
-                    **(rich_print_kwargs if rich_print_kwargs is not None else {}),
+                    **print_kwargs,
                 )
             output = capture.get()
 

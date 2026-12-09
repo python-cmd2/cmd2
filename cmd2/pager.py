@@ -71,6 +71,19 @@ def _styled_and_plain(text: str) -> tuple[str, str]:
     return styled, plain
 
 
+def text_columns(columns: int) -> int:
+    """Return how many columns of a line a Pager shows on one row of a window.
+
+    That is one fewer than the window has. prompt-toolkit ends every line of a buffer with a
+    space, as a place for the cursor after it. A line as wide as the window wraps for that
+    space alone, which leaves an empty row under it. Chopped, it scrolls a column sideways
+    once the cursor is at its end.
+
+    :param columns: how many columns the window has
+    """
+    return max(1, columns - 1)
+
+
 def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
     """Check rendered line heights, including wrapping and wide Unicode characters.
 

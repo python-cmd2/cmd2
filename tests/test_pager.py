@@ -15,7 +15,7 @@ from prompt_toolkit.input.typeahead import get_typeahead
 from rich.console import Console
 
 from cmd2 import pager as pager_module
-from cmd2.pager import Pager, output_fits
+from cmd2.pager import Pager, output_fits, text_columns
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -166,6 +166,13 @@ def test_output_fits_measures_only_text_short_enough_to_fit(monkeypatch, chop) -
 
     assert not output_fits("\x1b[31mrow\x1b[0m\n" * 24, 80, 23, chop=chop)
     assert not output_fits("", 80, 0, chop=chop)
+
+
+def test_output_fits_counts_a_row_for_each_line_the_pager_shows_on_one() -> None:
+    """Text rendered for the columns the pager shows takes as many rows written to the terminal as in the pager."""
+    lines = ["x" * text_columns(80)] * 5
+    assert output_fits("\n".join(lines) + "\n", 80, 5, chop=False)
+    assert output_fits("\n".join(lines) + "\n", 80, 5, chop=True)
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -319,6 +326,33 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
             app._command_toolbar.page(text, chop=chop)
         interaction.result(timeout=10)
     assert get_typeahead(pipe) == []
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_shows_a_line_of_its_text_columns_on_one_row(toolbar_app, chop) -> None:
+    """A line one column narrower than the window is shown whole, on a row, wherever the text is scrolled to.
+
+    prompt-toolkit ends every line of a buffer with a space, as a place for the cursor after it. A line as
+    wide as the window wraps for that space alone, which leaves an empty row under it. Chopped, it is cut
+    off after its last column instead, and scrolls a column sideways once the cursor is at its end.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    lines = ["x" * text_columns(columns)] * 100
+    assert text_columns(columns) == columns - 1
+
+    def script(keys) -> None:
+        info = keys.pager.text.window.render_info
+        assert info.window_width == columns
+        assert {info.get_height_for_line(number) for number in range(len(lines))} == {1}
+        # The end of the text is the end of its last line.
+        keys.press("G", row=99, column=0, top=len(lines) - info.window_height)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+def test_text_columns_leaves_a_column_in_the_narrowest_window() -> None:
+    assert [text_columns(columns) for columns in (0, 1, 2)] == [1, 1, 1]
 
 
 def test_pager_vertical_scrolling_keeps_horizontal_position(toolbar_app) -> None:

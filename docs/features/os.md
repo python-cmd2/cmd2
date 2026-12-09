@@ -75,6 +75,11 @@ pager on Windows (`more`), the embedded pager supports chopping on every platfor
 Rich styles in the paged output are preserved: colors are rendered while scrolling and searching,
 and the visible text of a hyperlink is shown without its escape sequence metadata.
 
+The embedded pager keeps the last column of each row free, as a place for its cursor at the end of a
+line. So `ppaged()` renders for one column less than the pager's window has, and a table or rule
+which Rich makes as wide as the terminal is a column or two narrower there than `poutput()` prints
+it. That holds for short output which is printed without paging too.
+
 ### External pagers
 
 Set `self.use_builtin_pager = False` to always use the external commands configured in `self.pager`
