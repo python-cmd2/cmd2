@@ -2085,7 +2085,13 @@ class Cmd:
         While the bottom toolbar is running, the built-in pager keeps it visible and refreshing.
         Set ``use_builtin_pager=False`` to use the configured external ``pager`` or ``pager_chop``
         command instead; external pagers temporarily hide the toolbar. Where no toolbar is
-        running, such as outside the command loop, the external pager is used regardless.
+        running, such as outside the command loop, the external pager is used regardless. That
+        includes the rest of a command whose toolbar stopped after an error: if that happens while
+        the built-in pager is open, the output is paged again with the external pager.
+
+        The built-in pager keeps the last column of each row free, so output is rendered for one
+        column less than its window has. A ``width`` in ``rich_print_kwargs`` narrower than that
+        is kept.
 
         If the external pager program cannot be run, for example because it is not installed, the
         output is printed without one. That pager command is not tried again while the application
@@ -2130,6 +2136,14 @@ class Cmd:
             # Chopping overrides soft_wrap, but only for what the pager is given
             pager_soft_wrap = soft_wrap or chop
 
+            print_kwargs = dict(rich_print_kwargs) if rich_print_kwargs is not None else {}
+            if builtin_pager is not None:
+                # The built-in pager shows fewer columns of a line on a row than the terminal has. Whatever Rich
+                # makes as wide as it is given room for, such as a table, has to be given that much room.
+                width = print_kwargs.get("width")
+                columns = builtin_pager.pager_columns()
+                print_kwargs["width"] = columns if width is None else min(width, columns)
+
             # Generate the bytes to send to the pager
             console = self._get_core_print_console(
                 file=self.stdout,
@@ -2145,12 +2159,27 @@ class Cmd:
                     style=style,
                     justify=justify,
                     soft_wrap=pager_soft_wrap,
-                    **(rich_print_kwargs if rich_print_kwargs is not None else {}),
+                    **print_kwargs,
                 )
             output = capture.get()
 
             if builtin_pager is not None:
-                builtin_pager.page(output, chop=chop)
+                if not builtin_pager.page(output, chop=chop):
+                    # The toolbar stopped after an error while its pager was open, and the pager with it. The command
+                    # carries on without a toolbar, so page the output again the way that is done where none is running.
+                    self.ppaged(
+                        *objects,
+                        sep=sep,
+                        end=end,
+                        style=style,
+                        chop=chop,
+                        soft_wrap=soft_wrap,
+                        justify=justify,
+                        emoji=emoji,
+                        markup=markup,
+                        highlight=highlight,
+                        rich_print_kwargs=rich_print_kwargs,
+                    )
                 return
 
             if console.legacy_windows:

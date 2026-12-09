@@ -75,6 +75,11 @@ pager on Windows (`more`), the embedded pager supports chopping on every platfor
 Rich styles in the paged output are preserved: colors are rendered while scrolling and searching,
 and the visible text of a hyperlink is shown without its escape sequence metadata.
 
+The embedded pager keeps the last column of each row free, as a place for its cursor at the end of a
+line. So `ppaged()` renders for one column less than the pager's window has, and a table or rule
+which Rich makes as wide as the terminal is a column or two narrower there than `poutput()` prints
+it. That holds for short output which is printed without paging too.
+
 ### External pagers
 
 Set `self.use_builtin_pager = False` to always use the external commands configured in `self.pager`
@@ -83,7 +88,10 @@ pager does not provide. External pagers temporarily hide the toolbar and restore
 
 The setting only ever turns the embedded pager off. Because the embedded pager shares the toolbar's
 display, it is unavailable anywhere a toolbar is not running, such as a command invoked outside the
-command loop, and `ppaged()` uses the external pager there regardless of this setting.
+command loop, and `ppaged()` uses the external pager there regardless of this setting. For the same
+reason, the embedded pager closes if the toolbar stops while output is being paged, which is what an
+exception from `get_bottom_toolbar()` does. `ppaged()` then shows that output with the external
+pager, so none of it is lost.
 
 The external pager is the command in `self.pager`, or `self.pager_chop` when chopping long lines:
 `less` on POSIX systems and `more` on Windows by default. If that program cannot be run, for example

@@ -174,6 +174,15 @@ fast and use a lock when reading state that a command or another thread modifies
 If `get_bottom_toolbar()` raises an exception while a command is running, `cmd2` reports the error
 once and the command carries on without the toolbar.
 
+!!! note
+
+    On a legacy Windows console, what a command prints while the toolbar is displayed has no colors
+    or other styles. A legacy console is one which cannot process escape sequences: the Windows
+    console host with "Use legacy console" selected in its properties, or the console of a version
+    of Windows older than Windows 10. Windows Terminal and the console host as it comes are not
+    legacy consoles, and output keeps its styles there. Output is styled on a legacy console too
+    when `bottom_toolbar_mode` is `cmd2.ToolbarMode.OFF`.
+
 !!! tip
 
     If you want to show more realtime status information than fits in a toolbar, you can run your

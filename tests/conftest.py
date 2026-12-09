@@ -148,6 +148,19 @@ def fixed_terminal_size(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((80, 24)))
 
 
+@pytest.fixture(autouse=True)
+def console_left_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep cmd2 from asking the Windows console a test is run in to process escape sequences.
+
+    cmd2 asks when it makes a console for Rich, and the answer decides whether that is a legacy console.
+    With output captured there is no console to ask. Run with -s in a console window there is one, and
+    tests which have Rich take the console for a legacy one would depend on it, besides changing its mode.
+    Tests which need an answer set one with monkeypatch, which still works because a test's own
+    monkeypatching runs after this fixture.
+    """
+    monkeypatch.setattr(ru, "_windows_console_processes_escapes", lambda kernel32=None: False)
+
+
 @pytest.fixture
 def running_pipe_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise real pipe I/O without the failed-start detection delay.

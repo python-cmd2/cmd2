@@ -117,6 +117,13 @@
       every platform, including Windows where the default external pager (`more`) always wraps.
       Output which already fits on the screen is printed directly rather than paged. Set
       `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop` commands.
+    - On Windows, cmd2 now asks the console to process escape sequences, and no longer treats one
+      which does as a legacy console. The Windows console host (`conhost.exe`) processes them only
+      when asked, so its output was styled the way a legacy console's is. Output there now uses the
+      full width of the window, shows bold text, and keeps its styles in an external pager and while
+      the bottom toolbar is displayed during a command. A console which cannot process escape
+      sequences is still treated as a legacy one. What a command prints there while the toolbar is
+      displayed is not styled.
     - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
       It was the private `_get_command_category()`.
     - Added `Cmd.get_argparse_command_spec()`, which returns what `@with_argparser` or

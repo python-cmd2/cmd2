@@ -25,11 +25,13 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer
+from prompt_toolkit.output import Output
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import StdoutProxy
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 
-from .pager import Pager, output_fits
+from . import string_utils as su
+from .pager import Pager, output_fits, text_columns
 from .toolbar.managed_output import SerializedTerminalWriter
 from .toolbar.reserved_output import ReservedOutput
 
@@ -147,6 +149,17 @@ def erasing_from_the_second_column(output: Any) -> Generator[None]:
         vars(output).pop("erase_down", None)
 
 
+def is_legacy_console(output: Output) -> bool:
+    """Return whether an output is a legacy Windows console, which shows an escape sequence as text.
+
+    It gets prompt-toolkit's Win32Output which, unlike its other Windows outputs, has no vt100
+    output to write escape sequences with.
+
+    :param output: the output of a prompt-toolkit application
+    """
+    return hasattr(output, "get_win32_screen_buffer_info") and not hasattr(output, "vt100_output")
+
+
 def pipe_target(stream: Any) -> Any:
     """Return the stream a pipe process can inherit, or ``None`` if its output must be captured.
 
@@ -261,11 +274,9 @@ class _ContextStdoutProxy(StdoutProxy):
         """Return whether the terminal moves to the next row as soon as a row is full.
 
         A terminal which understands escape sequences waits for the next character. A legacy
-        Windows console does not wait. It gets prompt-toolkit's Win32Output which, unlike its
-        other Windows outputs, has no vt100 output to write escape sequences with.
+        Windows console does not wait.
         """
-        output = self._output
-        return hasattr(output, "get_win32_screen_buffer_info") and not hasattr(output, "vt100_output")
+        return is_legacy_console(self._output)
 
     def _wrap_columns(self) -> int:
         """Return how many columns the terminal fits on a row before it wraps a line.
@@ -994,8 +1005,18 @@ class CommandToolbar:
                 raise self._error
             raise EOFError
 
-    def page(self, text: str, *, chop: bool) -> None:
-        """Show a pager above the same toolbar without starting another input reader."""
+    def pager_columns(self) -> int:
+        """Return how many columns of a line page() shows on a row, which is the width to render text for it at."""
+        return text_columns(self.app.output.get_size().columns)
+
+    def page(self, text: str, *, chop: bool) -> bool:
+        """Show a pager above the same toolbar without starting another input reader.
+
+        :param text: what to show, rendered for a terminal of pager_columns() columns
+        :param chop: True to cut lines off at the edge of the screen, False to wrap them
+        :return: False if the display stopped after an error while the pager was open, which leaves the
+                 text to be shown some other way; True otherwise
+        """
         size = self.app.output.get_size()
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.
@@ -1003,9 +1024,11 @@ class CommandToolbar:
         reserved = self.cmd.reserved_toolbar
         available_rows = size.rows if reserved is not None and reserved.is_active else max(0, size.rows - toolbar_height)
         if output_fits(text, size.columns, available_rows, chop=chop):
-            self.cmd.stdout.write(text)
+            # The pager draws styles without writing their escape sequences, which a legacy console shows
+            # as text. This is not drawn by the pager.
+            self.cmd.stdout.write(su.strip_style(text) if is_legacy_console(self.app.output) else text)
             self.cmd.stdout.flush()
-            return
+            return True
 
         bridge = self._reserved_bridge()
         if bridge is not None:
@@ -1100,14 +1123,23 @@ class CommandToolbar:
             finally:
                 pager.closed.set()
 
-        pager.on_close = close
-
-        try:
-            self._call_in_ui(enter)
+        def wait_until_closed() -> None:
             while not pager.closed.wait(0.1):
                 self._check_running()
             if close_error is not None:
                 raise close_error
+
+        pager.on_close = close
+
+        try:
+            self._call_in_ui(enter)
+            wait_until_closed()
+        except BaseException as exc:
+            if exc is not self._error:
+                raise
+            # The display stopped after an error of its own, such as one from the toolbar's callback, and has
+            # reported it. The command carries on without a toolbar, and so without the pager it draws.
+            return False
         finally:
             try:
                 if self.thread_is_alive:
@@ -1124,6 +1156,7 @@ class CommandToolbar:
         # the pager closed; now that it has, on the main screen, finish it.
         if self._legacy_fallback_pending and self.thread_is_alive:
             self._call_in_ui(self._restore_legacy_display)
+        return True
 
     @contextlib.contextmanager
     def suspend(self) -> Generator[None]:

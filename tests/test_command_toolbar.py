@@ -19,6 +19,7 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
+from rich.table import Table
 
 import cmd2.cmd2
 from cmd2 import Cmd, Color, ToolbarMode, command_toolbar
@@ -1334,6 +1335,148 @@ def test_builtin_pager_short_output_builds_no_pager(toolbar_app, monkeypatch) ->
     assert "short output\n" in output.getvalue()
 
 
+def full_width_table(rows: int) -> Table:
+    """Return a table which Rich makes as wide as it is given room for."""
+    table = Table("row", "text", expand=True)
+    for number in range(rows):
+        table.add_row(str(number), "x" * 20)
+    return table
+
+
+# What Rich takes the width of the terminal to be, and what prompt-toolkit does.
+TERMINAL_WIDTHS = pytest.mark.parametrize(
+    ("legacy", "rich_columns", "pager_columns"),
+    [
+        pytest.param(False, 80, 80, id="a terminal"),
+        # prompt-toolkit keeps out of the last column of a Windows console.
+        pytest.param(False, 120, 119, id="a Windows console"),
+        # So does Rich, in a console it takes to be a legacy one.
+        pytest.param(True, 120, 119, id="a legacy Windows console"),
+    ],
+)
+
+
+def page_full_width_table(app, monkeypatch, *, legacy: bool, rich_columns: int, pager_columns: int) -> None:
+    """Set up an application to page a table in a terminal of some width."""
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("COLUMNS", str(rich_columns))
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: legacy)
+    app.main_session.output.size = Size(rows=24, columns=pager_columns)
+
+
+@TERMINAL_WIDTHS
+@pytest.mark.parametrize("chop", [False, True])
+def test_builtin_pager_is_given_output_rendered_for_the_columns_it_shows(
+    toolbar_app, monkeypatch, chop, legacy, rich_columns, pager_columns
+) -> None:
+    """Output which Rich makes as wide as the terminal is made as wide as the pager shows on a row.
+
+    That is a column less than the pager's window, which on Windows is itself a column less than the console.
+    A table rendered for the terminal's width had an empty row after each of its rows, or its right-hand border
+    on a row of its own.
+    """
+    app, _, _ = toolbar_app
+    page_full_width_table(app, monkeypatch, legacy=legacy, rich_columns=rich_columns, pager_columns=pager_columns)
+    with mock.patch.object(command_toolbar.CommandToolbar, "page") as page, app._command_toolbar_context():
+        app.ppaged(full_width_table(100), chop=chop)
+    page.assert_called_once()
+    lines = su.strip_style(page.call_args.args[0]).splitlines()
+    assert len(lines) > 100
+    assert {su.str_width(line) for line in lines} == {pager_columns - 1}
+
+
+@TERMINAL_WIDTHS
+@pytest.mark.parametrize("chop", [False, True])
+def test_builtin_pager_writes_full_width_output_which_fits(
+    toolbar_app, monkeypatch, chop, legacy, rich_columns, pager_columns
+) -> None:
+    """A few rows as wide as the terminal need no pager, chopped or not.
+
+    Chopped lines are paged when one of them is wider than the pager's window, and a table rendered for the
+    width of a Windows console was.
+    """
+    app, _, output = toolbar_app
+    page_full_width_table(app, monkeypatch, legacy=legacy, rich_columns=rich_columns, pager_columns=pager_columns)
+    with mock.patch("cmd2.command_toolbar.Pager") as pager, app._command_toolbar_context():
+        app.ppaged(full_width_table(3), chop=chop)
+        pager.assert_not_called()
+    written = [line for line in su.strip_style(output.getvalue()).splitlines() if "xxx" in line]
+    assert [su.str_width(line) for line in written] == [pager_columns - 1] * 3
+
+
+def test_builtin_pager_renders_no_wider_than_the_caller_asks(toolbar_app, monkeypatch) -> None:
+    """A width given to Rich is kept when the pager shows that many columns, and not given twice."""
+    app, _, _ = toolbar_app
+    page_full_width_table(app, monkeypatch, legacy=False, rich_columns=80, pager_columns=80)
+    with mock.patch.object(command_toolbar.CommandToolbar, "page") as page, app._command_toolbar_context():
+        app.ppaged(full_width_table(100), rich_print_kwargs={"width": 40})
+        app.ppaged(full_width_table(100), rich_print_kwargs={"width": 200})
+    narrow, wide = (su.strip_style(call.args[0]).splitlines() for call in page.call_args_list)
+    assert {su.str_width(line) for line in narrow} == {40}
+    assert {su.str_width(line) for line in wide} == {79}
+
+
+def test_external_pager_is_given_output_rendered_for_the_terminal(toolbar_app, monkeypatch) -> None:
+    """Only the built-in pager needs a column of its window. An external one is given the terminal's width."""
+    app, _, _ = toolbar_app
+    page_full_width_table(app, monkeypatch, legacy=False, rich_columns=80, pager_columns=80)
+    app.use_builtin_pager = False
+    # Not Windows' more, which is not given text like the table's borders.
+    app.pager = "less"
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        app.ppaged(full_width_table(100))
+    (paged,) = external.return_value.communicate.call_args.args
+    assert {su.str_width(line) for line in su.strip_style(paged.decode()).splitlines()} == {80}
+
+
+class EscapeBlindOutput(RecordingOutput):
+    """prompt-toolkit's Win32Output, as far as it can be told apart: a Windows console output with no vt100 output."""
+
+    def get_win32_screen_buffer_info(self) -> SimpleNamespace:
+        return SimpleNamespace(dwSize=SimpleNamespace(X=self.size.columns + 1, Y=self.size.rows))
+
+
+class EscapeAwareOutput(EscapeBlindOutput):
+    """prompt-toolkit's Windows10_Output, which writes escape sequences through a vt100 output."""
+
+    def __init__(self, stream: Terminal) -> None:
+        super().__init__(stream)
+        self.vt100_output = self
+
+
+STYLED = "\x1b[31mred\x1b[0m and \x1b[1mbold\x1b[0m\n"
+
+
+@pytest.mark.parametrize(
+    ("output_class", "written"),
+    [
+        pytest.param(RecordingOutput, STYLED, id="a terminal"),
+        pytest.param(EscapeAwareOutput, STYLED, id="a Windows console"),
+        pytest.param(EscapeBlindOutput, "red and bold\n", id="a legacy Windows console"),
+    ],
+)
+def test_builtin_pager_writes_output_which_fits_as_the_terminal_can_show_it(output_class, written) -> None:
+    """Output which fits is not drawn by the pager. It is written to the terminal, which has to understand it.
+
+    A legacy Windows console shows an escape sequence as text. The pager draws styles there without them, but
+    what it writes instead of paging had them in it.
+    """
+    stream = Terminal()
+    with create_pipe_input() as pipe:
+        terminal = output_class(stream)
+        with create_app_session(input=pipe, output=terminal):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = stream
+            app.main_session = PromptSession(input=pipe, output=terminal, bottom_toolbar="STATUS", refresh_interval=0.01)
+            with mock.patch("cmd2.command_toolbar.Pager") as pager, app._command_toolbar_context():
+                assert app._command_toolbar.page(STYLED, chop=False) is True
+                pager.assert_not_called()
+    lines = [line for line in stream.getvalue().splitlines(keepends=True) if "bold" in line]
+    assert lines == [written]
+
+
 def test_builtin_pager_needs_an_already_running_toolbar(toolbar_app, monkeypatch) -> None:
     app, _, _ = toolbar_app
     app.use_builtin_pager = True
@@ -1366,6 +1509,56 @@ def test_builtin_pager_is_used_after_the_external_pager_could_not_be_run(toolbar
         app.ppaged("row\n" * 200)
     page.assert_called_once()
     external.assert_not_called()
+
+
+def test_builtin_pager_output_survives_a_toolbar_which_fails_while_paging(toolbar_app, monkeypatch, capsys) -> None:
+    """A toolbar callback which raises while output is paged stops the toolbar, and not the command.
+
+    The built-in pager is drawn by the toolbar's display, so it closes with it. What it was showing
+    is then paged the way it is where no toolbar is running.
+    """
+    app, _, _ = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    prompt_layout = app.main_session.app.layout
+
+    def toolbar_text():
+        if app.main_session.app.full_screen:
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        external.return_value.returncode = 0
+        app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
+        assert not app._command_toolbar.is_active
+        assert not app.main_session.app.full_screen
+        assert not app.main_session.app.renderer.full_screen
+        app.poutput("the command carries on")
+
+    external.assert_called_once()
+    (paged,) = external.return_value.communicate.call_args.args
+    assert b"row 000" in paged
+    assert b"row 099" in paged
+    err = capsys.readouterr().err
+    assert err.count("Bottom toolbar stopped after an error") == 1
+    assert "broken toolbar" in err
+    assert "Traceback" not in err
+    assert app.main_session.app.layout is prompt_layout
+
+
+def test_builtin_pager_says_whether_the_text_was_shown(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+
+    def close(ui):
+        if ui.full_screen:
+            send_keys(app, pipe, "q")
+
+    app.main_session.app.after_render += close
+    with app._command_toolbar_context():
+        assert app._command_toolbar.page("short", chop=False) is True
+        assert app._command_toolbar.page("line\n" * 100, chop=False) is True
 
 
 class WindowsSys:

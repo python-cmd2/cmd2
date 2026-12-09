@@ -15,7 +15,7 @@ from prompt_toolkit.input.typeahead import get_typeahead
 from rich.console import Console
 
 from cmd2 import pager as pager_module
-from cmd2.pager import Pager, output_fits
+from cmd2.pager import Pager, output_fits, text_columns
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -168,6 +168,13 @@ def test_output_fits_measures_only_text_short_enough_to_fit(monkeypatch, chop) -
     assert not output_fits("", 80, 0, chop=chop)
 
 
+def test_output_fits_counts_a_row_for_each_line_the_pager_shows_on_one() -> None:
+    """Text rendered for the columns the pager shows takes as many rows written to the terminal as in the pager."""
+    lines = ["x" * text_columns(80)] * 5
+    assert output_fits("\n".join(lines) + "\n", 80, 5, chop=False)
+    assert output_fits("\n".join(lines) + "\n", 80, 5, chop=True)
+
+
 @pytest.mark.parametrize("chop", [False, True])
 def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> None:
     app, pipe, _ = toolbar_app
@@ -258,17 +265,26 @@ class PagerKeys:
         # while a search is being typed. Read it after rendering, because
         # prompt-toolkit settles the window's scroll offsets while it draws.
         with self.updated:
+            window = self.pager.text.window
             self.states.append(
                 (
                     self.presses,
                     self.pager.text.buffer.document.cursor_position_row,
-                    self.pager.text.window.horizontal_scroll,
+                    window.horizontal_scroll,
+                    (window.vertical_scroll, window.vertical_scroll_2),
                 )
             )
             self.updated.notify_all()
 
-    def press(self, keys, row, column=0) -> None:
-        """Send keys and wait for a drawn frame that shows the expected position."""
+    def press(self, keys, row=None, column=0, *, top=None) -> None:
+        """Send keys and wait for a drawn frame that shows the expected position.
+
+        :param row: the line the hidden cursor is on, which is where a search starts from
+        :param column: how far the frame is scrolled to the right
+        :param top: the first line shown, or that line and how many of its rows are above the
+                    window when the line is taller than the window
+        """
+        wanted = (row, column, (top, 0) if isinstance(top, int) else top)
         with self.updated:
             handled = self.presses
         send_keys(self.app, self.pipe, keys)
@@ -279,11 +295,11 @@ class PagerKeys:
                 while index < len(self.states):
                     presses, *position = self.states[index]
                     index += 1
-                    if presses > handled and position == [row, column]:
+                    if presses > handled and all(want in (None, saw) for want, saw in zip(wanted, position, strict=True)):
                         return
                 remaining = deadline - time.monotonic()
                 notified = remaining > 0 and self.updated.wait(remaining)
-                assert notified, f"pager ignored {keys!r}: wanted {(row, column)}, saw {self.states[-3:]}"
+                assert notified, f"pager ignored {keys!r}: wanted {wanted}, saw {self.states[-3:]}"
 
 
 def drive_pager(app, pipe, text, *, chop, script) -> None:
@@ -314,6 +330,33 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
             app._command_toolbar.page(text, chop=chop)
         interaction.result(timeout=10)
     assert get_typeahead(pipe) == []
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_shows_a_line_of_its_text_columns_on_one_row(toolbar_app, chop) -> None:
+    """A line one column narrower than the window is shown whole, on a row, wherever the text is scrolled to.
+
+    prompt-toolkit ends every line of a buffer with a space, as a place for the cursor after it. A line as
+    wide as the window wraps for that space alone, which leaves an empty row under it. Chopped, it is cut
+    off after its last column instead, and scrolls a column sideways once the cursor is at its end.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    lines = ["x" * text_columns(columns)] * 100
+    assert text_columns(columns) == columns - 1
+
+    def script(keys) -> None:
+        info = keys.pager.text.window.render_info
+        assert info.window_width == columns
+        assert {info.get_height_for_line(number) for number in range(len(lines))} == {1}
+        # The end of the text is the end of its last line.
+        keys.press("G", row=99, column=0, top=len(lines) - info.window_height)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+def test_text_columns_leaves_a_column_in_the_narrowest_window() -> None:
+    assert [text_columns(columns) for columns in (0, 1, 2)] == [1, 1, 1]
 
 
 def test_pager_vertical_scrolling_keeps_horizontal_position(toolbar_app) -> None:
@@ -361,6 +404,319 @@ def test_pager_navigation_keys(toolbar_app, chop) -> None:
         keys.press("\x1b[D", row=19, column=0)
 
     drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_scrolls_what_is_shown_after_a_jump_to_the_end(toolbar_app, chop) -> None:
+    """The end of the text is shown with its last line at the bottom of the window, not at the top.
+
+    Scrolling back from there has to move what is shown at the first key, and not only once
+    a cursor nobody can see has been walked up the window.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(300)]
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        end = len(lines) - height
+        keys.press("G", row=299, top=end)
+        keys.press("k", top=end - 1)
+        keys.press("j", top=end)
+        keys.press("b", top=end - (height - 1))
+        keys.press("u", top=end - (height - 1) - max(1, (height - 1) // 2))
+        # Paging forward stops at the end, and does not count the pages which were not there
+        # to be shown. So one page back from the end is one page back.
+        keys.press("g", top=0)
+        for _ in range(len(lines) // (height - 1) + 3):
+            keys.press(" ")
+        keys.press(" ", top=end)
+        keys.press("b", top=end - (height - 1))
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_scrolls_what_is_shown_after_a_search(toolbar_app, chop) -> None:
+    """A match found below the window is shown on its last row, and the next page starts there."""
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(300)]
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        found = 150 - (height - 1)
+        keys.press("/row 150\n", row=150, top=found)
+        keys.press("j", top=found + 1)
+        keys.press("k", top=found)
+        # No row between the match and the next page is skipped.
+        keys.press(" ", top=150)
+        keys.press("/row 20\n", row=200, top=200 - (height - 1))
+        keys.press("n", row=201, top=201 - (height - 1))
+        keys.press("b", top=201 - 2 * (height - 1))
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_scrolls_from_a_jump_which_no_frame_has_shown_yet(toolbar_app, chop) -> None:
+    """Keys which arrive together are all handled before the next frame is drawn.
+
+    The window does not know where a jump or a search took the text until it draws that. A key
+    which scrolls right after one has to go by where the cursor went, and must not put back what
+    the window showed before.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(300)]
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        end = len(lines) - height
+        # The row above the last one is at the bottom of the window only with the end of the text shown.
+        keys.press("Gk", row=298, top=end)
+        keys.press("gj", top=1)
+        keys.press("/row 15\nj", top=151)
+        # The next match is the one in row 151, which begins the first line shown.
+        keys.press("nj", top=152)
+        keys.press("gjj", top=2)
+        # Leaving a search goes back to where it started from, whatever it showed while it was typed.
+        keys.press("/row 250", row=2, top=250 - (height - 1))
+        keys.press("\x03j", top=3)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_next_match_is_looked_for_from_the_last_one_while_it_is_shown(toolbar_app, chop) -> None:
+    """Reading around a match by scrolling does not lose the place the next one is looked for from.
+
+    Scrolling moves the hidden cursor, which is where a search starts. Once the last match has
+    left the window, the next one is looked for from the edge of the window it left by.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(300)]
+    lines[100] = "needle one"
+    lines[110] = "needle two"
+    lines[200] = "needle three"
+
+    def script(keys) -> None:
+        page = keys.pager.text.window.render_info.window_height - 1
+        keys.press("/needle\n", row=100, top=100 - page)
+        keys.press("j", top=101 - page)
+        keys.press("n", row=110, top=110 - page)
+        # One row up takes the second match out of the window by the bottom of it. The one before
+        # it is the first match, which is shown and so needs no scrolling.
+        keys.press("k", top=109 - page)
+        keys.press("N", row=100, top=109 - page)
+        keys.press("j", top=110 - page)
+        keys.press("j", top=111 - page)
+        keys.press("n", row=110, top=111 - page)
+        # A page down takes it out by the top.
+        keys.press(" ", top=111)
+        keys.press("n", row=200, top=200 - page)
+        keys.press("b", top=200 - 2 * page)
+        keys.press("N", row=110, top=110)
+        keys.press("b", top=110 - page)
+        keys.press("b", top=110 - 2 * page)
+        keys.press("n", row=100, top=100 - page)
+        # Two pages down take the first match out by the top, and the second one with it.
+        keys.press(" ", top=100)
+        keys.press(" ", top=100 + page)
+        keys.press("n", row=200, top=200 - page)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_next_match_is_looked_for_from_a_match_at_the_top_of_the_window(toolbar_app, chop) -> None:
+    """A match can begin the first line shown, which is where scrolling leaves the hidden cursor.
+
+    Finding it then moves the cursor nowhere. The match before it is still not where the next one is looked for from.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(300)]
+    lines[100] = "needle one"
+    lines[110] = "needle two"
+    lines[200] = "needle three"
+
+    def script(keys) -> None:
+        page = keys.pager.text.window.render_info.window_height - 1
+        keys.press("/needle\n", row=100, top=100 - page)
+        keys.press(" ", top=100)
+        for top in range(101, 111):
+            keys.press("j", top=top)
+        keys.press("n", row=110, top=110)
+        keys.press("n", row=200, top=200 - page)
+        # The same with a search which is typed again.
+        keys.press("g", top=0)
+        keys.press("/needle\n", row=100, top=100 - page)
+        keys.press(" ", top=100)
+        for top in range(101, 111):
+            keys.press("j", top=top)
+        keys.press("/needle\n", row=110, top=110)
+        keys.press("n", row=200, top=200 - page)
+        # And with a jump to the start, where the cursor was scrolled back to already.
+        keys.press("g", top=0)
+        keys.press("/row 005\n", row=5, top=0)
+        keys.press("j", top=1)
+        keys.press("k", row=0, top=0)
+        keys.press("g", row=0, top=0)
+        keys.press("n", row=5, top=0)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+def test_pager_next_match_leaves_the_window_alone_when_there_is_none(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(300)]
+
+    def script(keys) -> None:
+        keys.press("/nothing like it\n", row=0, top=0)
+        keys.press("j", top=1)
+        keys.press("n", top=1)
+        keys.press("N", top=1)
+        keys.press("j", top=2)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_scrolls_wrapped_lines_after_a_jump_to_the_end(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # Every line takes three rows.
+    lines = [f"line {index:03d} ".ljust(2 * columns + columns // 2, "x") for index in range(100)]
+
+    def script(keys) -> None:
+        shown = keys.pager.text.window.render_info.window_height // 3
+        end = len(lines) - shown
+        keys.press("G", row=99, top=end)
+        # One row up is the last row of the line above, which brings that line into the window.
+        keys.press("k", top=end - 1)
+        keys.press("j", top=end)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_scrolls_a_line_taller_than_the_window_by_what_is_shown(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # The window shows this line and nothing else while any row of it is at the top. Its last
+    # row holds only the place for a cursor after the text, so it is 101 rows.
+    rows = 101
+    lines = ["before", "y" * (columns * (rows - 1)), *(f"after {index:02d}" for index in range(60))]
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        # The last row of the line which can be the first one shown.
+        last = rows - height
+        keys.press("j", top=(1, 0))
+        keys.press("j", top=(1, 1))
+        keys.press("j", top=(1, 2))
+        keys.press("k", top=(1, 1))
+        position = 1
+        while position + (height - 1) <= last:
+            position += height - 1
+            keys.press(" ", top=(1, position))
+        # A page which would pass the end of the line shows the end of it, so none of it is skipped.
+        assert position < last
+        keys.press(" ", top=(1, last))
+        # The lines after it were not shown yet, so the next page starts with the first of them,
+        # and so does the next row.
+        keys.press(" ", top=2)
+        keys.press("k", top=(1, last))
+        keys.press("j", top=2)
+        keys.press("b", top=(1, last))
+        keys.press("b", top=(1, last - (height - 1)))
+        keys.press("G", row=len(lines) - 1, top=len(lines) - height)
+        keys.press("b", top=len(lines) - height - (height - 1))
+        # A match in the line is shown from the row it is on.
+        keys.press("g", top=0)
+        keys.press("/y\n", row=1, top=(1, 0))
+        keys.press("j", top=(1, 1))
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_scrolls_inside_a_tall_line_after_a_jump_to_its_end(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    rows = 201
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        last = rows - height
+        # The end of the text is on the row above the one which only has the place for a cursor.
+        keys.press("G", top=(0, last - 1))
+        keys.press("k", top=(0, last - 2))
+        keys.press("j", top=(0, last - 1))
+        keys.press("j", top=(0, last))
+        # There is nothing after the line to move on to.
+        keys.press("j", top=(0, last))
+        keys.press("b", top=(0, last - (height - 1)))
+
+    drive_pager(app, pipe, "z" * (columns * (rows - 1)), chop=False, script=script)
+
+
+def test_pager_horizontal_scrolling_is_not_held_back_by_a_short_line(toolbar_app) -> None:
+    """A table is read under its title, and has blank lines in it. Neither is as wide as its rows."""
+    app, pipe, _ = toolbar_app
+    lines = ["Title", "", *(f"row {index:03d} " + "col " * 60 for index in range(100))]
+    lines[40] = ""
+
+    def script(keys) -> None:
+        half = keys.pager.text.window.render_info.window_width // 2
+        # The first line is a short one, and so is the second.
+        keys.press("\x1b[C", top=0, column=half)
+        keys.press("\x1b[C", top=0, column=2 * half)
+        keys.press("j", top=1, column=2 * half)
+        keys.press("\x1b[C", top=1, column=3 * half)
+        keys.press("\x1b[D", top=1, column=2 * half)
+        keys.press("j", top=2, column=2 * half)
+        keys.press("k", top=1, column=2 * half)
+        keys.press("k", top=0, column=2 * half)
+        # A blank line which comes to the top of the window does not send the rows back to their first column.
+        for top in range(1, 42):
+            keys.press("j", top=top, column=2 * half)
+        keys.press("\x1b[D", top=41, column=half)
+        keys.press("\x1b[D", top=41, column=0)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+def test_pager_scrolls_past_short_lines_with_keys_which_arrive_together(toolbar_app) -> None:
+    """The hidden cursor is not on the first line shown when that line is a short one.
+
+    A second key handled before the next frame has to go by where the first one scrolled to, which
+    the cursor then does not say.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d} " + "col " * 60 for index in range(100)]
+    lines[10] = lines[11] = ""
+
+    def script(keys) -> None:
+        half = keys.pager.text.window.render_info.window_width // 2
+        keys.press("\x1b[C", top=0, column=half)
+        for top in range(1, 10):
+            keys.press("j", top=top, column=half)
+        keys.press("jj", row=12, top=11, column=half)
+        keys.press("kk", row=9, top=9, column=half)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+def test_pager_horizontal_scrolling_stops_at_the_widest_line_shown(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(100)]
+    lines[5] = "a wider row"
+
+    def script(keys) -> None:
+        keys.press("\x1b[C", top=0, column=len(lines[5]))
+        keys.press("\x1b[C", top=0, column=len(lines[5]))
+        # The wider row leaves the window, and nothing left in it reaches that far.
+        for top in range(1, 6):
+            keys.press("j", top=top, column=len(lines[5]))
+        keys.press("j", top=6, column=len("row 006"))
+        keys.press("\x1b[D", top=6, column=0)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
 @pytest.mark.parametrize("chop", [False, True])

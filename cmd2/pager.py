@@ -7,6 +7,7 @@ from collections.abc import Callable
 from functools import lru_cache, partial
 from itertools import accumulate
 
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import has_focus, is_searching, to_filter
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
@@ -15,10 +16,10 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings import search
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.layout import HSplit, Window
-from prompt_toolkit.layout.containers import ConditionalContainer
+from prompt_toolkit.layout.containers import ConditionalContainer, WindowRenderInfo
 from prompt_toolkit.layout.controls import FormattedTextControl, UIContent
 from prompt_toolkit.lexers import Lexer
-from prompt_toolkit.search import SearchDirection, start_search
+from prompt_toolkit.search import SearchDirection, SearchState, start_search
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
@@ -68,6 +69,19 @@ def _styled_and_plain(text: str) -> tuple[str, str]:
         styled = _OTHER_ESCAPE_RE.sub(_other_escape, styled)
         plain = _SGR_RE.sub("", styled)
     return styled, plain
+
+
+def text_columns(columns: int) -> int:
+    """Return how many columns of a line a Pager shows on one row of a window.
+
+    That is one fewer than the window has. prompt-toolkit ends every line of a buffer with a
+    space, as a place for the cursor after it. A line as wide as the window wraps for that
+    space alone, which leaves an empty row under it. Chopped, it scrolls a column sideways
+    once the cursor is at its end.
+
+    :param columns: how many columns the window has
+    """
+    return max(1, columns - 1)
 
 
 def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
@@ -162,6 +176,10 @@ class Pager:
             search_field=self.search,
         )
         self.text.window.always_hide_cursor = to_filter(True)
+        # The frame after which a key which scrolls last set the window's offsets, and where it put the cursor.
+        self._placed: tuple[WindowRenderInfo, int] | None = None
+        # Where a jump or a search left the cursor, once a key which scrolls has moved it from there.
+        self._origin: int | None = None
         self.container = HSplit(
             [
                 self.text,
@@ -223,33 +241,85 @@ class Pager:
         @bindings.add("g", filter=focused)
         @bindings.add("home", filter=focused)
         def first(event: KeyPressEvent) -> None:
+            self._origin = None
             event.current_buffer.cursor_position = 0
 
         @bindings.add("G", filter=focused)
         @bindings.add("end", filter=focused)
         def last(event: KeyPressEvent) -> None:
+            self._origin = None
             event.current_buffer.cursor_position = len(event.current_buffer.text)
 
         @bindings.add("/", filter=focused)
         def find(event: KeyPressEvent) -> None:  # noqa: ARG001
+            self._origin = None
             start_search(direction=SearchDirection.FORWARD)
 
         @bindings.add("?", filter=focused)
         def find_backwards(event: KeyPressEvent) -> None:  # noqa: ARG001
+            self._origin = None
             start_search(direction=SearchDirection.BACKWARD)
 
         @bindings.add("n", filter=focused)
         def next_match(event: KeyPressEvent) -> None:
-            event.current_buffer.apply_search(event.app.current_search_state, include_current_position=False)
+            self._search_again(event.current_buffer, event.app.current_search_state)
 
         @bindings.add("N", filter=focused)
         def previous_match(event: KeyPressEvent) -> None:
-            event.current_buffer.apply_search(~event.app.current_search_state, include_current_position=False)
+            self._search_again(event.current_buffer, ~event.app.current_search_state)
 
         # Explicit search bindings also work when the main prompt uses Vi mode.
         bindings.add("enter", filter=is_searching)(search.accept_search)
         bindings.add("escape", filter=is_searching, eager=True)(search.abort_search)
         bindings.add("c-c", filter=is_searching)(search.abort_search)
+
+    def _search_again(self, buffer: Buffer, state: SearchState) -> None:
+        """Go to the next match, counted from the last one for as long as that is shown.
+
+        A search starts where the cursor is, and that is the last match until a key which scrolls
+        moves the cursor to keep it in the window. A reader who scrolls a few rows to read around
+        a match has not left it. One who has scrolled it out of the window is looking elsewhere,
+        and the next match is then the first one past the edge of the window it left by.
+
+        :param buffer: the pager's text
+        :param state: what to search for, and in which direction
+        """
+        scrolled_to = buffer.cursor_position
+        start = self._search_start(buffer)
+        buffer.cursor_position = start
+        buffer.apply_search(state, include_current_position=False)
+        if buffer.cursor_position == start:
+            # Nothing else matches. A cursor left outside the window would scroll it.
+            buffer.cursor_position = scrolled_to
+        else:
+            self._origin = None
+
+    def _search_start(self, buffer: Buffer) -> int:
+        """Return where the next match is looked for from."""
+        info = self.text.window.render_info
+        if (
+            info is None
+            or self._origin is None
+            or self._placed is None
+            # A jump or a search has moved the cursor since it was scrolled.
+            or self._placed[1] != buffer.cursor_position
+        ):
+            return buffer.cursor_position
+        document = buffer.document
+        origin_line = document.translate_index_to_position(self._origin)[0]
+        first = last = self.text.window.vertical_scroll
+        if origin_line < first:
+            # The end of the line above the window, so that a match which begins the first line shown is not passed.
+            return document.translate_row_col_to_index(first, 0) - 1
+        rows = 0
+        for number in range(first, document.line_count):
+            rows += 1 if self.chop else info.get_height_for_line(number)
+            if rows > info.window_height:
+                break
+            last = number
+        if origin_line > last:
+            return document.translate_row_col_to_index(last, len(document.lines[last]))
+        return self._origin
 
     @staticmethod
     def _column_at_width(line: str, width: int) -> int:
@@ -267,40 +337,136 @@ class Pager:
             self._scroll(event, amount if pages > 0 else -amount)
 
     def _scroll(self, event: KeyPressEvent, rows: int) -> None:
-        """Move by display rows, including within lines taller than the viewport."""
-        info = self.text.window.render_info
+        """Move what is shown by display rows, including within a line taller than the window.
+
+        The rows are counted from the first one shown, wherever the cursor is. It is hidden, and
+        is at the bottom of the window after a jump to the end of the text or to a match below
+        what was shown, since the window scrolls no further than it must to show it.
+        """
+        window = self.text.window
+        info = window.render_info
         if info is None or info.window_width == 0:
             return
-        document = event.current_buffer.document
-        line = document.cursor_position_row
-        wrapped_row = 0 if self.chop else get_cwidth(document.current_line_before_cursor) // info.window_width
-        target = wrapped_row + rows
+        buffer = event.current_buffer
+        document = buffer.document
 
         def height(number: int) -> int:
             return 1 if self.chop else info.get_height_for_line(number)
 
+        def is_tall(number: int) -> bool:
+            return height(number) > info.window_height
+
+        def last_row(number: int) -> int:
+            """Return the last row of a line which scrolling can stop at.
+
+            A line taller than the window is the only one shown, down to the row which puts its end
+            at the bottom of the window.
+            """
+            return height(number) - (info.window_height if is_tall(number) else 1)
+
+        shown = self._window_shows_cursor(buffer, info)
+        self._leave(buffer)
+        line = start = window.vertical_scroll if shown else document.cursor_position_row
+        if shown and is_tall(line):
+            row = window.vertical_scroll_2
+        elif self.chop or line != document.cursor_position_row:
+            row = 0
+        else:
+            # The window shows a line which fits in it from its first row. So the cursor counts the
+            # rows of the first line which have been scrolled over, and the next line comes to the
+            # top of the window when they all have been.
+            row = get_cwidth(document.current_line_before_cursor) // info.window_width
+        row = min(row, last_row(line))
+
+        target = row + rows
         while target < 0 and line > 0:
             line -= 1
             target += height(line)
-        while target >= height(line) and line < document.line_count - 1:
+        while target > last_row(line) and line < document.line_count - 1:
+            if is_tall(line):
+                # Nothing after a line taller than the window is shown with it. So what follows
+                # it is new to the reader once the end of the line has been shown, and no sooner.
+                if line == start and row == last_row(line):
+                    line, target = line + 1, 0
+                else:
+                    target = last_row(line)
+                break
             target -= height(line)
             line += 1
-        target = max(0, min(target, height(line) - 1))
-        # Chopped lines never wrap, so leave the cursor at the column the reader
-        # scrolled to. Moving it to the start of the line would drag the view back
-        # with it, since the window scrolls horizontally to keep the cursor visible.
-        width = self.text.window.horizontal_scroll if self.chop else target * info.window_width
-        column = self._column_at_width(document.lines[line], width)
-        event.current_buffer.cursor_position = document.translate_row_col_to_index(line, column)
-        self.text.window.vertical_scroll = line
-        self.text.window.vertical_scroll_2 = target if height(line) > info.window_height else 0
+        target = max(0, min(target, last_row(line)))
+
+        if self.chop:
+            self._show_chopped(buffer, info, line, window.horizontal_scroll)
+            return
+        column = self._column_at_width(document.lines[line], target * info.window_width)
+        if is_tall(line):
+            # The window shows a row of such a line first only if some of the text before
+            # the cursor is on that row.
+            column = min(column + 1, len(document.lines[line]))
+        buffer.cursor_position = document.translate_row_col_to_index(line, column)
+        window.vertical_scroll = line
+        window.vertical_scroll_2 = target if is_tall(line) else 0
+        self._placed = (info, buffer.cursor_position)
 
     def _scroll_horizontal(self, event: KeyPressEvent, direction: int) -> None:
-        info = self.text.window.render_info
+        window = self.text.window
+        info = window.render_info
         if info is None or not self.chop:
             return
-        document = event.current_buffer.document
-        target = max(0, self.text.window.horizontal_scroll + direction * max(1, info.window_width // 2))
-        column = self._column_at_width(document.current_line, target)
-        event.current_buffer.cursor_position = document.translate_row_col_to_index(document.cursor_position_row, column)
-        self.text.window.horizontal_scroll = get_cwidth(document.current_line[:column])
+        buffer = event.current_buffer
+        shown = self._window_shows_cursor(buffer, info)
+        self._leave(buffer)
+        top = window.vertical_scroll if shown else buffer.document.cursor_position_row
+        offset = max(0, window.horizontal_scroll + direction * max(1, info.window_width // 2))
+        self._show_chopped(buffer, info, top, offset)
+
+    def _leave(self, buffer: Buffer) -> None:
+        """Note where the cursor is before scrolling moves it, if a jump or a search put it there."""
+        if self._placed is None or self._placed[1] != buffer.cursor_position:
+            self._origin = buffer.cursor_position
+
+    def _window_shows_cursor(self, buffer: Buffer, info: WindowRenderInfo) -> bool:
+        """Return whether the window's offsets are the ones the text is shown at with the cursor where it is.
+
+        They are once a frame has been drawn with the cursor there, and when a key which scrolls has set
+        them for it since the last frame. They are not after a jump or a search has moved the cursor and
+        before the frame which shows where that took the text. All the keys which arrive together are
+        handled before that frame, and one of them which scrolls then has only the cursor to go by.
+
+        :param buffer: the pager's text
+        :param info: the last frame drawn
+        """
+        if self._placed == (info, buffer.cursor_position):
+            return True
+        # A search which is still being typed is drawn with the cursor at its match, which is not where the cursor is.
+        drawn = info.ui_content.cursor_position
+        return (drawn.y, drawn.x) == (buffer.document.cursor_position_row, buffer.document.cursor_position_col)
+
+    def _show_chopped(self, buffer: Buffer, info: WindowRenderInfo, top: int, offset: int) -> None:
+        """Show chopped lines from a line down, and from a column of them on.
+
+        The window scrolls sideways no further than keeps the cursor in it, and the cursor can be
+        no further right than its line ends. Chopped lines never wrap, so every row of the window
+        is a line, and the cursor is hidden. So it goes to the first line shown which reaches the
+        column, whichever row that is on. A title or a blank line then holds back neither the rows
+        under it nor the ones which scroll past it. Where no line shown reaches the column, the end
+        of the widest of them is as far as there is anything to scroll to.
+
+        :param buffer: the pager's text
+        :param info: the last frame drawn
+        :param top: the first line to show
+        :param offset: how many columns to scroll past
+        """
+        lines = buffer.document.lines
+        widest, reach = top, -1
+        for number in range(top, min(top + info.window_height, len(lines))):
+            width = get_cwidth(lines[number])
+            if width > reach:
+                widest, reach = number, width
+                if width >= offset:
+                    break
+        column = self._column_at_width(lines[widest], offset)
+        buffer.cursor_position = buffer.document.translate_row_col_to_index(widest, column)
+        self.text.window.vertical_scroll = top
+        self.text.window.horizontal_scroll = get_cwidth(lines[widest][:column])
+        self._placed = (info, buffer.cursor_position)
