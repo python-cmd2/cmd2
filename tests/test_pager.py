@@ -3,15 +3,20 @@
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from prompt_toolkit.application.current import set_app
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.formatted_text import ANSI, fragment_list_to_text, to_formatted_text
 from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.input.typeahead import get_typeahead
+from prompt_toolkit.key_binding import KeyPress
+from prompt_toolkit.key_binding.bindings.page_navigation import load_page_navigation_bindings
+from prompt_toolkit.key_binding.defaults import load_key_bindings
+from prompt_toolkit.keys import Keys
 from rich.console import Console
 
 from cmd2 import pager as pager_module
@@ -383,6 +388,8 @@ def test_pager_navigation_keys(toolbar_app, chop) -> None:
         keys.press("\x1b[5~", row=0)  # Page Up.
         keys.press("\r", row=1)
         keys.press("\x1b[A", row=0)
+        keys.press("\n", row=1)  # Enter, from a terminal which sends a line feed for it.
+        keys.press("\x1b[A", row=0)
         keys.press("j", row=1)
         keys.press("j", row=2)
         keys.press("j", row=3)  # Land on the empty line.
@@ -587,6 +594,134 @@ def test_pager_scrolls_wrapped_lines_after_a_jump_to_the_end(toolbar_app) -> Non
         # One row up is the last row of the line above, which brings that line into the window.
         keys.press("k", top=end - 1)
         keys.press("j", top=end)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize(("forwards", "backwards"), [(" ", "b"), ("d", "u"), ("j", "k")], ids=["pages", "half pages", "rows"])
+def test_pager_shows_every_row_of_lines_of_different_heights(toolbar_app, forwards, backwards) -> None:
+    """Scrolling through wrapped text, forwards or backwards, passes none of it without showing it.
+
+    The window shows a wrapped line which fits in it from its first row only. So a key which
+    scrolls cannot always move what is shown by exactly the rows it stands for, and whatever it
+    does instead must not take the window past text which it has not shown.
+    """
+    app, pipe, _ = toolbar_app
+    size = app.main_session.output.get_size()
+    columns = size.columns
+    # The toolbar has a row, and so have the pager's keys.
+    window_height = size.rows - 2
+    heights = [
+        *[1] * 14,
+        10,
+        *[1] * 19,
+        5,
+        *[1] * 6,
+        3,
+        3,
+        7,
+        1,
+        2,
+        9,
+        4,
+        1,
+        window_height,
+        1,
+        6,
+        2,
+        window_height + 5,
+        3,
+        1,
+        window_height - 1,
+        *[1] * 30,
+        8,
+        2,
+    ]
+    lines = [f"line {index:03d}".ljust(columns * (rows - 1) + 10, "x") for index, rows in enumerate(heights)]
+    every_row = {(number, row * columns) for number, rows in enumerate(heights) for row in range(rows)}
+
+    def script(keys) -> None:
+        buffer = keys.pager.text.buffer
+        window = keys.pager.text.window
+        info = window.render_info
+        assert info.window_height == window_height
+        assert [info.get_height_for_line(number) for number in range(len(lines))] == heights
+        shown = set()
+
+        def see() -> None:
+            shown.update(window.render_info.visible_line_to_row_col.values())
+
+        def scroll_as_far_as_it_goes(key) -> None:
+            see()
+            for _ in range(2 * len(every_row)):
+                before = (buffer.cursor_position, window.vertical_scroll, window.vertical_scroll_2)
+                keys.press(key)
+                see()
+                if (buffer.cursor_position, window.vertical_scroll, window.vertical_scroll_2) == before:
+                    return
+            raise AssertionError(f"{key!r} never came to an end of the text")
+
+        scroll_as_far_as_it_goes(forwards)
+        assert sorted(every_row - shown) == []
+        keys.press("G", row=len(lines) - 1)
+        shown.clear()
+        scroll_as_far_as_it_goes(backwards)
+        assert sorted(every_row - shown) == []
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_counts_a_page_from_the_row_at_the_top_of_the_window(toolbar_app) -> None:
+    """A page starts with the last row of the page before it, whatever was scrolled over to get there.
+
+    A page which ends inside a wrapped line shows that line from its first row. The rows of it which
+    the page went over are then on the screen still, so the next page is not counted from after them.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    lines = [f"before {index:03d}" for index in range(14)]
+    lines.append("wrapped ".ljust(columns * 9 + 10, "x"))  # Ten rows.
+    lines.extend(f"after {index:03d}" for index in range(60))
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        assert height == 22
+        # 21 rows down is the eighth row of the wrapped line, which is shown from its first.
+        keys.press(" ", row=14, top=14)
+        # The window shows that line and the 12 after it. The last of them starts the next page.
+        keys.press(" ", top=14 + 12)
+        keys.press("b", top=14)
+        # Rows scrolled over one at a time are no different.
+        keys.press("j", top=14)
+        keys.press("j", top=14)
+        keys.press(" ", top=14 + 12)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_does_not_page_back_past_lines_it_has_not_shown(toolbar_app) -> None:
+    """A page back which ends inside a wrapped line starts with the line after it.
+
+    The window can show that line from its first row only, which is further back than the page
+    goes. The rows between the two would be shown by neither.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    lines = [f"before {index:03d}" for index in range(30)]
+    lines.append("wrapped ".ljust(columns * 9 + 10, "x"))  # Ten rows, as line 30.
+    lines.extend(f"after {index:03d}" for index in range(40))
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        assert height == 22
+        end = len(lines) - height
+        keys.press("G", top=end)
+        # 21 rows back from line 49 is the eighth row of the wrapped line: 18 lines, and three of its rows.
+        assert end == 49
+        keys.press("b", top=31)
+        # The line just above is the next one to show, and it is shown from its first row.
+        keys.press("k", top=30)
+        keys.press("j", top=31)
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
@@ -812,3 +947,171 @@ def test_pager_close_keys(toolbar_app, key) -> None:
             closed.set()
         interaction.result(timeout=10)
     assert get_typeahead(pipe) == []
+
+
+# The keys the pager has a use for, or which the application showing it has: Ctrl-Z is the toolbar's.
+PAGER_KEYS = frozenset(
+    {
+        *"q fbdujklhgG/?nN",
+        Keys.Escape,
+        Keys.ControlC,
+        Keys.PageDown,
+        Keys.PageUp,
+        Keys.ControlF,
+        Keys.ControlB,
+        Keys.ControlD,
+        Keys.ControlU,
+        Keys.Down,
+        Keys.Up,
+        Keys.Right,
+        Keys.Left,
+        Keys.ControlM,
+        Keys.ControlJ,
+        Keys.Home,
+        Keys.End,
+        Keys.ControlZ,
+    }
+)
+# What the terminal reports and what the mouse does, which are prompt-toolkit's to handle.
+NOT_TYPED = frozenset(
+    {Keys.CPRResponse, Keys.Vt100MouseEvent, Keys.WindowsMouseEvent, Keys.ScrollUp, Keys.ScrollDown, Keys.SIGINT, Keys.Ignore}
+)
+
+
+def test_pager_ignores_every_key_which_prompt_toolkit_binds_for_a_text(toolbar_app) -> None:
+    """A key the pager has no use for does nothing, though prompt-toolkit has a use for it in a text.
+
+    prompt-toolkit's own bindings stay in effect whatever bindings an application is given, and
+    one of them for a key is preferred to a binding for any key. They edit the text, move its
+    cursor, select some of it, submit it and clear the screen.
+    """
+    app, pipe, _ = toolbar_app
+    ui = app.main_session.app
+    defaults = [*load_key_bindings().bindings, *load_page_navigation_bindings().bindings]
+    sequences = sorted(
+        {binding.keys for binding in defaults if not (PAGER_KEYS | NOT_TYPED).intersection(binding.keys)},
+        key=str,
+    )
+    assert (Keys.ControlO,) in sequences
+    assert (Keys.ControlX, Keys.ControlX) in sequences
+    text = "\n".join(f"row {index:03d} " + "col " * 40 for index in range(100))
+
+    def script(keys) -> None:
+        pager = keys.pager
+        buffer = pager.text.buffer
+        window = pager.text.window
+        keys.press("j", row=1)
+        cleared = []
+
+        def state() -> tuple:
+            return (
+                buffer.text,
+                buffer.cursor_position,
+                buffer.selection_state,
+                (window.vertical_scroll, window.horizontal_scroll),
+                ui.layout.current_buffer is buffer,
+                ui.quoted_insert,
+                ui.key_processor.arg,
+                ui.emacs_state.is_recording,
+                len(cleared),
+                pager.closed.is_set(),
+            )
+
+        def press_them_all() -> list:
+            acted = []
+            # The filters of the bindings ask about the application of the context they are evaluated in,
+            # and the context of a call made from this thread is this thread's, which has none.
+            with set_app(ui):
+                for sequence in sequences:
+                    before = state()
+                    ui.key_processor.feed_multiple(
+                        [
+                            KeyPress(key, "") if isinstance(key, Keys) and key is not Keys.Any else KeyPress("x")
+                            for key in sequence
+                        ]
+                    )
+                    ui.key_processor.process_keys()
+                    if state() != before:
+                        acted.append(sequence)
+            return acted
+
+        done = Future()
+
+        def run() -> None:
+            try:
+                done.set_result(press_them_all())
+            except BaseException as exc:  # noqa: BLE001
+                done.set_exception(exc)
+
+        try:
+            with mock.patch.object(ui.renderer, "clear", side_effect=lambda: cleared.append(True)):
+                ui.loop.call_soon_threadsafe(run)
+                assert done.result(timeout=10) == []
+            # The pager still takes its own keys.
+            keys.press("j", row=2)
+        except BaseException:
+            # A key which did something can have left the pager where the key which closes it does not.
+            ui.loop.call_soon_threadsafe(pager.on_close)
+            raise
+
+    drive_pager(app, pipe, text, chop=True, script=script)
+
+
+def test_pager_leaves_what_the_terminal_reports_to_prompt_toolkit(toolbar_app) -> None:
+    """Where the cursor is and what the mouse wheel did come as keys, which are not the reader's.
+
+    The terminal can answer after the pager has opened a question it was asked before. The
+    application waits for the answer when it ends, and says the terminal gave none.
+    """
+    app, pipe, _ = toolbar_app
+    ui = app.main_session.app
+    reported = threading.Event()
+    text = "\n".join(f"row {index:03d}" for index in range(100))
+
+    def script(keys) -> None:
+        with mock.patch.object(ui.renderer, "report_absolute_cursor_row", side_effect=lambda _row: reported.set()) as report:
+            send_keys(app, pipe, "\x1b[5;1R")
+            assert reported.wait(5)
+        report.assert_called_once_with(5)
+
+        def turn(wheel) -> None:
+            with set_app(ui):
+                ui.key_processor.feed(KeyPress(wheel, ""))
+                ui.key_processor.process_keys()
+
+        # prompt-toolkit turns the wheel into the arrow keys, which the pager scrolls by.
+        for wheel, row in ((Keys.ScrollDown, 1), (Keys.ScrollDown, 2), (Keys.ScrollUp, 1)):
+            ui.loop.call_soon_threadsafe(turn, wheel)
+            deadline = time.monotonic() + 5
+            while keys.pager.text.buffer.document.cursor_position_row != row:
+                assert time.monotonic() < deadline, f"{wheel} did not scroll to row {row}"
+                time.sleep(0.01)
+
+    drive_pager(app, pipe, text, chop=False, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_keeps_its_text_and_selects_none_of_it(toolbar_app, chop) -> None:
+    app, pipe, _ = toolbar_app
+    text = "\n".join(f"row {index:03d}" for index in range(100))
+
+    def script(keys) -> None:
+        buffer = keys.pager.text.buffer
+        keys.press("\x0f", row=0)  # Ctrl-O, which submits the text of a prompt and empties it.
+        assert buffer.text == text
+        keys.press("\x1b[1;2B", row=0)  # Shift and the down arrow, which selects text.
+        keys.press("\x00", row=0)  # Ctrl-Space, which starts a selection.
+        keys.press("j", row=1)
+        assert buffer.selection_state is None
+        assert buffer.text == text
+
+    drive_pager(app, pipe, text, chop=chop, script=script)
+
+
+def test_pager_text_is_not_emptied_by_being_submitted() -> None:
+    """The pager shows a text. Whatever submits it, as Enter does a prompt's, leaves it to be read."""
+    pager = Pager("row\n" * 100, chop=False)
+    text = pager.text.buffer.text
+    assert text.count("row") == 100
+    pager.text.buffer.validate_and_handle()
+    assert pager.text.buffer.text == text

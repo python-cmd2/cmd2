@@ -68,6 +68,9 @@ to dismiss.
 | `q`, `Escape`, `Ctrl-C`            | Close the pager and return to the running command |
 | `Ctrl-Z`                           | Suspend to the background, where supported        |
 
+Any other key is ignored. None of them edits or selects the output, and none is kept for the next
+prompt.
+
 Passing `chop=True` truncates lines longer than the screen width instead of wrapping them, and the
 hidden columns remain reachable with the left and right arrow keys. Unlike the default external
 pager on Windows (`more`), the embedded pager supports chopping on every platform.

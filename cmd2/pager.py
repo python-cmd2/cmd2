@@ -15,6 +15,7 @@ from prompt_toolkit.formatted_text.base import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings import search
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Window
 from prompt_toolkit.layout.containers import ConditionalContainer, WindowRenderInfo
 from prompt_toolkit.layout.controls import FormattedTextControl, UIContent
@@ -41,6 +42,9 @@ _OTHER_ESCAPE_RE = re.compile(
 _RESETS = ("\x1b[0m", "\x1b[m")
 # How many lines keep their fragments. A screen shows far fewer.
 _PARSED_LINES = 1024
+
+# What the terminal reports and what the mouse does, which come as keys and are prompt-toolkit's to handle.
+_NOT_TYPED = frozenset({Keys.CPRResponse, Keys.Vt100MouseEvent, Keys.WindowsMouseEvent, Keys.ScrollUp, Keys.ScrollDown})
 
 
 def _other_escape(match: re.Match[str]) -> str:
@@ -174,6 +178,8 @@ class Pager:
             read_only=True,
             wrap_lines=not chop,
             search_field=self.search,
+            # A text which is submitted is emptied, as a prompt's is, unless whatever takes it says to keep it.
+            accept_handler=lambda _buffer: True,
         )
         self.text.window.always_hide_cursor = to_filter(True)
         # The frame after which a key which scrolls last set the window's offsets, and where it put the cursor.
@@ -220,6 +226,7 @@ class Pager:
         @bindings.add("j", filter=focused)
         @bindings.add("down", filter=focused)
         @bindings.add("enter", filter=focused)
+        @bindings.add("c-j", filter=focused)  # Enter, from a terminal which sends a line feed for it.
         def down(event: KeyPressEvent) -> None:
             self._scroll(event, 1)
 
@@ -272,6 +279,16 @@ class Pager:
         bindings.add("enter", filter=is_searching)(search.accept_search)
         bindings.add("escape", filter=is_searching, eager=True)(search.abort_search)
         bindings.add("c-c", filter=is_searching)(search.abort_search)
+
+        # prompt-toolkit's own bindings stay in effect whatever bindings an application is given, and one
+        # of them for a key is preferred to the binding for any key above. For a text they move its cursor,
+        # select some of it, submit it, start a search of their own and clear the screen. So every other
+        # key is ignored by name, and at once, since some of them begin a sequence of keys which
+        # prompt-toolkit has a binding for.
+        used = {binding.keys for binding in bindings.bindings}
+        for key in Keys:
+            if key not in _NOT_TYPED and (key,) not in used:
+                bindings.add(key, filter=focused, eager=True)(ignore)
 
     def _search_again(self, buffer: Buffer, state: SearchState) -> None:
         """Go to the next match, counted from the last one for as long as that is shown.
@@ -379,9 +396,22 @@ class Pager:
         row = min(row, last_row(line))
 
         target = row + rows
+        if rows > 0:
+            # A line which fits in the window is shown from its first row, so the rows of it which
+            # have been scrolled over are on the screen still. They bring the next line to the top
+            # sooner, and count for nothing past that. Counted on top of the rows asked for, they
+            # would take the window past rows of the text which it has not shown.
+            target = max(rows, min(target, height(line)))
         while target < 0 and line > 0:
             line -= 1
             target += height(line)
+        if line < start - 1 and target > 0:
+            # Scrolling back has ended inside a line, with others between it and what was shown.
+            # The window shows a line which fits in it from its first row, which is further back,
+            # and one which does not without anything after it. Either way the rows just before the
+            # ones it showed until now would be passed. The line after is no further back than was
+            # asked for.
+            line, target = line + 1, 0
         while target > last_row(line) and line < document.line_count - 1:
             if is_tall(line):
                 # Nothing after a line taller than the window is shown with it. So what follows

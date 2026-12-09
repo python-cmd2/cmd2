@@ -1462,6 +1462,124 @@ def test_builtin_pager_output_survives_a_toolbar_which_fails_while_paging(toolba
     assert app.main_session.app.layout is prompt_layout
 
 
+def test_builtin_pager_output_survives_a_toolbar_which_failed_before_paging(toolbar_app, monkeypatch, capsys) -> None:
+    """A toolbar which stops while the output is being made ready is not there to page it.
+
+    ppaged() finds the toolbar running, and then renders what it was given, which takes a while
+    for a large output. The toolbar's callback can raise in that time.
+    """
+    app, _, _ = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    broken = threading.Event()
+
+    def toolbar_text():
+        if broken.is_set():
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        columns = toolbar.pager_columns()
+
+        def stop_the_toolbar() -> int:
+            # ppaged() asks for this after it has found the toolbar running, and before it renders.
+            broken.set()
+            toolbar._thread.join(timeout=5)
+            assert not toolbar._thread.is_alive()
+            return columns
+
+        monkeypatch.setattr(toolbar, "pager_columns", stop_the_toolbar)
+        external.return_value.returncode = 0
+        app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
+        app.poutput("the command carries on")
+
+    external.assert_called_once()
+    (paged,) = external.return_value.communicate.call_args.args
+    assert b"row 000" in paged
+    assert b"row 099" in paged
+    err = capsys.readouterr().err
+    assert err.count("Bottom toolbar stopped after an error") == 1
+    assert "broken toolbar" in err
+    assert "Traceback" not in err
+
+
+def test_builtin_pager_gives_way_when_the_toolbar_stops_as_it_is_asked_to_page(toolbar_app, capsys) -> None:
+    """The first thing page() asks of the toolbar's display is how many rows the toolbar takes."""
+    app, _, _ = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        loop = toolbar.app.loop
+        schedule = loop.call_soon_threadsafe
+        failed = threading.Event()
+
+        def die(*args, **kwargs):
+            # The display stops instead of answering. Only the request made here, on the command's
+            # thread, is dropped: asyncio uses call_soon_threadsafe from threads of its own.
+            if not failed.is_set() and threading.current_thread() is threading.main_thread():
+                failed.set()
+                schedule(lambda: toolbar.app.exit(exception=ValueError("broken display")))
+                return None
+            return schedule(*args, **kwargs)
+
+        with mock.patch.object(loop, "call_soon_threadsafe", side_effect=die):
+            assert toolbar.page("line\n" * 100, chop=False) is False
+        assert failed.is_set()
+
+    assert "broken display" in capsys.readouterr().err
+
+
+def test_command_toolbar_ui_call_after_display_failed(toolbar_app, capsys) -> None:
+    """A display which an error stopped says so to whoever asks it for anything afterwards."""
+    app, _, _ = toolbar_app
+    broken = threading.Event()
+
+    def toolbar_text():
+        if broken.is_set():
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        broken.set()
+        toolbar._thread.join(timeout=5)
+        assert toolbar.app.loop is None
+        with pytest.raises(ValueError, match="broken toolbar") as raised:
+            toolbar._call_in_ui(lambda: None)
+        assert raised.value is toolbar._error
+
+    assert "broken toolbar" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("supported", "enabled"), [(True, True), (True, False), (False, True)])
+def test_builtin_pager_ctrl_z(toolbar_app, supported, enabled) -> None:
+    """Ctrl-Z suspends the application from its pager as it does while a command prints."""
+    app, pipe, _ = toolbar_app
+    app.main_session.enable_suspend = enabled
+    ui = app.main_session.app
+    suspended = []
+
+    def press(_) -> None:
+        if ui.full_screen:
+            ui.after_render.remove_handler(press)
+            # Both keys are read together, so the pager has handled the first when it closes.
+            send_keys(app, pipe, "\x1aq")
+
+    ui.after_render += press
+    with (
+        mock.patch("cmd2.command_toolbar.suspend_to_background_supported", return_value=supported),
+        app._command_toolbar_context(),
+        mock.patch.object(ui, "suspend_to_background", side_effect=lambda: suspended.append(True)),
+    ):
+        assert app._command_toolbar.page("line\n" * 100, chop=False) is True
+
+    assert len(suspended) == (1 if supported and enabled else 0)
+    assert get_typeahead(pipe) == []
+
+
 def test_builtin_pager_says_whether_the_text_was_shown(toolbar_app) -> None:
     app, pipe, _ = toolbar_app
 
