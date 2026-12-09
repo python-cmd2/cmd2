@@ -2053,7 +2053,9 @@ class Cmd:
         While the bottom toolbar is running, the built-in pager keeps it visible and refreshing.
         Set ``use_builtin_pager=False`` to use the configured external ``pager`` or ``pager_chop``
         command instead; external pagers temporarily hide the toolbar. Where no toolbar is
-        running, such as outside the command loop, the external pager is used regardless.
+        running, such as outside the command loop, the external pager is used regardless. That
+        includes the rest of a command whose toolbar stopped after an error: if that happens while
+        the built-in pager is open, the output is paged again with the external pager.
 
         If the external pager program cannot be run, for example because it is not installed, the
         output is printed without one. That pager command is not tried again while the application
@@ -2118,7 +2120,22 @@ class Cmd:
             output = capture.get()
 
             if builtin_pager is not None:
-                builtin_pager.page(output, chop=chop)
+                if not builtin_pager.page(output, chop=chop):
+                    # The toolbar stopped after an error while its pager was open, and the pager with it. The command
+                    # carries on without a toolbar, so page the output again the way that is done where none is running.
+                    self.ppaged(
+                        *objects,
+                        sep=sep,
+                        end=end,
+                        style=style,
+                        chop=chop,
+                        soft_wrap=soft_wrap,
+                        justify=justify,
+                        emoji=emoji,
+                        markup=markup,
+                        highlight=highlight,
+                        rich_print_kwargs=rich_print_kwargs,
+                    )
                 return
 
             if console.legacy_windows:

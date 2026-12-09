@@ -628,8 +628,14 @@ class CommandToolbar:
                 raise self._error
             raise EOFError
 
-    def page(self, text: str, *, chop: bool) -> None:
-        """Show a pager above the same toolbar without starting another input reader."""
+    def page(self, text: str, *, chop: bool) -> bool:
+        """Show a pager above the same toolbar without starting another input reader.
+
+        :param text: what to show
+        :param chop: True to cut lines off at the edge of the screen, False to wrap them
+        :return: False if the display stopped after an error while the pager was open, which leaves the
+                 text to be shown some other way; True otherwise
+        """
         size = self.app.output.get_size()
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.
@@ -637,7 +643,7 @@ class CommandToolbar:
         if output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
             self.cmd.stdout.write(text)
             self.cmd.stdout.flush()
-            return
+            return True
 
         pager = Pager(text, chop=chop)
         pager.bindings.add(
@@ -687,6 +693,12 @@ class CommandToolbar:
             self._call_in_ui(enter)
             while not pager.closed.wait(0.1):
                 self._check_running()
+        except BaseException as exc:
+            if exc is not self._error:
+                raise
+            # The display stopped after an error of its own, such as one from the toolbar's callback, and has
+            # reported it. The command carries on without a toolbar, and so without the pager it draws.
+            return False
         finally:
             if self._thread is not None and self._thread.is_alive():
                 self._call_in_ui(leave)
@@ -695,6 +707,7 @@ class CommandToolbar:
                 own_screen.close()
                 self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
                 self.app.renderer.full_screen = self.app.full_screen
+        return True
 
     @contextlib.contextmanager
     def suspend(self) -> Generator[None]:

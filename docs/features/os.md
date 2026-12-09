@@ -83,7 +83,10 @@ pager does not provide. External pagers temporarily hide the toolbar and restore
 
 The setting only ever turns the embedded pager off. Because the embedded pager shares the toolbar's
 display, it is unavailable anywhere a toolbar is not running, such as a command invoked outside the
-command loop, and `ppaged()` uses the external pager there regardless of this setting.
+command loop, and `ppaged()` uses the external pager there regardless of this setting. For the same
+reason, the embedded pager closes if the toolbar stops while output is being paged, which is what an
+exception from `get_bottom_toolbar()` does. `ppaged()` then shows that output with the external
+pager, so none of it is lost.
 
 The external pager is the command in `self.pager`, or `self.pager_chop` when chopping long lines:
 `less` on POSIX systems and `more` on Windows by default. If that program cannot be run, for example

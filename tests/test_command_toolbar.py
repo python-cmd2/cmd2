@@ -1282,6 +1282,56 @@ def test_builtin_pager_is_used_after_the_external_pager_could_not_be_run(toolbar
     external.assert_not_called()
 
 
+def test_builtin_pager_output_survives_a_toolbar_which_fails_while_paging(toolbar_app, monkeypatch, capsys) -> None:
+    """A toolbar callback which raises while output is paged stops the toolbar, and not the command.
+
+    The built-in pager is drawn by the toolbar's display, so it closes with it. What it was showing
+    is then paged the way it is where no toolbar is running.
+    """
+    app, _, _ = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    prompt_layout = app.main_session.app.layout
+
+    def toolbar_text():
+        if app.main_session.app.full_screen:
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        external.return_value.returncode = 0
+        app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
+        assert not app._command_toolbar.is_active
+        assert not app.main_session.app.full_screen
+        assert not app.main_session.app.renderer.full_screen
+        app.poutput("the command carries on")
+
+    external.assert_called_once()
+    (paged,) = external.return_value.communicate.call_args.args
+    assert b"row 000" in paged
+    assert b"row 099" in paged
+    err = capsys.readouterr().err
+    assert err.count("Bottom toolbar stopped after an error") == 1
+    assert "broken toolbar" in err
+    assert "Traceback" not in err
+    assert app.main_session.app.layout is prompt_layout
+
+
+def test_builtin_pager_says_whether_the_text_was_shown(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+
+    def close(ui):
+        if ui.full_screen:
+            send_keys(app, pipe, "q")
+
+    app.main_session.app.after_render += close
+    with app._command_toolbar_context():
+        assert app._command_toolbar.page("short", chop=False) is True
+        assert app._command_toolbar.page("line\n" * 100, chop=False) is True
+
+
 class WindowsSys:
     """The sys module, except that it says the platform is Windows."""
 
