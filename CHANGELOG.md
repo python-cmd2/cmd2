@@ -47,6 +47,10 @@
       cannot be reassigned. A parser given to `@with_argparser` is the spec's `parser_source`
       itself, shared by every application which has not built the command's parser yet: to change
       one application's parser, change the one which `self.command_parsers.get(func)` returns.
+    - Added an optional [MCP server](docs/features/mcp_server.md) to `Cmd`. Install `cmd2[mcp]` and
+      set `mcp_port` to let local clients discover the running application's commands, arguments,
+      shortcuts, aliases, and macros. The server is read-only and disabled by default. The
+      [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
 
 ## 4.4.5 (2026-12-02)
 
