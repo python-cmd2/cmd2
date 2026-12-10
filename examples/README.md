@@ -64,6 +64,12 @@ each:
       command
 - [hooks.py](https://github.com/python-cmd2/cmd2/blob/main/examples/hooks.py)
     - Shows how to use various `cmd2` application lifecycle hooks
+- [mcp_server.py](https://github.com/python-cmd2/cmd2/blob/main/examples/mcp_server.py)
+    - Serves a read-only description of a `cmd2` application's commands to an AI assistant over
+      [MCP](https://modelcontextprotocol.io) while its prompt is live, so that the assistant can
+      work out the command line for what the person asks. Requires the `mcp` package from the
+      `examples` dependency group (`uv run --group examples examples/mcp_server.py`), which is not a
+      `cmd2` dependency
 - [migrating.py](https://github.com/python-cmd2/cmd2/blob/main/examples/migrating.py)
     - A simple `cmd` application that you can migrate to `cmd2` by changing one line
 - [modular_commandsets.py](https://github.com/python-cmd2/cmd2/blob/main/examples/modular_commandsets.py)

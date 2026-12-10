@@ -59,6 +59,8 @@ docs = [
     "setuptools_scm>=8",
     "zensical>=0.0.57",
 ]
+# What the examples need and cmd2 does not. Not installed by default: "uv run --group examples ...".
+examples = ["mcp>=2"]
 quality = ["prek>=0.3.5"]
 test = [
     "codecov>=2.1",
