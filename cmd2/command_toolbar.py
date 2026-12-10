@@ -981,9 +981,14 @@ class CommandToolbar:
             else:
                 result.set_result(value)
 
-        if self.app.loop is None:
+        loop = self.app.loop
+        if loop is None:
+            # The display has stopped. If an error of its own stopped it, that is what the caller is
+            # told, as it is when the display stops before it has answered.
+            if self._error is not None:
+                raise self._error
             raise RuntimeError("Toolbar is not running")
-        self.app.loop.call_soon_threadsafe(call)
+        loop.call_soon_threadsafe(call)
         while True:
             try:
                 value = result.result(timeout=0.1)
@@ -1014,9 +1019,22 @@ class CommandToolbar:
 
         :param text: what to show, rendered for a terminal of pager_columns() columns
         :param chop: True to cut lines off at the edge of the screen, False to wrap them
-        :return: False if the display stopped after an error while the pager was open, which leaves the
-                 text to be shown some other way; True otherwise
+        :return: False if the display has stopped after an error, or stops after one while the pager is
+                 open, which leaves the text to be shown some other way; True otherwise
         """
+        try:
+            self._page(text, chop=chop)
+        except BaseException as exc:
+            if exc is not self._error:
+                raise
+            # The display stopped after an error of its own, such as one from the toolbar's callback, and has
+            # reported it. The command carries on without a toolbar, and so without the pager it draws. That
+            # can be before the pager opens: the text was rendered since the toolbar was found running.
+            return False
+        return True
+
+    def _page(self, text: str, *, chop: bool) -> None:
+        """Write the text if it fits on the screen, and show it in a pager until that is closed if not."""
         size = self.app.output.get_size()
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.
@@ -1028,7 +1046,7 @@ class CommandToolbar:
             # as text. This is not drawn by the pager.
             self.cmd.stdout.write(su.strip_style(text) if is_legacy_console(self.app.output) else text)
             self.cmd.stdout.flush()
-            return True
+            return
 
         bridge = self._reserved_bridge()
         if bridge is not None:
@@ -1038,9 +1056,12 @@ class CommandToolbar:
             bridge.finish_command_output()
 
         pager = Pager(text, chop=chop)
+        # The pager ignores a key it has no use for without waiting to see what follows it. A binding
+        # which waited would never be reached.
         pager.bindings.add(
             "c-z",
             filter=Condition(lambda: suspend_to_background_supported() and to_filter(self.cmd.main_session.enable_suspend)()),
+            eager=True,
         )(self._suspend_binding)
         layout = Layout(HSplit([pager.container, self.toolbar]), focused_element=pager.text)
         previous = (self.app.key_bindings, self.app.editing_mode, self.app.full_screen)
@@ -1123,23 +1144,14 @@ class CommandToolbar:
             finally:
                 pager.closed.set()
 
-        def wait_until_closed() -> None:
-            while not pager.closed.wait(0.1):
-                self._check_running()
-            if close_error is not None:
-                raise close_error
-
         pager.on_close = close
 
         try:
             self._call_in_ui(enter)
-            wait_until_closed()
-        except BaseException as exc:
-            if exc is not self._error:
-                raise
-            # The display stopped after an error of its own, such as one from the toolbar's callback, and has
-            # reported it. The command carries on without a toolbar, and so without the pager it draws.
-            return False
+            while not pager.closed.wait(0.1):
+                self._check_running()
+            if close_error is not None:
+                raise close_error
         finally:
             try:
                 if self.thread_is_alive:
@@ -1156,7 +1168,6 @@ class CommandToolbar:
         # the pager closed; now that it has, on the main screen, finish it.
         if self._legacy_fallback_pending and self.thread_is_alive:
             self._call_in_ui(self._restore_legacy_display)
-        return True
 
     @contextlib.contextmanager
     def suspend(self) -> Generator[None]:
