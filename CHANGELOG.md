@@ -5,6 +5,8 @@
       whether a preloop hook, the command loop or a postloop hook raised it. They were left
       installed, so they outlived the application in a program which calls `cmdloop()` and then
       carries on.
+    - `read_input()` choices supplied as an iterator now complete. argparse used up the iterator
+      while `read_input()` built its parser, so no choice was ever offered.
     - `Settable` choices supplied as an iterator now remain available for repeated assignments,
       invalid-choice messages, and tab completion.
     - `quote_specific_tokens()` and `unquote_specific_tokens()` now process every matching token
