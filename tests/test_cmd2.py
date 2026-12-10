@@ -1,7 +1,9 @@
 """Cmd2 unit/functional testing"""
 
 import contextlib
+import datetime as dt
 import io
+import itertools
 import os
 import signal
 import subprocess
@@ -11,6 +13,7 @@ import threading
 from code import InteractiveConsole
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import (
     Any,
     NoReturn,
@@ -1544,15 +1547,38 @@ def test_allow_clipboard(base_app) -> None:
     assert "Clipboard access not allowed" in err
 
 
-def test_base_timing(base_app) -> None:
+def test_base_timing(base_app, monkeypatch) -> None:
+    """The time a command took is the time on the clock after it, less the time on the clock before it.
+
+    The clock is not the real one. How long a command takes is up to the machine which runs it: one
+    which takes a fraction of a millisecond can be held up for a fifth of a second where the
+    processors are busy, and takes no time at all by a clock which ticks as seldom as Windows's.
+    """
+    start = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+    step = dt.timedelta(minutes=2, seconds=3, microseconds=450000)
+    readings = itertools.count()
+
+    class Clock(dt.datetime):
+        """A clock which is later by the same step each time it is read."""
+
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is dt.timezone.utc
+            return start + next(readings) * step
+
+    monkeypatch.setattr(cmd2.cmd2, "dt", SimpleNamespace(datetime=Clock, timezone=dt.timezone))
     out, err = run_cmd(base_app, "set timing True")
     assert out[0].startswith("timing")
     assert out[0].endswith("─> True")
+    assert err == ["Elapsed: 0:02:03.450000"]
 
-    if sys.platform == "win32":
-        assert err[0].startswith("Elapsed: 0:00:00")
-    else:
-        assert err[0].startswith("Elapsed: 0:00:00.0")
+    # A command is timed for as long as the setting is on, and not once it is off.
+    _, err = run_cmd(base_app, "help -v")
+    assert err == ["Elapsed: 0:02:03.450000"]
+    _, err = run_cmd(base_app, "set timing False")
+    assert err == []
+    _, err = run_cmd(base_app, "help -v")
+    assert err == []
 
 
 def test_base_debug(base_app) -> None:
