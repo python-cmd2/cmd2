@@ -3032,6 +3032,27 @@ def test_resolve_completer_with_choices(base_app: cmd2.Cmd) -> None:
     assert not settings.preserve_quotes
 
 
+@pytest.mark.parametrize("make_choices", [iter, lambda values: (value for value in values)])
+def test_resolve_completer_with_iterator_choices(base_app: cmd2.Cmd, make_choices) -> None:
+    from prompt_toolkit.document import Document
+
+    values = ["apple", "apricot", "banana"]
+    completer = base_app._resolve_completer(choices=make_choices(values))
+
+    action = completer.custom_settings.parser._actions[-1]
+    assert action.choices == tuple(values)
+
+    # The choices are still available on every completion, not used up before the first one
+    for _ in range(2):
+        completions = list(completer.get_completions(Document("ap"), None))
+        assert [completion.text for completion in completions] == ["apple", "apricot"]
+
+
+def test_resolve_completer_with_empty_iterator_choices(base_app: cmd2.Cmd) -> None:
+    completer = base_app._resolve_completer(choices=iter([]))
+    assert isinstance(completer, DummyCompleter)
+
+
 def test_resolve_completer_with_choices_provider(base_app: cmd2.Cmd) -> None:
     from cmd2.pt_utils import Cmd2Completer
 

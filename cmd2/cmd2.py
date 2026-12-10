@@ -50,6 +50,7 @@ from code import InteractiveConsole
 from collections import deque
 from collections.abc import (
     Callable,
+    Container,
     Generator,
     Iterable,
     Mapping,
@@ -3952,6 +3953,11 @@ class Cmd:
         parser: Cmd2ArgumentParser | None = None,
     ) -> Completer:
         """Determine the appropriate completer based on provided arguments."""
+        # argparse iterates choices while adding the argument, which would use up a one-shot iterator
+        # before completion ever sees it. Copy such iterables into a tuple as Settable does.
+        if choices is not None and not isinstance(choices, Container):
+            choices = tuple(choices)
+
         if not any((parser, choices, choices_provider, completer)):
             return DummyCompleter()
 
@@ -3996,7 +4002,8 @@ class Cmd:
                                 on passing the string to argparse with the tokens still quoted.
 
         A maximum of one of these should be provided:
-        :param choices: iterable of accepted values for single argument
+        :param choices: iterable of accepted values for single argument. Non-container iterables are copied
+                        into a tuple when read_input() is called.
         :param choices_provider: function that provides choices for single argument
         :param completer: completion function that provides choices for single argument
         :param parser: an argument parser which supports the completion of multiple arguments
