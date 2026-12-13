@@ -2668,6 +2668,25 @@ def test_select_choice_tty(outsim_app, monkeypatch) -> None:
     choice_mock.assert_called_once_with(message=prompt, options=[("sweet", "sweet"), ("salty", "salty")])
 
 
+def test_select_choice_tty_none_value(outsim_app, monkeypatch) -> None:
+    # Cancel once, then choose the entry whose value is None.
+    def choose(*, message, options):
+        if choice_mock.call_count == 1:
+            return None
+        assert choice_mock.call_count == 2
+        return options[1][0]
+
+    choice_mock = mock.Mock(side_effect=choose)
+    monkeypatch.setattr("cmd2.cmd2.choice", choice_mock)
+
+    with create_pipe_input() as pipe_input:
+        outsim_app.main_session = PromptSession(input=pipe_input, output=DummyOutput())
+        result = outsim_app.select([("red", "Red"), (None, "No color")])
+
+    assert result is None
+    assert choice_mock.call_count == 2
+
+
 def test_select_choice_tty_ctrl_c(outsim_app, monkeypatch) -> None:
     # Mock choice to raise KeyboardInterrupt
     choice_mock = mock.MagicMock(name="choice", side_effect=KeyboardInterrupt)

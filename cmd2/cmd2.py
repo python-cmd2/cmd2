@@ -5085,6 +5085,9 @@ class Cmd:
                     fulloptions.append((opt[0], str(opt[0])))
 
         if self._is_tty_session(self.main_session):
+            # Reserve a bare None from choice() for cancellation, even when None is a menu value.
+            none_value = object()
+            fulloptions = [(none_value if value is None else value, label) for value, label in fulloptions]
             try:
                 while True:
                     with create_app_session(input=self.main_session.input, output=self.main_session.output) as app_session:
@@ -5095,7 +5098,7 @@ class Cmd:
                             self._select_app_session = None
                             self._flush_pending_window_title_quietly()
                     if result is not None:
-                        return result
+                        return None if result is none_value else result
             except KeyboardInterrupt:
                 self.poutput("^C")
                 raise
