@@ -4,6 +4,13 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      # The CodeQL steps (init, autobuild and analyze) must all run the same version of
+      # github/codeql-action. Dependabot treats each one as a dependency of its own, so without
+      # this group it opens one pull request per step, and CodeQL fails on each of them.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   - package-ecosystem: "pip"
     directory: "/"
