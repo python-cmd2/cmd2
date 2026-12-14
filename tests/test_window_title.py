@@ -205,7 +205,8 @@ def test_worker_titles_during_a_real_select_and_after_cleanup(monkeypatch, inter
                 if interrupt:
                     menu.loop.call_soon_threadsafe(lambda: menu.exit(exception=KeyboardInterrupt))
                 else:
-                    menu.loop.call_soon_threadsafe(lambda: menu.exit(result="sweet"))
+                    # The menu identifies an entry by its position.
+                    menu.loop.call_soon_threadsafe(lambda: menu.exit(result=0))
 
         def after_render(_sender):
             nonlocal sent
@@ -278,7 +279,7 @@ def test_instance_titles_do_not_cross_between_concurrent_select_menus(monkeypatc
                 for menu in menus.values():
                     loop = menu.loop
                     if loop is not None and loop.is_running():
-                        loop.call_soon_threadsafe(lambda menu=menu: menu.exit(result="selected"))
+                        loop.call_soon_threadsafe(lambda menu=menu: menu.exit(result=0))
                 for result in results:
                     result.result(timeout=5)
 
