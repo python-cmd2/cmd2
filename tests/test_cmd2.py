@@ -2649,8 +2649,8 @@ def test_select_ctrl_c(outsim_app, monkeypatch) -> None:
 
 
 def test_select_choice_tty(outsim_app, monkeypatch) -> None:
-    # Mock choice to return the first option
-    choice_mock = mock.MagicMock(name="choice", return_value="sweet")
+    # Mock choice to return the second option, which the menu identifies by its position
+    choice_mock = mock.MagicMock(name="choice", return_value=1)
     monkeypatch.setattr("cmd2.cmd2.choice", choice_mock)
 
     prompt = "Sauce? "
@@ -2664,8 +2664,8 @@ def test_select_choice_tty(outsim_app, monkeypatch) -> None:
 
         result = outsim_app.select(options, prompt)
 
-    assert result == "sweet"
-    choice_mock.assert_called_once_with(message=prompt, options=[("sweet", "sweet"), ("salty", "salty")])
+    assert result == "salty"
+    choice_mock.assert_called_once_with(message=prompt, options=[(0, "sweet"), (1, "salty")])
 
 
 def test_select_choice_tty_none_value(outsim_app, monkeypatch) -> None:
@@ -2685,6 +2685,38 @@ def test_select_choice_tty_none_value(outsim_app, monkeypatch) -> None:
 
     assert result is None
     assert choice_mock.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("keys", "selected"),
+    [
+        pytest.param("\r", 0, id="first entry"),
+        pytest.param("\x1b[B\r", 1, id="entry whose value is None"),
+    ],
+)
+def test_select_choice_tty_menu_does_not_compare_values(outsim_app, keys, selected) -> None:
+    # The menu compares the values it is given with ==, and this one can be compared only with its own kind or None.
+    class Color:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def __eq__(self, other: object) -> bool:
+            if other is None:
+                return False
+            return self.name == other.name
+
+        def __hash__(self) -> int:
+            return hash(self.name)
+
+    options = [(Color("red"), "Red"), (None, "No color")]
+
+    # Drive the real menu, since a mock of choice() compares nothing.
+    with create_pipe_input() as pipe_input:
+        pipe_input.send_text(keys)
+        outsim_app.main_session = PromptSession(input=pipe_input, output=DummyOutput())
+        result = outsim_app.select(options)
+
+    assert result is options[selected][0]
 
 
 def test_select_choice_tty_ctrl_c(outsim_app, monkeypatch) -> None:
