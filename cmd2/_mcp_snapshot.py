@@ -1,4 +1,4 @@
-"""Build and query plain-data descriptions of a cmd2 application's commands."""
+"""Build a description of a cmd2 application's commands, and answer from it as the application's help would."""
 
 import argparse
 import copy
@@ -57,26 +57,6 @@ def plain_text(value: object) -> str:
     return _CONTROL_CHARACTERS.sub("", text).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-@dataclass(frozen=True)
-class Argument:
-    """One argument of a command, as plain data."""
-
-    name: str  # the destination
-    metavar: str | None  # where one is set; a tuple metavar joined with spaces
-    flags: tuple[str, ...]  # ("-n", "--lines"); () for a positional
-    help: str
-    required: bool
-    min_values: int
-    max_values: int | None  # None when unbounded
-    takes_rest_of_line: bool  # nargs=argparse.REMAINDER, or argparse.PARSER, which takes one value first
-    parser_default: Any  # declared on the action; a namespace provider can supply a different value
-    choices: tuple[str, ...] | None  # None unless choices= was given; no more than MAX_CHOICES of them
-    more_choices: bool  # choices which are not listed: past the first MAX_CHOICES, or all of them, which are an iterator
-    dynamic_choices: bool  # a choices_provider or a completer; never called
-    type: str | None
-    repeatable: bool  # append, append_const, count, extend
-
-
 # The same four action classes which cmd2's tab completion treats as repeatable.
 _REPEATABLE_ACTIONS = (
     argparse._AppendAction,
@@ -121,16 +101,19 @@ def _plain_data(value: _JsonValue) -> _JsonValue:
     return value
 
 
-def _describe_default(action: argparse.Action) -> _JsonValue:
-    """Return the default as data which JSON can hold: a copy, never the parser's own object."""
+def _default_text(action: argparse.Action) -> str | None:
+    """Return the default as text, or None where there is none worth stating: None, or an empty string or sequence.
+
+    Plain data is written as JSON, so that a string is told from a number. NaN and an infinity, anywhere in the default,
+    are not JSON, and neither is an object: such a default is written as its repr(), as a whole.
+    """
     default = action.default
     if default is None or default is argparse.SUPPRESS:
         return None
+    if isinstance(default, (str, list, tuple)) and len(default) == 0:
+        return None
     try:
-        # A round trip makes a copy of plain data, so a later change to the application's list does not reach it. NaN and
-        # an infinity, anywhere in the default, are refused: the SDK would send each as JSON null, which says there is no
-        # default. Such a default is described by its repr(), as a whole.
-        return _plain_data(json.loads(json.dumps(default, allow_nan=False)))
+        return json.dumps(_plain_data(json.loads(json.dumps(default, allow_nan=False))), ensure_ascii=False)
     except (TypeError, ValueError):
         return plain_text(repr(default))
 
@@ -142,34 +125,51 @@ def _describe_type(action: argparse.Action) -> str | None:
     return plain_text(getattr(action.type, "__name__", None) or repr(action.type))
 
 
-def describe_argument(action: argparse.Action) -> Argument:
-    """Describe one argument of a parser, without calling a choices provider or a completer."""
-    low, high = _value_range(action)
-    choices, more_choices = _listed_choices(action.choices)
-    is_option = bool(action.option_strings)
+def _shown_name(action: argparse.Action) -> str:
+    """Name an argument as help names it: an option by its flags, a positional by its metavar or its destination."""
+    if action.option_strings:
+        return plain_text(", ".join(action.option_strings))
     metavar = action.metavar
     if isinstance(metavar, tuple):
         metavar = " ".join(metavar)
-    help_text = action.help if isinstance(action.help, str) and action.help != argparse.SUPPRESS else ""
-    return Argument(
-        name=plain_text(action.dest),
-        metavar=None if metavar is None else plain_text(metavar),
-        flags=tuple(plain_text(flag) for flag in action.option_strings),
-        help=plain_text(help_text),
-        required=bool(action.required) if is_option else low >= 1,
-        min_values=low,
-        max_values=high,
-        takes_rest_of_line=action.nargs in (argparse.REMAINDER, argparse.PARSER),
-        parser_default=_describe_default(action),
-        choices=choices,
-        more_choices=more_choices,
-        dynamic_choices=(
-            action.get_choices_provider() is not None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-            or action.get_completer() is not None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ),
-        type=_describe_type(action),
-        repeatable=isinstance(action, _REPEATABLE_ACTIONS),
-    )
+    return plain_text(action.dest if metavar is None else metavar)
+
+
+def argument_note(action: argparse.Action, listed: tuple[tuple[str, ...] | None, bool] | None = None) -> str | None:
+    """Return one line which says what help leaves out about an argument, or None where help says it all.
+
+    Usage and help already show an argument's flags, whether it is required, how many values it takes, and its choices
+    where it has no metavar. They do not show choices which a metavar stands in for, that the application supplies or
+    completes the values (a choices provider or a completer, neither of which is called), the type, the parser's
+    default, or that an option may be repeated. A default or choices which the argument's own help text expands are left
+    to that text.
+
+    listed is what _listed_choices() returned for the action, where the caller has asked already.
+    """
+    help_text = action.help if isinstance(action.help, str) else ""
+    choices, more_choices = _listed_choices(action.choices) if listed is None else listed
+    parts = []
+    if more_choices:
+        parts.append("one of a fixed set of values which is not listed here")
+    elif choices is not None and action.metavar is not None and "%(choices)" not in help_text:
+        parts.append(f"one of {', '.join(choices)}")
+    # cmd2 installs the completion accessors on argparse.Action at runtime, as it does get_nargs_range().
+    if action.get_choices_provider() is not None:  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        parts.append("its values come from the application and are not listed here")
+    elif action.get_completer() is not None:  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        parts.append("the prompt completes its values with Tab, and they are not listed here")
+    type_name = _describe_type(action)
+    if type_name is not None:
+        parts.append(f"type {type_name}")
+    default = _default_text(action)
+    # A flag which takes no value (store_true, count) has a default which says nothing that usage does not.
+    if default is not None and _value_range(action)[1] != 0 and "%(default)" not in help_text:
+        parts.append(f"parser default {default}")
+    if isinstance(action, _REPEATABLE_ACTIONS):
+        parts.append("may be given more than once")
+    if not parts:
+        return None
+    return f"{_shown_name(action)}: {'; '.join(parts)}"
 
 
 # The most of an argument's choices which are listed. argparse checks a value against range(2**32) at once, but listing
@@ -192,21 +192,11 @@ def _listed_choices(choices: Iterable[object] | None) -> tuple[tuple[str, ...] |
 
 
 @dataclass(frozen=True)
-class ExclusiveGroup:
-    """Arguments of which at most one may be given. A required group may have one: the others are hidden."""
-
-    # The arguments which exclude each other: an option by its first flag ("--follow"), a positional by its name. Two
-    # options may share a destination, and so a name, but never a flag.
-    arguments: tuple[str, ...]
-    required: bool  # one of them must be given
-
-
-@dataclass(frozen=True)
 class Subcommand:
     """One subcommand, as its parent lists it."""
 
     name: str
-    typed: str  # append this spelling to the parent path for describe_command
+    typed: str  # append this spelling to the parent path to ask for its help
     aliases: tuple[str, ...]
     summary: str
 
@@ -220,8 +210,7 @@ class Description:
     usage: str
     help: str
     has_parser: bool  # False: the arguments are free-form text
-    arguments: tuple[Argument, ...]
-    exclusive_groups: tuple[ExclusiveGroup, ...]
+    notes: tuple[str, ...]  # one line for each argument about which usage and help leave something out
     subcommands: tuple[Subcommand, ...]
     subcommand_required: bool
     error: str | None  # why it could not be described; else None
@@ -350,11 +339,6 @@ def _is_described(action: argparse.Action) -> bool:
     if isinstance(action, (argparse._HelpAction, argparse._SubParsersAction)):
         return False
     return action.help != argparse.SUPPRESS
-
-
-def _exclusive_name(argument: Argument) -> str:
-    """Name an argument as an exclusive group does: an option by its first flag, a positional by its name."""
-    return argument.flags[0] if argument.flags else argument.name
 
 
 @dataclass(frozen=True)
@@ -558,7 +542,7 @@ def describe_parser(
     (keeps_quotes) help decide. Its usage and help name it
     the same way. A name which the prompt cannot take whole has no path which can be typed, and is left out wherever
     it would be named, as a hidden subcommand is: an alias which can be typed stands for a subcommand whose name
-    cannot. answer_describe_command() finds one by an alias through its parent.
+    cannot. find_description() finds one by an alias through its parent.
 
     The usage and help of the parser itself name it by its path, whatever its prog: cmd2 gives a command which is
     another's function under a second name, as do_orate = do_speak makes it, the other's parser, prog and all.
@@ -578,17 +562,12 @@ def _describe_parser_as(
     trailing_groups: Sequence[argparse._MutuallyExclusiveGroup] = (),
 ) -> dict[str, Description]:
     """describe_parser(), for a parser whose prog is rendered as the one given, under parsers with those file prefixes."""
-    # argparse has no public way to list a parser's arguments or its mutually exclusive groups.
+    # argparse has no public way to list a parser's arguments.
     actions = [action for action in parser._actions if _is_described(action)]
-    described = {id(action): describe_argument(action) for action in actions}
-    groups: list[ExclusiveGroup] = []
-    for group in parser._mutually_exclusive_groups:  # private, as above
-        members = tuple(_exclusive_name(described[id(a)]) for a in group._group_actions if id(a) in described)
-        # A required group whose other members are hidden still requires its one visible member, as argparse does.
-        if len(members) >= 2 or (group.required and members):
-            groups.append(ExclusiveGroup(arguments=members, required=bool(group.required)))
+    listed = {id(action): _listed_choices(action.choices) for action in actions}  # asked once: it reads the choices
+    notes = [argument_note(action, listed[id(action)]) for action in actions]
     required, shown = _describe_subcommands(parser, reading, file_prefixes)
-    omitted = [action for action in actions if described[id(action)].more_choices]
+    omitted = [action for action in actions if listed[id(action)][1]]
     rendered = _to_render(parser, shown, omitted)
     rendered.prog = prog
     if trailing:
@@ -609,8 +588,7 @@ def _describe_parser_as(
             usage=usage,
             help=help_text,
             has_parser=True,
-            arguments=tuple(described.values()),
-            exclusive_groups=tuple(groups),
+            notes=tuple(note for note in notes if note is not None),
             subcommands=tuple(each.subcommand for each in shown),
             subcommand_required=required,
             error=None,
@@ -740,8 +718,7 @@ def _unparsed_description(path: str, summary: str, help_text: str, error: str | 
         usage="",
         help=help_text,
         has_parser=False,
-        arguments=(),
-        exclusive_groups=(),
+        notes=(),
         subcommands=(),
         subcommand_required=False,
         error=error,
@@ -861,42 +838,6 @@ def failed_snapshot(generation: int, error: str) -> Snapshot:
     )
 
 
-@dataclass(frozen=True)
-class CommandList:
-    """The answer to "list the commands"."""
-
-    generation: int
-    built_at: str
-    categories: tuple[Category, ...]  # in the order help shows them
-    help_topics: tuple[str, ...]
-    typing: TypingRules
-    error: str | None  # why there is no description to answer from: none has been built yet, or a build failed
-    stale_reason: str | None = None
-
-
-@dataclass(frozen=True)
-class CommandDescription:
-    """The answer to "describe a command"."""
-
-    generation: int
-    built_at: str
-    description: Description
-    stale_reason: str | None = None
-
-
-@dataclass(frozen=True)
-class Tables:
-    """The answer to "list the shortcuts, aliases and macros"."""
-
-    generation: int
-    built_at: str
-    shortcuts: tuple[Shortcut, ...]
-    aliases: tuple[Alias, ...]
-    macros: tuple[Macro, ...]
-    error: str | None  # why there is no description to answer from: none has been built yet, or a build failed
-    stale_reason: str | None = None
-
-
 class UnknownCommandError(LookupError):
     """No such command or subcommand. str() says what is missing and names what exists."""
 
@@ -905,30 +846,13 @@ class DescriptionUnavailableError(LookupError):
     """No description to answer from: none has been built yet, or a build failed. str() says which."""
 
 
-def answer_list_commands(snapshot: Snapshot) -> CommandList:
-    """List the commands by category, in the order help shows them."""
-    return CommandList(
-        generation=snapshot.generation,
-        built_at=snapshot.built_at,
-        categories=snapshot.categories,
-        help_topics=snapshot.help_topics,
-        typing=snapshot.typing,
-        error=snapshot.error,
-        stale_reason=snapshot.stale_reason,
-    )
-
-
-def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescription:
-    """Describe a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError.
-
-    Where the snapshot holds no description, raise DescriptionUnavailableError, which says why.
+def find_description(snapshot: Snapshot, command: str) -> Description:
+    """Find a command or a subcommand, given its path as typed ("server tag add"), or raise UnknownCommandError.
 
     The path is split into words as the prompt splits a command line. The first is a command's name, which the prompt
     never takes quoted. Each word after it is a subcommand's name if the prompt would take it as that name: as it is
     served, or quoted.
     """
-    if snapshot.error is not None:
-        raise DescriptionUnavailableError(f"No command can be described: {snapshot.error}")
     try:
         words = shlex_split(command)  # with their quotes, as the prompt keeps them
     except ValueError as error:  # a quotation which is never closed
@@ -952,19 +876,104 @@ def answer_describe_command(snapshot: Snapshot, command: str) -> CommandDescript
             if names:
                 raise UnknownCommandError(f'There is no subcommand "{path}". "{parent.path}" has: {names}.')
             raise UnknownCommandError(f'There is no subcommand "{path}": "{parent.path}" has no subcommands.')
-    return CommandDescription(
-        generation=snapshot.generation, built_at=snapshot.built_at, description=description, stale_reason=snapshot.stale_reason
-    )
+    return description
 
 
-def answer_tables(snapshot: Snapshot) -> Tables:
-    """Return the shortcuts, aliases and macros."""
-    return Tables(
-        generation=snapshot.generation,
-        built_at=snapshot.built_at,
-        shortcuts=snapshot.shortcuts,
-        aliases=snapshot.aliases,
-        macros=snapshot.macros,
-        error=snapshot.error,
-        stale_reason=snapshot.stale_reason,
+# The widest column of command names in the list of commands. A longer name pushes its own summary along.
+_NAME_COLUMN = 24
+
+# What an answer begins with, and an error ends with, while the description served is older than the last attempt to build one.
+OUT_OF_DATE = "The description is out of date: "
+
+
+def _listed_command(command: Command, width: int) -> str:
+    """Return a command's line in the list of commands: its name, its summary, and what the summary does not say."""
+    if command.error is not None:
+        words = [command.error]
+    else:
+        words = [command.summary] if command.summary else []
+        if command.subcommands:
+            words.append(f"(subcommands: {', '.join(command.subcommands)})")
+        if not command.has_parser:
+            words.append("(free-form arguments)")
+    return f"  {command.name:<{width}}  {' '.join(words)}".rstrip()
+
+
+def _pairs(heading: str, pairs: Iterable[tuple[str, str]]) -> list[str]:
+    """Return a heading and one "name = value" line for each pair, or nothing where there are none."""
+    lines = [f"  {name} = {value}" for name, value in pairs]
+    return [f"{heading}\n" + "\n".join(lines)] if lines else []
+
+
+def _overview(snapshot: Snapshot) -> str:
+    """Return what help with no command answers: the commands, what else can be typed, and how a line is read."""
+    width = min(max((len(command.name) for command in snapshot.commands), default=0), _NAME_COLUMN)
+    heading = (
+        "Commands, by help category. For the usage and help of one, ask for it by name. Ask for a subcommand by its "
+        'path, such as "server add".'
     )
+    sections = [heading]
+    sections.extend(
+        "\n".join([category.name, *(_listed_command(command, width) for command in category.commands)])
+        for category in snapshot.categories
+    )
+    if snapshot.help_topics:
+        sections.append(f"Help topics which are not commands: {', '.join(snapshot.help_topics)}")
+    sections.extend(_pairs("Shortcuts:", ((each.shortcut, each.command) for each in snapshot.shortcuts)))
+    sections.extend(_pairs("Aliases:", ((each.name, each.value) for each in snapshot.aliases)))
+    macros = []
+    for macro in snapshot.macros:
+        count = macro.minimum_arg_count
+        takes = f" (at least {count} argument{'' if count == 1 else 's'})" if count else ""
+        macros.append((macro.name, f"{macro.value}{takes}"))
+    sections.extend(_pairs("Macros:", macros))
+    typing = snapshot.typing
+    rules = ["Typing a command line:"]
+    ends = f", or at a terminator: {' '.join(typing.terminators)}" if typing.terminators else ""
+    rules.append(f"  A command ends at the end of its line{ends}")
+    if typing.multiline_commands:
+        rules.append(f"  These commands go on over several lines, until a terminator: {', '.join(typing.multiline_commands)}")
+    if typing.allow_redirection:
+        rules.append('  Output can be redirected: "> file", ">> file" and "| shell command".')
+    else:
+        rules.append("  Output redirection is turned off.")
+    sections.append("\n".join(rules))
+    return "\n\n".join(sections)
+
+
+def _command_help(description: Description) -> str:
+    """Return what help answers for one command: its help, then what the help leaves out."""
+    if description.error is not None:
+        return description.error
+    sections = [description.help or f'"{description.path}" has no help text.']
+    if not description.has_parser:
+        sections.append("It has no argument parser: everything typed after its name is given to it as text.")
+    if description.notes:
+        sections.append("\n".join(["What the help above does not show:", *(f"  {note}" for note in description.notes)]))
+    if description.subcommands:
+        typed = [subcommand.typed for subcommand in description.subcommands]
+        required = " One of them is required." if description.subcommand_required else ""
+        sections.append(
+            f"Subcommands, as typed: {', '.join(typed)}.{required} "
+            f'For the help of one, ask for its path, such as "{description.path} {typed[0]}".'
+        )
+    return "\n\n".join(sections)
+
+
+def answer_help(snapshot: Snapshot, command: str = "") -> str:
+    """Answer as the application's help command would, in plain text, from the snapshot alone.
+
+    With no command, list the commands by category, in the order help shows them, then the help topics which are not
+    commands, the shortcuts, aliases and macros, and the rules for typing a command line. With a command, or a
+    subcommand by its path as typed ("server tag add"), return its usage and help, then what they leave out: see
+    argument_note(), and Subcommand.typed.
+
+    An answer from a snapshot which is out of date says so first. Raise UnknownCommandError for a path which names no
+    command, and DescriptionUnavailableError, which says why, where the snapshot holds no description.
+    """
+    if snapshot.error is not None:
+        raise DescriptionUnavailableError(f"No command can be described: {snapshot.error}")
+    text = _command_help(find_description(snapshot, command)) if command.strip() else _overview(snapshot)
+    if snapshot.stale_reason is not None:
+        return f"{OUT_OF_DATE}{snapshot.stale_reason}\n\n{text}"
+    return text

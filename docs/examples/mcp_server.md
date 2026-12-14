@@ -61,17 +61,21 @@ Start the console before reopening Claude Desktop so the bridge can connect.
 
 ### MCP Inspector
 
-You can also list the tools with the
-[MCP Inspector](https://github.com/modelcontextprotocol/inspector).
+You can also call the server's one tool, `help`, with the
+[MCP Inspector](https://github.com/modelcontextprotocol/inspector). The first command lists the
+console's commands. The second returns the help for `deploy`.
 
 ```shell
-npx @modelcontextprotocol/inspector@latest --cli http://127.0.0.1:8765/mcp --method tools/list
+npx @modelcontextprotocol/inspector@latest --cli http://127.0.0.1:8765/mcp \
+    --method tools/call --tool-name help
+npx @modelcontextprotocol/inspector@latest --cli http://127.0.0.1:8765/mcp \
+    --method tools/call --tool-name help --tool-arg command=deploy
 ```
 
 ## Try it
 
 Ask the assistant how to deploy version `2.1.0` of service `api` to staging as a dry run. It can
-look up `deploy` and suggest a command for you to type.
+read the help for `deploy` and suggest a command for you to type.
 
 ```text
 fleet> deploy api --version 2.1.0 --env staging --dry-run

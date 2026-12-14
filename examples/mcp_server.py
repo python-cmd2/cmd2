@@ -67,7 +67,7 @@ class FleetConsole(cmd2.Cmd):
             self.poutput('Fleet console. No MCP server: see "mcp status".')
 
     def server_names(self) -> Choices:
-        """Complete a server's name from the pretend fleet. A choices provider, so it is flagged and never called."""
+        """Complete a server's name from the pretend fleet. A choices provider, so it is noted and never called."""
         return Choices.from_values(sorted(self.servers))
 
     # -- Servers: subcommands, one nested two deep, and a choices provider ----------------------------------------------

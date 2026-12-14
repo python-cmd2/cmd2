@@ -114,49 +114,46 @@ def test_plain_text() -> None:
     assert_plain(rendered)
 
 
-def _argument(*flags: str, **kwargs: Any) -> Any:
+def _note(*flags: str, **kwargs: Any) -> str | None:
     parser = cmd2.Cmd2ArgumentParser()
-    return snapshot_api.describe_argument(parser.add_argument(*flags, **kwargs))
+    return snapshot_api.argument_note(parser.add_argument(*flags, **kwargs))
 
 
 @pytest.mark.parametrize(
-    ("flags", "kwargs", "low", "high", "rest", "required"),
+    ("flags", "kwargs"),
     [
-        (("name",), {}, 1, 1, False, True),
-        (("name",), {"nargs": "?"}, 0, 1, False, False),
-        (("names",), {"nargs": "*"}, 0, None, False, False),
-        (("names",), {"nargs": "+"}, 1, None, False, True),
-        (("pair",), {"nargs": 2}, 2, 2, False, True),
-        (("names",), {"nargs": (1, 3)}, 1, 3, False, True),
-        (("names",), {"nargs": (2,)}, 2, None, False, True),
-        (("rest",), {"nargs": argparse.REMAINDER}, 0, None, True, False),
-        (("words",), {"nargs": argparse.PARSER}, 1, None, True, True),  # one value, then the rest of the line, flags too
-        (("--dry-run",), {"action": "store_true"}, 0, 0, False, False),
-        (("--version",), {"required": True}, 1, 1, False, True),
-        (("--env",), {}, 1, 1, False, False),
+        (("name",), {}),
+        (("names",), {"nargs": "+", "help": "which ones"}),
+        (("--dry-run",), {"action": "store_true"}),  # a default of False says nothing which usage does not
+        (("--verbose", "-v"), {"action": "store_false"}),
+        (("--env",), {"choices": ["dev", "prod"]}),  # help lists the choices where the argument is named
+        (("--env",), {"choices": ["dev", "prod"], "metavar": "ENV", "help": "one of %(choices)s"}),
+        (("--lines",), {"default": 10, "help": "how many (default: %(default)s)"}),
+        (("--tags",), {"nargs": "*", "default": []}),
+        (("--label",), {"default": ""}),
     ],
 )
-def test_argument_values(flags, kwargs, low, high, rest, required) -> None:
-    argument = _argument(*flags, **kwargs)
-    assert (argument.min_values, argument.max_values) == (low, high)
-    assert argument.takes_rest_of_line is rest
-    assert argument.required is required
+def test_an_argument_which_help_shows_in_full_has_no_note(flags, kwargs) -> None:
+    assert _note(*flags, **kwargs) is None
 
 
-def test_argument_names_flags_type_and_default() -> None:
-    argument = _argument("-n", "--lines", type=int, default=10, metavar="COUNT", help="how many")
-    assert (argument.name, argument.metavar, argument.flags) == ("lines", "COUNT", ("-n", "--lines"))
-    assert (argument.type, argument.parser_default, argument.help) == ("int", 10, "how many")
-    assert _argument("name").flags == ()
-    assert _argument("name").parser_default is None  # none worth stating
-    assert _argument("pair", nargs=2, metavar=("A", "B")).metavar == "A B"
+def test_argument_note_is_named_as_help_names_the_argument() -> None:
+    assert _note("-n", "--lines", default=10, metavar="COUNT") == "-n, --lines: parser default 10"
+    assert _note("level", nargs="?", default="info") == 'level: parser default "info"'
+    assert _note("level", nargs="?", default="info", metavar="LEVEL") == 'LEVEL: parser default "info"'
+    assert _note("pair", nargs=2, metavar=("A", "B"), default=[1, 2]) == "A B: parser default [1, 2]"
 
 
-def test_argument_default_which_json_cannot_hold() -> None:
-    assert _argument("--out", default=Path("out")).parser_default == repr(Path("out"))
+def test_argument_note_gives_choices_which_a_metavar_hides() -> None:
+    assert _note("--env", choices=["dev", "staging", "prod"], metavar="ENV") == "--env: one of dev, staging, prod"
+    assert _note("--count", type=int, choices=[1, 2], metavar="N") == "--count: one of 1, 2; type int"
 
 
-def test_default_with_non_scalar_equality_uses_repr() -> None:
+def test_argument_note_default_which_json_cannot_hold() -> None:
+    assert _note("--out", default=Path("out")) == f"--out: parser default {Path('out')!r}"
+
+
+def test_argument_note_default_with_non_scalar_equality_uses_repr() -> None:
     class ArrayDefault:
         __hash__ = None
 
@@ -164,62 +161,53 @@ def test_default_with_non_scalar_equality_uses_repr() -> None:
             raise ValueError("equality has no scalar truth value")
 
     default = ArrayDefault()
-    assert _argument("--values", default=default).parser_default == repr(default)
+    assert _note("--values", default=default) == f"--values: parser default {default!r}"
 
 
-def test_argument_default_is_a_copy_which_later_changes_do_not_reach() -> None:
-    default = {"tags": ["a", "\x1b[31mred\x1b[0m"]}
-    argument = _argument("--meta", default=default)
-    default["tags"].append("later")
-    assert argument.parser_default == {"tags": ["a", "red"]}
-    assert_plain(argument)
+def test_argument_note_default_which_is_data_is_written_as_json_without_escape_sequences() -> None:
+    assert _note("--meta", default={"tags": ["a", "\x1b[31mred\x1b[0m"], "depth": 2}) == (
+        '--meta: parser default {"tags": ["a", "red"], "depth": 2}'
+    )
+    assert _note("--label", default='say "hi"\n') == r'--label: parser default "say \"hi\"\n"'  # one line, whatever it holds
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan"), {"limits": [float("inf")]}])
-def test_argument_nonfinite_default_uses_plain_repr(value: Any) -> None:
-    assert _argument("--limit", default=value).parser_default == repr(value)
+def test_argument_note_nonfinite_default_uses_plain_repr(value: Any) -> None:
+    assert _note("--limit", default=value) == f"--limit: parser default {value!r}"
 
 
-def test_argument_choices_are_strings() -> None:
-    assert _argument("--env", choices=["dev", "staging", "prod"]).choices == ("dev", "staging", "prod")
-    assert _argument("--count", type=int, choices=[1, 2]).choices == ("1", "2")
-    assert _argument("--env").choices is None
-
-
-def test_argument_dynamic_choices_are_flagged_and_never_called() -> None:
+def test_argument_note_says_that_the_application_supplies_the_values_and_never_asks_it() -> None:
     def provider(_: cmd2.Cmd) -> list[str]:
         raise AssertionError("the provider was called")
 
-    assert _argument("server", choices_provider=provider).dynamic_choices is True
-    assert _argument("path", completer=cmd2.Cmd.path_complete).dynamic_choices is True
-    assert _argument("server").dynamic_choices is False
+    assert _note("server", choices_provider=provider) == "server: its values come from the application and are not listed here"
+    completed = _note("path", completer=cmd2.Cmd.path_complete)
+    assert completed == "path: the prompt completes its values with Tab, and they are not listed here"
 
 
 @pytest.mark.parametrize(
     "kwargs",
     [{"action": "append"}, {"action": "append_const", "const": 1}, {"action": "count"}, {"action": "extend", "nargs": "+"}],
 )
-def test_argument_repeatable(kwargs) -> None:
-    assert _argument("--tag", **kwargs).repeatable is True
-    assert _argument("--one").repeatable is False
+def test_argument_note_repeatable(kwargs) -> None:
+    assert _note("--tag", **kwargs) == "--tag: may be given more than once"
 
 
-def test_argument_of_an_awkward_shape() -> None:  # Review Focus 5
-    partial = _argument("--mask", type=functools.partial(int, base=16))
-    assert isinstance(partial.type, str)
-    assert partial.type
-    styled = _argument(
+def test_argument_note_of_an_awkward_shape() -> None:  # Review Focus 5
+    partial = _note("--mask", type=functools.partial(int, base=16))
+    assert partial is not None
+    assert partial.startswith("--mask: type functools.partial(")
+    styled = _note(
         "--color",
         dest="\x1b[1mcolor\x1b[0m",
         choices=["\x1b[31mred\x1b[0m"],
         default="\x1b[31mred\x1b[0m",
+        metavar="\x1b[1mCOLOR\x1b[0m",
         help="\x1b[1mpick\x1b[0m",
     )
-    assert styled.name == "color"
-    assert styled.choices == ("red",)  # Review Focus 3
-    assert styled.parser_default == "red"
-    assert styled.help == "pick"
-    assert_plain(styled)
+    assert styled == '--color: one of red; parser default "red"'  # Review Focus 3
+    positional = _note("\x1b[1mcolor\x1b[0m", default="x", nargs="?")
+    assert positional == 'color: parser default "x"'
 
 
 class ParserApp(cmd2.Cmd):
@@ -288,7 +276,7 @@ class ParserApp(cmd2.Cmd):
 
     quiet_parser = cmd2.Cmd2ArgumentParser()
     quiet_parser.add_argument("visible")
-    quiet_parser.add_argument("--internal", help=argparse.SUPPRESS)
+    quiet_parser.add_argument("--internal", default="on", help=argparse.SUPPRESS)
 
     @cmd2.with_argparser(quiet_parser)
     def do_quiet(self, _: argparse.Namespace) -> None:
@@ -339,7 +327,7 @@ def test_parser_subcommands_three_deep_by_path() -> None:
         "server tag remove",
     }
     assert found["server list"].path == "server list"  # each subcommand once, by its name: not by "ls" or "t"
-    assert [argument.name for argument in found["server tag add"].arguments] == ["name", "tag"]  # no -h
+    assert found["server tag add"].notes == ()  # help says all there is about name and tag, and -h is never noted
     assert found["server"].summary == "a summary"
     assert found["server tag"].summary == "Change a server's tags."
 
@@ -588,33 +576,15 @@ def test_help_width_is_local_to_the_formatter(monkeypatch) -> None:
     assert seen == [("21", snapshot_api.HELP_WIDTH)]
 
 
-def test_parser_exclusive_groups() -> None:
+def test_parser_usage_shows_exclusive_groups() -> None:
+    # Nothing but usage says which arguments exclude each other, or that one of a group is required.
     logs = _descriptions(ParserApp(), "logs")["logs"]
-    assert logs.exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
+    assert logs.usage == "Usage: logs [-h] [--follow | --since SINCE] service"
     pick = _descriptions(ParserApp(), "pick")["pick"]
-    assert pick.exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--first", "--last"), required=True),)
+    assert pick.usage == "Usage: pick [-h] (--first | --last)"
 
 
-def test_parser_exclusive_groups_name_options_which_share_a_destination_apart() -> None:
-    parser = cmd2.Cmd2ArgumentParser()
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("-a", "--add", dest="mode", action="store_const", const="add")
-    group.add_argument("--remove", dest="mode", action="store_const", const="remove")
-    either = parser.add_mutually_exclusive_group()
-    either.add_argument("target", nargs="?")
-    either.add_argument("--all", action="store_true")
-    mode = snapshot_api.describe_parser(parser, "mode", "a summary")["mode"]
-    assert mode.exclusive_groups == (
-        snapshot_api.ExclusiveGroup(arguments=("-a", "--remove"), required=True),  # not ("mode", "mode")
-        snapshot_api.ExclusiveGroup(arguments=("target", "--all"), required=False),  # a positional by its name
-    )
-    # Each one names exactly one argument: a flag of it, or the name of a positional.
-    for named in (name for group in mode.exclusive_groups for name in group.arguments):
-        matches = [argument for argument in mode.arguments if named in argument.flags or named == argument.name]
-        assert len(matches) == 1
-
-
-def test_parser_keeps_a_required_exclusive_group_of_which_one_member_is_visible() -> None:
+def test_parser_usage_requires_the_one_visible_member_of_a_required_exclusive_group() -> None:
     parser = cmd2.Cmd2ArgumentParser()
     required = parser.add_mutually_exclusive_group(required=True)
     required.add_argument("--current", action="store_true")
@@ -624,13 +594,13 @@ def test_parser_keeps_a_required_exclusive_group_of_which_one_member_is_visible(
     optional.add_argument("--old", action="store_true", help=argparse.SUPPRESS)
     upgrade = snapshot_api.describe_parser(parser, "upgrade", "a summary")["upgrade"]
     # argparse refuses the command with neither --current nor --legacy, and --legacy is hidden: so --current must be given.
-    # The optional group constrains nothing which can be seen, and is left out.
-    assert upgrade.exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--current",), required=True),)
+    assert upgrade.usage == "Usage: upgrade [-h] --current [--fast]"
 
 
 def test_parser_leaves_out_a_suppressed_argument() -> None:
     quiet = _descriptions(ParserApp(), "quiet")["quiet"]
-    assert [argument.name for argument in quiet.arguments] == ["visible"]
+    assert "--internal" not in quiet.help
+    assert quiet.notes == ()  # though its default would be noted if it were shown
 
 
 def test_parser_usage_and_help_are_plain_text() -> None:
@@ -729,10 +699,12 @@ def test_snapshot_describes_every_built_in_command_of_a_bare_application() -> No
     assert _names(snapshot) == set(app.get_visible_commands())
     assert [command.name for command in snapshot.commands if command.error] == []
     assert {command.category for command in snapshot.commands} == {"Cmd2 Commands"}
-    assert snapshot.descriptions["shell"].arguments[-1].takes_rest_of_line is True
-    assert snapshot.descriptions["help"].arguments[-1].takes_rest_of_line is True
+    assert snapshot.descriptions["shell"].usage == "Usage: shell [-h] command ..."  # the rest of the line
     assert snapshot.descriptions["alias"].subcommand_required is True
-    assert snapshot.descriptions["history"].exclusive_groups != ()
+    assert "[-r | -e | -o FILE | -c]" in snapshot.descriptions["history"].usage
+    assert snapshot.descriptions["history"].notes == (
+        "-o, --output-file: the prompt completes its values with Tab, and they are not listed here",
+    )
     assert "alias create" in snapshot.descriptions
 
 
@@ -747,7 +719,7 @@ def test_snapshot_holds_no_escape_character() -> None:
 def test_snapshot_commands_with_no_parser() -> None:
     snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
     status = snapshot.descriptions["status"]
-    assert (status.has_parser, status.arguments, status.summary) == (False, (), "Show the status.")
+    assert (status.has_parser, status.notes, status.summary) == (False, (), "Show the status.")
     assert status.help == "Show the status.\n\nNothing is contacted."
     assert snapshot.descriptions["note"].has_parser is False
     bare = snapshot.descriptions["bare"]  # Review Focus 5
@@ -756,7 +728,8 @@ def test_snapshot_commands_with_no_parser() -> None:
 
 def test_snapshot_annotated_command() -> None:
     scale = snapshot_api.build_snapshot(SnapshotApp(), 1).descriptions["scale"]
-    assert [(argument.name, argument.type) for argument in scale.arguments] == [("service", None), ("replicas", "int")]
+    assert scale.usage == "Usage: scale [-h] service replicas"
+    assert scale.notes == ("replicas: type int",)
 
 
 def test_snapshot_leaves_out_hidden_and_disabled_commands() -> None:
@@ -783,7 +756,8 @@ def test_multiline_rules_only_name_published_commands() -> None:
     app = SnapshotApp(multiline_commands=["note", "secret", "gated", "bare"])
     app.disable_command("gated", "disabled")
     snapshot = snapshot_api.build_snapshot(app, 1, leave_out=["bare"])
-    assert snapshot_api.answer_list_commands(snapshot).typing.multiline_commands == ("note",)
+    assert snapshot.typing.multiline_commands == ("note",)
+    assert "over several lines, until a terminator: note\n" in snapshot_api.answer_help(snapshot)
 
 
 def test_quote_mode_is_looked_up_once_per_parsed_command() -> None:
@@ -806,7 +780,7 @@ def test_quote_mode_is_looked_up_once_per_parsed_command() -> None:
     assert snapshot.descriptions["parserless"].error is None
     assert "broken spec" in snapshot.descriptions["report"].error
     assert app.kept_lookups == 1
-    assert snapshot_api.answer_describe_command(snapshot, 'kept "list all"').description.path == 'kept "list all"'
+    assert snapshot_api.find_description(snapshot, 'kept "list all"').path == 'kept "list all"'
 
 
 def test_command_lookup_errors_are_reported_without_losing_other_descriptions() -> None:
@@ -853,7 +827,7 @@ def test_snapshot_leaves_out_the_commands_it_is_told_to() -> None:
     assert not {"shell", "broken"} & _names(snapshot)
     assert not {"shell", "broken"} & set(snapshot.descriptions)
     with pytest.raises(snapshot_api.UnknownCommandError):
-        snapshot_api.answer_describe_command(snapshot, "shell")
+        snapshot_api.find_description(snapshot, "shell")
 
 
 def test_failed_snapshot() -> None:
@@ -883,17 +857,134 @@ def test_snapshot_generation_and_time() -> None:
     assert datetime.fromisoformat(snapshot.built_at).tzinfo is not None
 
 
-def test_answer_list_commands() -> None:
+def _overview(app: cmd2.Cmd) -> str:
+    return snapshot_api.answer_help(snapshot_api.build_snapshot(app, 1))
+
+
+def test_help_with_no_command_lists_the_commands_by_category() -> None:
     app = SnapshotApp()
-    snapshot = snapshot_api.build_snapshot(app, 3)
-    answer = snapshot_api.answer_list_commands(snapshot)
-    assert (answer.generation, answer.built_at) == (3, snapshot.built_at)
-    names = [category.name for category in answer.categories]
+    text = _overview(app)
+    assert_plain(text)
+    lines = text.splitlines()
+    assert lines[0].startswith("Commands, by help category.")
+    names = [line for line in lines if line in {"Cmd2 Commands", "Gated", "Snapshot Commands"}]
     assert names == sorted(names, key=cmd2.utils.DEFAULT_STR_SORT_KEY)
-    assert {"Cmd2 Commands", "Gated", "Snapshot Commands"} <= set(names)
-    server = next(command for category in answer.categories for command in category.commands if command.name == "server")
-    assert set(server.subcommands) == {"list", "add", "tag"}
-    assert (answer.help_topics, answer.typing) == (snapshot.help_topics, snapshot.typing)
+    assert len(names) == 3
+    listed = {line.split()[0]: line for line in lines if line.startswith("  ")}
+    assert set(app.get_visible_commands()) <= set(listed)
+    assert "secret" not in listed  # a hidden command
+    assert listed["status"].split(None, 1)[1] == "Show the status. (free-form arguments)"
+    subcommands = re.search(r" \(subcommands: (.+)\)$", listed["server"])
+    assert subcommands is not None
+    assert set(subcommands[1].split(", ")) == {"list", "add", "tag"}
+    assert listed["bare"].split() == ["bare", "(free-form", "arguments)"]  # no summary
+    assert listed["broken"].split(None, 1)[1] == "This command could not be described: RuntimeError: boom"
+    # The summaries start in one column.
+    assert len({line.index(line.split()[1]) for name, line in listed.items() if name in ("status", "server", "alias")}) == 1
+
+
+def test_help_with_no_command_lists_what_else_can_be_typed_and_how() -> None:
+    app = SnapshotApp(multiline_commands=["note"])
+    app.onecmd_plus_hooks("alias create ll shell ls -l")
+    app.onecmd_plus_hooks("macro create twice {1} {1}")
+    app.onecmd_plus_hooks("macro create now shell date")
+    text = _overview(app)
+    assert "\nHelp topics which are not commands: extra\n" in text
+    assert "\nShortcuts:\n  ! = shell\n" in text
+    assert "\n  ? = help\n" in text
+    assert "\nAliases:\n  ll = shell ls -l\n" in text
+    assert "\nMacros:\n  now = shell date\n  twice = {1} {1} (at least 1 argument)\n" in text
+    rules = text[text.index("Typing a command line:") :].splitlines()
+    assert rules[1:] == [
+        "  A command ends at the end of its line, or at a terminator: ;",
+        "  These commands go on over several lines, until a terminator: note",
+        '  Output can be redirected: "> file", ">> file" and "| shell command".',
+    ]
+
+
+def test_help_with_no_command_leaves_out_the_sections_which_are_empty() -> None:
+    app = cmd2.Cmd(allow_redirection=False, shortcuts={})
+    text = _overview(app)
+    for heading in ("Help topics", "Shortcuts:", "Aliases:", "Macros:", "go on over several lines"):
+        assert heading not in text
+    assert text.endswith("\n  Output redirection is turned off.")
+
+
+def test_help_with_no_command_is_the_same_for_a_blank_one() -> None:
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
+    assert (
+        snapshot_api.answer_help(snapshot, "  \t ")
+        == snapshot_api.answer_help(snapshot)
+        == snapshot_api.answer_help(snapshot, "")
+    )
+
+
+class NotedApp(cmd2.Cmd):
+    """An application with a command whose help leaves something out about two of its three arguments."""
+
+    def services(self) -> list[str]:
+        raise AssertionError("the provider was called")
+
+    deploy_parser = cmd2.Cmd2ArgumentParser(description="Deploy a service.")
+    deploy_parser.add_argument("service", choices_provider=services, help="the service")
+    deploy_parser.add_argument("--env", choices=["dev", "prod"], metavar="ENV", default="dev", help="where to")
+    deploy_parser.add_argument("--dry-run", action="store_true", help="change nothing")
+
+    @cmd2.with_argparser(deploy_parser)
+    def do_deploy(self, _: argparse.Namespace) -> None:
+        pass
+
+
+def test_help_for_a_command_is_its_help_then_what_help_leaves_out() -> None:
+    snapshot = snapshot_api.build_snapshot(NotedApp(), 1)
+    deploy = snapshot.descriptions["deploy"]
+    assert deploy.notes == (
+        "service: its values come from the application and are not listed here",
+        '--env: one of dev, prod; parser default "dev"',
+    )
+    text = snapshot_api.answer_help(snapshot, "deploy")
+    assert_plain(text)
+    assert deploy.help.startswith("Usage: deploy [-h] [--env ENV] [--dry-run] service\n\nDeploy a service.")
+    assert text == (
+        f"{deploy.help}\n\n"
+        "What the help above does not show:\n"
+        "  service: its values come from the application and are not listed here\n"
+        '  --env: one of dev, prod; parser default "dev"'
+    )
+    # A command whose help says it all is its help and nothing more.
+    assert snapshot_api.answer_help(snapshot, "quit") == snapshot.descriptions["quit"].help
+
+
+def test_help_for_a_command_names_its_subcommands_as_they_are_typed() -> None:
+    snapshot = snapshot_api.build_snapshot(ParserApp(), 1)
+    how = "For the help of one, ask for its path, such as"
+    text = snapshot_api.answer_help(snapshot, "server")
+    assert text.startswith(snapshot.descriptions["server"].help)
+    last = text.splitlines()[-1]
+    found = re.fullmatch(rf'Subcommands, as typed: ([\w, ]+)\. One of them is required\. {how} "server (\w+)"\.', last)
+    assert found is not None
+    assert set(found[1].split(", ")) == {"list", "add", "tag"}
+    assert found[2] == found[1].split(", ")[0]
+    # Help does not say whether a subcommand is required, so the answer does, and only where one is.
+    tag = snapshot_api.answer_help(snapshot, "server tag").splitlines()[-1]
+    assert tag == f'Subcommands, as typed: add, remove. {how} "server tag add".'
+    assert "Subcommands, as typed" not in snapshot_api.answer_help(snapshot, "server tag add")
+
+
+def test_help_for_a_command_with_no_parser_is_its_docstring() -> None:
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
+    free_form = "It has no argument parser: everything typed after its name is given to it as text."
+    assert snapshot_api.answer_help(snapshot, "status") == f"Show the status.\n\nNothing is contacted.\n\n{free_form}"
+    assert snapshot_api.answer_help(snapshot, "bare") == f'"bare" has no help text.\n\n{free_form}'
+    assert snapshot_api.answer_help(snapshot, "broken") == "This command could not be described: RuntimeError: boom"
+
+
+def test_help_says_first_that_the_description_is_out_of_date() -> None:
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
+    stale = dataclasses.replace(snapshot, stale_reason="RuntimeError: a defect")
+    note = "The description is out of date: RuntimeError: a defect\n\n"
+    for command in ("", "status"):
+        assert snapshot_api.answer_help(stale, command) == note + snapshot_api.answer_help(snapshot, command)
 
 
 def test_snapshot_preserves_the_configured_help_sort_order(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -917,30 +1008,30 @@ def test_snapshot_preserves_the_configured_help_sort_order(monkeypatch: pytest.M
         snapshot = snapshot_api.build_snapshot(Tasks(), 1)
     assert [c.name for c in snapshot.commands if c.name.startswith("task")] == ["task2", "task10"]
     assert snapshot.help_topics == ("topic2", "topic10")
-    categories = snapshot_api.answer_list_commands(snapshot).categories
-    assert [c.name for c in categories if c.name.startswith("Group")] == ["Group2", "Group10"]
+    assert [c.name for c in snapshot.categories if c.name.startswith("Group")] == ["Group2", "Group10"]
+    lines = snapshot_api.answer_help(snapshot).splitlines()
+    assert [line for line in lines if line.startswith("Group")] == ["Group2", "Group10"]
 
 
-def test_answer_describe_command() -> None:  # Review Focus 1
+def test_find_description() -> None:  # Review Focus 1
     app = SnapshotApp()
     app.disable_command("gated", "not now")
     snapshot = snapshot_api.build_snapshot(app, 3)
-    answer = snapshot_api.answer_describe_command(snapshot, "  server   tag  add ")
-    assert (answer.generation, answer.description.path) == (3, "server tag add")
-    assert snapshot_api.answer_describe_command(snapshot, "server ls").description.path == "server list"
-    assert snapshot_api.answer_describe_command(snapshot, "server t").description.path == "server tag"
-    assert (
-        snapshot_api.answer_describe_command(snapshot, "server t add").description.path == "server tag add"
-    )  # an alias at any depth
+    found = snapshot_api.find_description(snapshot, "  server   tag  add ")
+    assert found is snapshot.descriptions["server tag add"]
+    assert snapshot_api.answer_help(snapshot, "server t add") == snapshot_api.answer_help(snapshot, "server tag add")
+    assert snapshot_api.find_description(snapshot, "server ls").path == "server list"
+    assert snapshot_api.find_description(snapshot, "server t").path == "server tag"
+    assert snapshot_api.find_description(snapshot, "server t add").path == "server tag add"  # an alias at any depth
     with pytest.raises(snapshot_api.UnknownCommandError, match='"server tag" has: add, remove'):
-        snapshot_api.answer_describe_command(snapshot, "server t nonesuch")
+        snapshot_api.find_description(snapshot, "server t nonesuch")
     for missing in ("nonesuch", "", "gated", "secret"):
         with pytest.raises(snapshot_api.UnknownCommandError) as raised:
-            snapshot_api.answer_describe_command(snapshot, missing)
+            snapshot_api.find_description(snapshot, missing)
         assert "status" in str(raised.value)
         assert "server" in str(raised.value)
     with pytest.raises(snapshot_api.UnknownCommandError) as raised:
-        snapshot_api.answer_describe_command(snapshot, "server nonesuch")
+        snapshot_api.find_description(snapshot, "server nonesuch")
     assert {"list", "add", "tag"} <= set(re.findall(r"\w+", str(raised.value)))
 
 
@@ -962,7 +1053,7 @@ def test_describing_a_long_unknown_line_looks_up_no_further_than_the_path_which_
     for line, known in (("server tag nonesuch" + pasted, 2), ("nonesuch" + pasted, 0)):
         looked_up.clear()
         with pytest.raises(snapshot_api.UnknownCommandError):
-            snapshot_api.answer_describe_command(snapshot, line)
+            snapshot_api.find_description(snapshot, line)
         assert len(looked_up) <= known + 1  # one for each word of the path which exists, and one more at most
         assert all(len(key.split()) <= known + 1 for key in looked_up)
 
@@ -1062,18 +1153,18 @@ class SpacedApp(cmd2.Cmd):
 
 def test_describing_a_subcommand_whose_name_has_a_space_takes_it_quoted_as_the_prompt_does() -> None:
     snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    root = snapshot_api.answer_describe_command(snapshot, "report").description
+    root = snapshot_api.find_description(snapshot, "report")
     listed = next(command for command in snapshot.commands if command.name == "report")
     assert '"list all"' in listed.subcommands
     for sub in root.subcommands:
-        child = snapshot_api.answer_describe_command(snapshot, f"report {sub.typed}").description
+        child = snapshot_api.find_description(snapshot, f"report {sub.typed}")
         assert child.summary == sub.summary
     for typed in ('report "list all"', "report 'list all'", 'report "every one"'):
-        assert snapshot_api.answer_describe_command(snapshot, typed).description.path == 'report "list all"'  # as it is typed
+        assert snapshot_api.find_description(snapshot, typed).path == 'report "list all"'  # as it is typed
     # The prompt takes "list" and "all" as two words: the subcommand "all" of "list".
-    assert snapshot_api.answer_describe_command(snapshot, "report list all").description.path == "report list all"
+    assert snapshot_api.find_description(snapshot, "report list all").path == "report list all"
     with pytest.raises(snapshot_api.UnknownCommandError, match="quot"):
-        snapshot_api.answer_describe_command(snapshot, 'report "list all')  # a quotation which is never closed
+        snapshot_api.find_description(snapshot, 'report "list all')  # a quotation which is never closed
 
 
 def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_and_must_be_typed_so() -> None:
@@ -1097,11 +1188,11 @@ def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_
         "report list all",
     }
     for path in paths:
-        assert snapshot_api.answer_describe_command(snapshot, path).description.path == path  # a path served can be asked for
+        assert snapshot_api.find_description(snapshot, path).path == path  # a path served can be asked for
     # At the prompt these are "report per" piped to "site", "report a" and then "b", and so on.
     for unquoted in ("report per|site", "report a;b", "report this&that", "report tab\there"):
         with pytest.raises(snapshot_api.UnknownCommandError) as raised:
-            snapshot_api.answer_describe_command(snapshot, unquoted)
+            snapshot_api.find_description(snapshot, unquoted)
         assert (
             '"report" has: "list all", "per|site", "a;b", "this&that", "tab\there", "tab      here", today\'s, a\'b"c, "", '
             "daily, weekly, show, list." in str(raised.value)
@@ -1118,7 +1209,7 @@ def test_usage_for_each_lookup_path_invokes_the_described_subcommand() -> None:
             invocation = description.usage.removeprefix("Usage: ").split(" [-h]", 1)[0]
             app.onecmd_plus_hooks(invocation)
             assert app.ran == description.summary, path
-            assert snapshot_api.answer_describe_command(snapshot, path).description is description
+            assert snapshot_api.find_description(snapshot, path) is description
 
 
 def test_a_name_with_quotation_marks_in_it_is_found_as_the_prompt_takes_it() -> None:
@@ -1129,10 +1220,10 @@ def test_a_name_with_quotation_marks_in_it_is_found_as_the_prompt_takes_it() -> 
         ("report a'b\"c", "report a'b\"c"),
         ("report ''", 'report ""'),
     ):
-        assert snapshot_api.answer_describe_command(snapshot, typed).description.path == path
+        assert snapshot_api.find_description(snapshot, typed).path == path
     # At the prompt this is the word 'a' and then the word b"c'.
     with pytest.raises(snapshot_api.UnknownCommandError):
-        snapshot_api.answer_describe_command(snapshot, "report 'a'b\"c'")
+        snapshot_api.find_description(snapshot, "report 'a'b\"c'")
 
 
 def test_a_subcommand_whose_name_cannot_be_typed_is_served_by_an_alias_which_can() -> None:
@@ -1140,7 +1231,7 @@ def test_a_subcommand_whose_name_cannot_be_typed_is_served_by_an_alias_which_can
     daily = next(each for each in snapshot.descriptions["report"].subcommands if each.summary == "Report daily.")
     assert (daily.name, daily.aliases) == ("daily", ())
     assert snapshot.descriptions["report daily"].usage == "Usage: report daily [-h] {summary} ..."
-    found = snapshot_api.answer_describe_command(snapshot, "report daily summary").description
+    found = snapshot_api.find_description(snapshot, "report daily summary")
     assert (found.summary, found.usage) == ("Summarize the day.", "Usage: report daily summary [-h]")
 
 
@@ -1169,12 +1260,12 @@ def test_the_subcommands_of_a_command_which_keeps_its_quotes_are_typed_as_argpar
     assert {path for path in snapshot.descriptions if path.startswith("kept ")} == {'kept "list all"', "kept show"}
     assert [each.name for each in snapshot.descriptions["kept"].subcommands] == ['"list all"', "show"]
     assert snapshot.descriptions["kept"].usage == 'Usage: kept [-h] {"list all",show} ...'
-    quoted = snapshot_api.answer_describe_command(snapshot, 'kept "list all"').description
+    quoted = snapshot_api.find_description(snapshot, 'kept "list all"')
     assert (quoted.summary, quoted.usage) == ("List all, by a name with quotation marks in it.", 'Usage: kept "list all" [-h]')
     with pytest.raises(snapshot_api.UnknownCommandError):
-        snapshot_api.answer_describe_command(snapshot, "kept 'list all'")  # argparse is given 'list all', with these quotes
+        snapshot_api.find_description(snapshot, "kept 'list all'")  # argparse is given 'list all', with these quotes
     # A command which takes its quotes off is read as before.
-    assert snapshot_api.answer_describe_command(snapshot, "report 'list all'").description.path == 'report "list all"'
+    assert snapshot_api.find_description(snapshot, "report 'list all'").path == 'report "list all"'
 
 
 def test_subcommands_that_look_like_options_reflect_argparse_reachability(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1246,7 +1337,7 @@ def test_subcommands_whose_help_is_suppressed_together_are_left_out() -> None:
     assert "secret" not in vault.help
     assert [command.subcommands for command in snapshot.commands if command.name == "vault"] == [()]
     with pytest.raises(snapshot_api.UnknownCommandError):
-        snapshot_api.answer_describe_command(snapshot, "vault secret")
+        snapshot_api.find_description(snapshot, "vault secret")
 
 
 class EveryNumber:
@@ -1287,12 +1378,10 @@ def test_no_more_choices_are_read_than_are_listed() -> None:
     app = IdApp()
     get = snapshot_api.build_snapshot(app, 1).descriptions["get"]
     assert get.error is None
-    arguments = {each.name: each for each in get.arguments}
-    assert arguments["id"].choices == tuple(str(number) for number in range(snapshot_api.MAX_CHOICES))
-    assert arguments["id"].more_choices is True
+    unlisted = "one of a fixed set of values which is not listed here"
+    assert get.notes == (f"ID: {unlisted}; type int", f"--page: {unlisted}; type int")
     assert "one of (choices omitted)" in get.help
-    assert arguments["page"].more_choices is True
-    assert (arguments["color"].choices, arguments["color"].more_choices) == (("red", "green"), False)
+    assert "{red,green}" in get.help  # choices which help lists need no note
     app.onecmd_plus_hooks("get 4000000000 --page 7")
     assert app.given is not None
     assert (app.given.id, app.given.page) == (4000000000, 7)
@@ -1312,7 +1401,7 @@ def test_first_snapshot_bounds_choices_before_a_subcommand() -> None:
     app = PickApp()
     first = snapshot_api.build_snapshot(app, 1)
     assert first.descriptions["pick"].error is None
-    assert first.descriptions["pick"].arguments[0].more_choices
+    assert first.descriptions["pick"].notes == ("item: one of a fixed set of values which is not listed here; type int",)
     assert first.descriptions["pick show"].usage == "Usage: pick item show [-h]"
     assert run_cmd(app, "pick 4000000000 show") == (["4000000000"], [])
 
@@ -1377,21 +1466,17 @@ def test_describing_choices_which_are_an_iterator_leaves_them_to_argparse() -> N
     assert app.given is not None
     assert (app.given.mode, app.given.fan) == ("off", "fast")
     power = snapshot.descriptions["power"]
-    assert [(each.name, each.choices, each.more_choices) for each in power.arguments] == [
-        ("mode", None, True),
-        ("fan", None, True),
-    ]
+    unlisted = "one of a fixed set of values which is not listed here"
+    assert power.notes == (f"MODE: {unlisted}", f"--fan: {unlisted}")
     assert "one of (choices omitted)" in power.help
     assert power.usage == "Usage: power [-h] [--fan SPEED] MODE"
 
 
-def test_every_answer_says_when_there_is_no_description() -> None:
+def test_help_says_when_there_is_no_description() -> None:
     snapshot = snapshot_api.failed_snapshot(1, "RuntimeError: a defect")
-    assert snapshot_api.answer_list_commands(snapshot).error == "RuntimeError: a defect"
-    assert snapshot_api.answer_tables(snapshot).error == "RuntimeError: a defect"
-    with pytest.raises(snapshot_api.DescriptionUnavailableError, match="RuntimeError: a defect"):
-        snapshot_api.answer_describe_command(snapshot, "help")
-    assert snapshot_api.answer_tables(snapshot_api.build_snapshot(cmd2.Cmd(), 1)).error is None
+    for command in ("", "help"):
+        with pytest.raises(snapshot_api.DescriptionUnavailableError, match="RuntimeError: a defect"):
+            snapshot_api.answer_help(snapshot, command)
 
 
 def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:
@@ -1438,7 +1523,7 @@ def test_describing_takes_the_first_word_as_the_prompt_does_as_the_name_of_a_com
     # The prompt refuses each: a quoted word is not the name of a command, nor is the path of a subcommand.
     for typed in ('"report list" all', '"report" "list all"', "'report' show", '"report list all"'):
         with pytest.raises(snapshot_api.UnknownCommandError, match="There is no command"):
-            snapshot_api.answer_describe_command(snapshot, typed)
+            snapshot_api.find_description(snapshot, typed)
 
 
 def test_describing_a_suppressed_subcommand_is_an_error_as_for_a_hidden_command() -> None:
@@ -1447,19 +1532,8 @@ def test_describing_a_suppressed_subcommand_is_an_error_as_for_a_hidden_command(
     assert set(account.subcommands) == {"list", "show"}
     for missing in ("account purge", "account wipe"):
         with pytest.raises(snapshot_api.UnknownCommandError) as raised:
-            snapshot_api.answer_describe_command(snapshot, missing)
+            snapshot_api.find_description(snapshot, missing)
         assert set(re.findall(r"\w+", str(raised.value).partition(" has: ")[2])) == {"list", "show"}
-
-
-def test_answer_tables() -> None:
-    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 3)
-    answer = snapshot_api.answer_tables(snapshot)
-    assert (answer.generation, answer.shortcuts, answer.aliases, answer.macros) == (
-        3,
-        snapshot.shortcuts,
-        snapshot.aliases,
-        snapshot.macros,
-    )
 
 
 class ExtraCommands(cmd2.CommandSet):
@@ -1680,21 +1754,18 @@ def test_a_build_failure_is_kept_until_a_build_succeeds_and_is_reported_again_if
     monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.onecmd_plus_hooks("help")
 
-    def answers() -> tuple[Any, ...]:
+    def answers() -> tuple[str, ...]:
         snapshot = app._mcp.mcp_snapshot
-        return (
-            snapshot_api.answer_list_commands(snapshot),
-            snapshot_api.answer_describe_command(snapshot, "help"),
-            snapshot_api.answer_tables(snapshot),
-        )
+        return (snapshot_api.answer_help(snapshot), snapshot_api.answer_help(snapshot, "help"))
 
-    assert all(answer.stale_reason == "RuntimeError: a defect" for answer in answers())
+    out_of_date = "The description is out of date: "
+    assert all(answer.startswith(f"{out_of_date}RuntimeError: a defect\n\n") for answer in answers())
     assert app._mcp.mcp_snapshot.descriptions is good.descriptions
     assert "a defect" in app._mcp.mcp_build_error  # and the server knows that it is stale
     monkeypatch.setattr(app._mcp, "_mcp_build", build)
     app.onecmd_plus_hooks("help")
     assert app._mcp.mcp_build_error is None
-    assert all(answer.stale_reason is None for answer in answers())
+    assert not any(out_of_date in answer for answer in answers())
     assert app._mcp.mcp_snapshot.generation == good.generation + 1
     monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
     app.onecmd_plus_hooks("help")
@@ -1718,7 +1789,9 @@ def test_a_changed_build_failure_is_served_until_the_first_success(monkeypatch) 
     app.onecmd_plus_hooks("help")
     second = app._mcp.mcp_snapshot
     assert second.generation == first.generation + 1
-    assert snapshot_api.answer_list_commands(second).error == app._mcp.mcp_build_error == "RuntimeError: second"
+    assert second.error == app._mcp.mcp_build_error == "RuntimeError: second"
+    with pytest.raises(snapshot_api.DescriptionUnavailableError, match="RuntimeError: second"):
+        snapshot_api.answer_help(second)
     app.onecmd_plus_hooks("help")
     assert app._mcp.mcp_snapshot is second
 
@@ -2084,9 +2157,9 @@ def test_manually_started_listener_survives_a_top_level_cmdloop(sdk) -> None:
         assert url is not None
         app.cmdloop()
         assert app.mcp_url == url
-        assert "shell" not in names_listed(ask(url, "list_commands")["structured"])
-        aliases = ask(url, "list_shortcuts_aliases_macros")["structured"]["aliases"]
-        assert {"name": "usage", "value": "help"} in aliases
+        answer = ask(url, "help")
+        assert "shell" not in names_listed(answer)
+        assert "\nAliases:\n  usage = help\n" in answer["text"][0]
     finally:
         app.mcp_stop()
     stopped = app._mcp.mcp_snapshot
@@ -2104,9 +2177,8 @@ def test_a_reader_always_sees_a_whole_snapshot() -> None:
     def read() -> None:
         # The wait lets go of the GIL. A reader which never did would slow each build down many times over.
         while not done.wait(0.0005):
-            answer = snapshot_api.answer_list_commands(app._mcp.mcp_snapshot)
-            names = {command.name for category in answer.categories for command in category.commands}
-            seen.add((answer.generation, "extra" in names))
+            snapshot = app._mcp.mcp_snapshot
+            seen.add((snapshot.generation, "extra" in commands_in(snapshot_api.answer_help(snapshot))))
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         reading = executor.submit(read)
@@ -2412,22 +2484,15 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def as_json(value: Any) -> Any:
-    """An answer as a client receives it: dataclasses.asdict() with every tuple turned into a list, recursively."""
-
-    def lists(item: Any) -> Any:
-        if isinstance(item, dict):
-            return {key: lists(inner) for key, inner in item.items()}
-        if isinstance(item, (list, tuple)):
-            return [lists(inner) for inner in item]
-        return item
-
-    return lists(dataclasses.asdict(value))
+def commands_in(text: str) -> set[str]:
+    """The names of the commands in what help with no command answers."""
+    commands = re.split(r"\n\n(?:Help topics which are not commands|Shortcuts|Aliases|Macros|Typing a command line):", text)[0]
+    return {line.split()[0] for line in commands.splitlines() if line.startswith("  ")}
 
 
 def names_listed(answer: dict[str, Any]) -> set[str]:
-    """The names of the commands in a client's answer from list_commands."""
-    return {command["name"] for category in answer["categories"] for command in category["commands"]}
+    """The names of the commands in a client's answer from help with no command."""
+    return commands_in(answer["text"][0])
 
 
 @pytest.fixture
@@ -2449,27 +2514,25 @@ class ProbeApp(LoopApp):
 
     def do_probe(self, _: cmd2.Statement) -> None:
         url = self.mcp_url
-        self.probes.append((self._mcp._mcp_run, url, ask(url, "list_commands")["structured"] if url else None))
+        self.probes.append((self._mcp._mcp_run, url, ask(url, "help") if url else None))
 
 
-def test_serves_three_read_only_tools(serving) -> None:
-    tools = {tool["name"]: tool for tool in ask(serving.mcp_url)}
-    assert set(tools) == {"list_commands", "describe_command", "list_shortcuts_aliases_macros"}
-    for tool in tools.values():
-        assert (tool["read_only"], tool["open_world"], tool["has_output_schema"]) == (True, False, True)
+def test_serves_one_read_only_tool(serving) -> None:
+    [tool] = ask(serving.mcp_url)
+    assert tool["name"] == "help"
+    # No output schema: the answer is text alone, and is not sent a second time as structured content.
+    assert (tool["read_only"], tool["open_world"], tool["has_output_schema"]) == (True, False, False)
 
 
-def test_tools_return_what_the_snapshot_holds(serving) -> None:
-    listed = ask(serving.mcp_url, "list_commands")
-    assert listed["is_error"] is False
-    assert listed["structured"] == as_json(snapshot_api.answer_list_commands(serving._mcp.mcp_snapshot))
-    described = ask(serving.mcp_url, "describe_command", {"command": "help"})
-    assert described["structured"] == as_json(snapshot_api.answer_describe_command(serving._mcp.mcp_snapshot, "help"))
-    tables = ask(serving.mcp_url, "list_shortcuts_aliases_macros")
-    assert tables["structured"] == as_json(snapshot_api.answer_tables(serving._mcp.mcp_snapshot))
+def test_the_tool_answers_from_the_snapshot_in_plain_text(serving) -> None:
+    snapshot = serving._mcp.mcp_snapshot
+    for arguments, command in (({}, ""), ({"command": ""}, ""), ({"command": "help"}, "help")):
+        answer = ask(serving.mcp_url, "help", arguments)
+        assert (answer["is_error"], answer["structured"]) == (False, None)
+        assert answer["text"] == [snapshot_api.answer_help(snapshot, command)]
 
 
-def test_describe_command_preserves_a_nonfinite_default_over_mcp(sdk) -> None:
+def test_help_gives_a_nonfinite_default_over_mcp(sdk) -> None:
     class LimitApp(RebuildApp):
         limit_parser = cmd2.Cmd2ArgumentParser()
         limit_parser.add_argument("--limit", type=float, default=float("inf"))
@@ -2481,10 +2544,9 @@ def test_describe_command_preserves_a_nonfinite_default_over_mcp(sdk) -> None:
     app = LimitApp(mcp_port=0)
     try:
         app.mcp_start()
-        result = ask(app.mcp_url, "describe_command", {"command": "budget"})
+        result = ask(app.mcp_url, "help", {"command": "budget"})
         assert result["is_error"] is False
-        [argument] = result["structured"]["description"]["arguments"]
-        assert (argument["name"], argument["parser_default"]) == ("limit", "inf")
+        assert result["text"][0].endswith("\n  --limit: type float; parser default inf")
     finally:
         app.mcp_stop()
 
@@ -2505,29 +2567,31 @@ def test_surrogate_escaped_paths_serialize_over_mcp(sdk) -> None:
     app.aliases["readfile"] = f"read --file {path}"
     try:
         app.mcp_start()
-        described = ask(app.mcp_url, "describe_command", {"command": "read"})
+        described = ask(app.mcp_url, "help", {"command": "read"})
         assert described["is_error"] is False
-        assert described["structured"]["description"]["arguments"][0]["parser_default"] == expected
-        tables = ask(app.mcp_url, "list_shortcuts_aliases_macros")["structured"]
-        assert any(alias["value"] == f"read --file {expected}" for alias in tables["aliases"])
+        # The default is written as JSON, which doubles the backslash that stands for the byte.
+        assert described["text"][0].endswith(f"\n  --file: parser default {json.dumps(expected, ensure_ascii=False)}")
+        listed = ask(app.mcp_url, "help")["text"][0]
+        assert f"\n  readfile = read --file {expected}\n" in listed
     finally:
         app.mcp_stop()
 
 
-def test_every_tool_says_when_there_is_no_description(serving) -> None:
+def test_the_tool_says_when_there_is_no_description(serving) -> None:
     serving._mcp.mcp_snapshot = snapshot_api.failed_snapshot(
         serving._mcp.mcp_snapshot.generation + 1, "RuntimeError: a defect"
     )
-    assert ask(serving.mcp_url, "list_commands")["structured"]["error"] == "RuntimeError: a defect"
-    described = ask(serving.mcp_url, "describe_command", {"command": "help"})
-    assert described["is_error"] is True
-    assert "RuntimeError: a defect" in described["text"][0]
-    assert ask(serving.mcp_url, "list_shortcuts_aliases_macros")["structured"]["error"] == "RuntimeError: a defect"
+    for arguments in ({}, {"command": "help"}):
+        answer = ask(serving.mcp_url, "help", arguments)
+        assert answer["is_error"] is True
+        [text] = answer["text"]
+        assert text.endswith("No command can be described: RuntimeError: a defect")
 
 
-def test_describing_an_unknown_command_is_a_tool_error_which_names_what_exists(serving) -> None:
-    result = ask(serving.mcp_url, "describe_command", {"command": "nonesuch"})
+def test_help_for_an_unknown_command_is_a_tool_error_which_names_what_exists(serving) -> None:
+    result = ask(serving.mcp_url, "help", {"command": "nonesuch"})
     assert result["is_error"] is True
+    assert 'There is no command "nonesuch". The commands are: ' in result["text"][0]
     assert "help" in result["text"][0]
 
 
@@ -2535,24 +2599,24 @@ def test_stale_snapshot_warns_clients_about_changes_until_recovery(serving, monk
     with monkeypatch.context() as patch:
         patch.setattr(serving._mcp, "_mcp_build", mock.Mock(side_effect=[RuntimeError("first"), RuntimeError("second")]))
         serving.onecmd_plus_hooks("load")
-        assert ask(serving.mcp_url, "list_commands")["structured"]["stale_reason"] == "RuntimeError: first"
+        assert ask(serving.mcp_url, "help")["text"][0].startswith("The description is out of date: RuntimeError: first\n\n")
         serving.onecmd_plus_hooks("")
-        missing = ask(serving.mcp_url, "describe_command", {"command": "extra"})
+        missing = ask(serving.mcp_url, "help", {"command": "extra"})
         assert missing["is_error"]
-        assert "out of date: RuntimeError: second" in missing["text"][0]
+        assert missing["text"][0].endswith(" The description is out of date: RuntimeError: second")
     serving.onecmd_plus_hooks("")
-    current = ask(serving.mcp_url, "describe_command", {"command": "extra"})
-    assert current["structured"]["stale_reason"] is None
-    assert current["structured"]["description"]["path"] == "extra"
+    current = ask(serving.mcp_url, "help", {"command": "extra"})
+    assert current["is_error"] is False
+    assert "out of date" not in current["text"][0]
 
 
 def test_the_next_call_shows_a_command_set_which_a_command_registered(serving) -> None:
-    before = ask(serving.mcp_url, "list_commands")["structured"]
+    before = ask(serving.mcp_url, "help")
     serving.onecmd_plus_hooks("load")
-    after = ask(serving.mcp_url, "list_commands")["structured"]
-    assert after["generation"] == before["generation"] + 1
-    assert "extra" in json.dumps(after)
-    assert "extra" not in json.dumps(before)
+    after = ask(serving.mcp_url, "help")
+    assert "extra" not in names_listed(before)
+    assert "extra" in names_listed(after)
+    assert ask(serving.mcp_url, "help", {"command": "extra"})["is_error"] is False
 
 
 def test_a_request_from_another_origin_is_refused(serving) -> None:
@@ -2620,7 +2684,7 @@ def test_a_second_application_on_the_same_port_warns_and_runs_without_a_server(s
     err = capsys.readouterr().err
     assert err.count("MCP server not started") == 1
     assert str(port) in err
-    assert ask(serving.mcp_url, "list_commands")["is_error"] is False
+    assert ask(serving.mcp_url, "help")["is_error"] is False
     status = second.mcp_status()
     assert status[0] == f"No MCP server: {second._mcp._mcp_run.problem}"
     assert f"port {port}: OSError" in status[0]
@@ -2637,7 +2701,7 @@ def test_a_replacement_binds_at_once_while_a_client_is_still_connected(sdk) -> N
         second.mcp_start()
         try:
             assert second.mcp_url == f"http://127.0.0.1:{port}/mcp", second.mcp_status()
-            assert ask(second.mcp_url, "list_commands")["is_error"] is False
+            assert ask(second.mcp_url, "help")["is_error"] is False
         finally:
             second.mcp_stop()
 
@@ -2731,11 +2795,14 @@ def test_nothing_is_published_at_a_continuation_prompt_as_a_client_sees_it(sdk) 
 
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(**kwargs)
-            self.asked: list[dict[str, Any]] = []  # one for each entry of at_prompts
+            self.asked: list[tuple[int, dict[str, Any]]] = []  # for each entry of at_prompts: the generation, the answer
 
         def pre_prompt(self) -> None:
             super().pre_prompt()
-            self.asked.append(ask(self.mcp_url, "list_commands")["structured"])
+            snapshot = self._mcp.mcp_snapshot
+            answer = ask(self.mcp_url, "help")
+            assert answer["text"] == [snapshot_api.answer_help(snapshot)]  # the client is served the one published
+            self.asked.append((snapshot.generation, answer))
 
     app = AsksAtPrompts(mcp_port=0)
     with piped(app) as pipe_input:
@@ -2744,10 +2811,10 @@ def test_nothing_is_published_at_a_continuation_prompt_as_a_client_sees_it(sdk) 
     began, before = app.seen["outer began"]
     ended = app.seen["outer ended"]
     assert ended == began + 1  # one prompt while outer ran: the continuation prompt of "multi one"
-    at_continuation, after_outer = app.asked[began], app.asked[ended]
-    assert at_continuation["generation"] == before
+    (generation_at_continuation, at_continuation), (generation_after_outer, after_outer) = app.asked[began], app.asked[ended]
+    assert generation_at_continuation == before
     assert "gated" not in names_listed(at_continuation)
-    assert after_outer["generation"] > before
+    assert generation_after_outer > before
     assert "gated" not in names_listed(after_outer)
 
 
@@ -3202,13 +3269,13 @@ def test_two_runs_alive_at_once_first_ends_first(sdk, no_thread_exceptions) -> N
             second = RebuildApp(mcp_port=0)
             second.mcp_start()
             try:
-                assert ask(second.mcp_url, "list_commands")["is_error"] is False
+                assert ask(second.mcp_url, "help")["is_error"] is False
                 first._mcp.hold.set()
                 held.join(timeout=30)
                 assert not held.is_alive()
                 assert first._mcp._mcp_run.outcome == "cancelled"
                 assert propagating() == []  # the second still holds it
-                assert ask(second.mcp_url, "list_commands")["is_error"] is False
+                assert ask(second.mcp_url, "help")["is_error"] is False
             finally:
                 second.mcp_stop()
         finally:
@@ -3229,7 +3296,7 @@ def test_two_runs_alive_at_once_second_ends_first(sdk, no_thread_exceptions) -> 
             second = RebuildApp(mcp_port=0)
             second.mcp_start()
             try:
-                assert ask(second.mcp_url, "list_commands")["is_error"] is False
+                assert ask(second.mcp_url, "help")["is_error"] is False
             finally:
                 second.mcp_stop()
             assert second._mcp._mcp_run.outcome == "stopped"
@@ -3251,7 +3318,7 @@ def test_status_of_one_run_is_not_changed_by_another_runs_error(no_thread_except
     second = RebuildApp(mcp_port=0)
     second.mcp_start()
     try:
-        assert ask(second.mcp_url, "list_commands")["is_error"] is False
+        assert ask(second.mcp_url, "help")["is_error"] is False
         given_up_on._mcp.hold.set()
         first.worker.join(timeout=30)
         assert first.outcome == "cancelled"
@@ -3262,7 +3329,7 @@ def test_status_of_one_run_is_not_changed_by_another_runs_error(no_thread_except
         assert from_first  # the error which the released worker logged: nothing has been logged since
         assert min(from_first) > heading
         assert (second._mcp._mcp_run.problem, second._mcp._mcp_run.detail, second._mcp._mcp_run.outcome) == (None, None, None)
-        assert ask(second.mcp_url, "list_commands")["is_error"] is False
+        assert ask(second.mcp_url, "help")["is_error"] is False
     finally:
         second.mcp_stop()
 
@@ -3272,8 +3339,8 @@ def test_no_other_library_logs_at_info_or_above(sdk, no_thread_exceptions) -> No
         app = RebuildApp(mcp_port=0)
         app.mcp_start()
         try:
-            assert ask(app.mcp_url, "list_commands")["is_error"] is False
-            assert ask(app.mcp_url, "describe_command", {"command": "nonesuch"})["is_error"] is True
+            assert ask(app.mcp_url, "help")["is_error"] is False
+            assert ask(app.mcp_url, "help", {"command": "nonesuch"})["is_error"] is True
         finally:
             app.mcp_stop()
         _with_server(FailsAtOnce).mcp_start()
@@ -3327,7 +3394,7 @@ def test_logging_is_as_it_was(state: str, ending: str, sdk, capfd, no_thread_exc
             if ending == "stopped":
                 access = attached["uvicorn.access"].records
                 received = len(access)
-                assert ask(app.mcp_url, "list_commands")["is_error"] is False
+                assert ask(app.mcp_url, "help")["is_error"] is False
                 if state == "handlers the application attached":
                     assert len(access) > received  # the lines logged there while a request was served
             if state == "root handler on stderr at INFO":
@@ -3600,13 +3667,13 @@ def test_abandonment_wins_and_a_restart_serves_on_the_same_port_while_the_old_wo
         second = app._mcp._mcp_run
         assert second is not first
         assert app.mcp_url == f"http://127.0.0.1:{first.port}/mcp", app.mcp_status()
-        assert ask(app.mcp_url, "list_commands")["is_error"] is False  # while the old worker is still alive
+        assert ask(app.mcp_url, "help")["is_error"] is False  # while the old worker is still alive
         assert first.worker.is_alive()
         app._mcp.release.set()
         first.worker.join(timeout=30)
         assert not first.worker.is_alive()
         assert first.outcome == "cancelled"
-        assert ask(app.mcp_url, "list_commands")["is_error"] is False
+        assert ask(app.mcp_url, "help")["is_error"] is False
         assert server_api._shared_logging.holds == 1  # the new run's
         assert propagating() == []
         app.mcp_stop()
@@ -3701,7 +3768,7 @@ def test_a_failure_after_readiness_is_reported_and_a_restart_serves_on_the_same_
         assert app._mcp._mcp_run is not first
         assert first.stop_requested  # the start undid the old run first
         assert app.mcp_url == f"http://127.0.0.1:{first.port}/mcp", app.mcp_status()
-        assert ask(app.mcp_url, "list_commands")["is_error"] is False
+        assert ask(app.mcp_url, "help")["is_error"] is False
         assert server_api._shared_logging.holds == 1  # the new run's
     finally:
         fail.set()
@@ -3825,18 +3892,16 @@ def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
     categories = {command.category for command in fleet._mcp.mcp_snapshot.commands}
     assert {"Servers", "Deployments", "Plugins", "MCP"} <= categories
     assert {"server list", "server add", "server tag add"} <= set(found)
-    deploy = {argument.name: argument for argument in found["deploy"].arguments}
-    assert deploy["version"].required is True
-    assert deploy["env"].choices == ("dev", "staging", "prod")
-    assert deploy["env"].parser_default == "dev"
-    assert deploy["dry_run"].max_values == 0
-    lines = next(argument for argument in found["logs"].arguments if argument.name == "lines")
-    assert (lines.type, lines.flags) == ("int", ("-n", "--lines"))
-    assert found["logs"].exclusive_groups == (snapshot_api.ExclusiveGroup(arguments=("--follow", "--since"), required=False),)
-    restart = found["restart"].arguments[0]
-    assert (restart.min_values, restart.max_values) == (1, 3)
-    assert any(argument.dynamic_choices for description in found.values() for argument in description.arguments)
-    assert [argument.name for argument in found["scale"].arguments] == ["service", "replicas"]
+    # Usage says which arguments are required, how many values each takes, and which exclude each other.
+    assert found["deploy"].usage == "Usage: deploy [-h] --version VERSION [--env {dev,staging,prod}] [--dry-run] service"
+    assert found["logs"].usage == "Usage: logs [-h] [-n LINES] [--follow | --since SINCE] service"
+    assert found["restart"].usage == "Usage: restart [-h] name{1..3}"
+    assert found["scale"].usage == "Usage: scale [-h] service replicas"
+    # The notes say the rest: a default, a type, and values which the application supplies.
+    assert found["deploy"].notes == ('--env: parser default "dev"',)
+    assert found["logs"].notes == ("-n, --lines: type int; parser default 10",)
+    assert found["restart"].notes == ("name: its values come from the application and are not listed here",)
+    assert found["scale"].notes == ("replicas: type int",)
     assert found["note"].has_parser is False
     assert found["status"].has_parser is False
     assert "mcp status" in found

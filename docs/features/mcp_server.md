@@ -1,8 +1,9 @@
 # MCP Server
 
 A running `cmd2` application can tell an assistant which commands are available, how to call them,
-and which aliases the person at the prompt can type. It exposes three read-only tools over the
-[Model Context Protocol](https://modelcontextprotocol.io) (MCP). The assistant can use them to
+and which aliases the person at the prompt can type. It exposes one read-only tool, `help`, over the
+[Model Context Protocol](https://modelcontextprotocol.io) (MCP). The tool answers in plain text, as
+the application's own `help` command does, and cannot run a command. The assistant can use it to
 suggest a command line for the person to review and run.
 
 ## Enable the server
@@ -51,20 +52,49 @@ server. When the last server worker exits, `cmd2` restores the original propagat
 
 ## Discover commands
 
-- `list_commands` groups visible commands by help category and includes summaries, subcommands, help
-  topics, and rules for entering command lines.
-- `describe_command` takes a command or subcommand path such as `server tag add`. It returns usage,
-  help, and argument details such as required flags, static choices, and parser defaults. For
-  commands without a parser, it returns the docstring. It identifies dynamic choices without calling
-  application completers or choices providers.
-- `list_shortcuts_aliases_macros` lists shortcuts and the current definitions of aliases and macros.
+The `help` tool takes one optional argument, `command`.
 
-Each tool reads a snapshot built on the application's command thread. The first snapshot includes
-changes made in `preloop()`. It refreshes after the application's top-level `pre_prompt()` returns
-and after the outermost [cmd2.Cmd.onecmd_plus_hooks][] finishes, including when input comes from a
-file or pipe. When a script loads a command set, clients see its commands once the whole script
-finishes. If a refresh fails, clients can still use the last successful snapshot and inspect its
-`stale_reason`.
+- With no command, it lists the visible commands by help category, each with its summary and its
+  subcommands. The list is followed by the help topics which are not commands, the shortcuts, the
+  current definitions of aliases and macros, and the rules for entering command lines.
+- With a command or subcommand path such as `server tag add`, it returns that command's usage and
+  help text, as `help server tag add` shows them at the prompt. For commands without a parser, it
+  returns the docstring.
+
+Help text does not say everything about an argument. After a command's help, the tool adds a line
+for each argument about which something is missing: choices that a metavar hides, the type, the
+parser default, whether an option can be repeated, and whether the application supplies or completes
+the values. It never calls application completers or choices providers. It also gives the spelling
+of each subcommand as typed and says when one is required. For example, this is the answer for a
+`deploy` command whose `--env` option has the metavar `ENV`.
+
+```text
+Usage: deploy [-h] --version VERSION [--env ENV] [--dry-run] service
+
+Deploy a version of a service.
+
+Positional Arguments:
+  service            the service to deploy
+
+Options:
+  -h, --help         show this help message and exit
+  --version VERSION  the version to deploy
+  --env ENV          where to deploy it
+  --dry-run          only say what would happen
+
+What the help above does not show:
+  service: its values come from the application and are not listed here
+  --env: one of dev, staging, prod; parser default "dev"
+```
+
+Help text is rendered at a fixed width of 100 columns, whatever the size of the terminal.
+
+Each answer is read from a snapshot built on the application's command thread. The first snapshot
+includes changes made in `preloop()`. It refreshes after the application's top-level `pre_prompt()`
+returns and after the outermost [cmd2.Cmd.onecmd_plus_hooks][] finishes, including when input comes
+from a file or pipe. When a script loads a command set, clients see its commands once the whole
+script finishes. If a refresh fails, clients can still use the last successful snapshot. Each answer
+then begins with a line which says that the description is out of date, and why.
 
 Hidden, disabled, and explicitly excluded commands are omitted from command discovery. The listener
 binds to IPv4 loopback and has no authentication. Other users and processes on the same machine can

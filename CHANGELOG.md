@@ -51,8 +51,9 @@
       itself, shared by every application which has not built the command's parser yet: to change
       one application's parser, change the one which `self.command_parsers.get(func)` returns.
     - Added an optional [MCP server](docs/features/mcp_server.md) to `Cmd`. Install `cmd2[mcp]` and
-      set `mcp_port` to let local clients discover the running application's commands, arguments,
-      shortcuts, aliases, and macros. The server is read-only and disabled by default. The
+      set `mcp_port` to let local clients read the running application's help: its commands,
+      arguments, shortcuts, aliases, and macros. The server offers one tool, `help`, which answers
+      in plain text. It is read-only and disabled by default. The
       [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
 
 ## 4.4.5 (2026-12-02)

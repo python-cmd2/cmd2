@@ -1,4 +1,4 @@
-"""Serve read-only command descriptions over MCP on IPv4 loopback."""
+"""Serve an application's help, read-only, over MCP on IPv4 loopback."""
 
 from __future__ import annotations
 
@@ -19,15 +19,11 @@ import cmd2
 
 from ._mcp_snapshot import (
     _NOT_BUILT,
-    CommandDescription,
-    CommandList,
+    OUT_OF_DATE,
     DescriptionUnavailableError,
     Snapshot,
-    Tables,
     UnknownCommandError,
-    answer_describe_command,
-    answer_list_commands,
-    answer_tables,
+    answer_help,
     build_snapshot,
     failed_snapshot,
     plain_text,
@@ -47,10 +43,11 @@ RECORDS_SHOWN = 5  # by mcp_status()
 
 # What a client gives its model about this server.
 INSTRUCTIONS = (
-    "This server describes the commands of an interactive command-line application which a person is using. It cannot "
-    "run them. To help the person, answer with a command line for them to type. Call list_commands first, and "
-    "describe_command before giving a command's arguments. The description reflects the last successful rebuild. "
-    "If stale_reason is set, tell the person that the available commands may have changed."
+    "This server gives the help of an interactive command-line application which a person is using. It cannot run the "
+    "application's commands. To help the person, answer with a command line for them to type. Call help with no command "
+    "first, to see the commands, and with a command's name before giving its arguments. An answer reflects the last time "
+    "the commands could be described. If one begins by saying that the description is out of date, tell the person that "
+    "the available commands may have changed."
 )
 
 
@@ -520,9 +517,9 @@ class McpServer:
         return lines
 
     def _mcp_asgi_app(self) -> Any:
-        """Return the SDK's application, which serves the three tools. A seam for tests.
+        """Return the SDK's application, which serves the one tool. A seam for tests.
 
-        Each tool reads the latest snapshot once, into a local, and answers from that alone: the main thread may publish a
+        The tool reads the latest snapshot once, into a local, and answers from that alone: the main thread may publish a
         new one at any moment, and a snapshot never changes once it has been published.
         """
         sdk = importlib.import_module("mcp.server")
@@ -533,40 +530,29 @@ class McpServer:
             server = sdk.MCPServer(self.mcp_name, instructions=INSTRUCTIONS, version=getattr(cmd2, "__version__", ""))
         read_only = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
-        def list_commands() -> CommandList:
-            """List the application's commands by category, in the order its help shows them.
+        def read_help(command: str = "") -> str:
+            """Read the application's help, as plain text. Nothing is run.
 
-            Each command includes its summary, whether a parser checks its arguments, and its subcommands as typed.
-            Also listed: the help topics which are not commands, and the rules for typing a command line (which
-            characters end a command, which commands go on over several lines, and whether output can be redirected).
-            """
-            snapshot = self.mcp_snapshot
-            return answer_list_commands(snapshot)
+            With no command, list the application's commands by help category, with a line about each. Also listed:
+            the help topics which are not commands, the shortcuts, aliases and macros (other words the person can type,
+            which stand for commands), and the rules for typing a command line.
 
-        def describe_command(command: str) -> CommandDescription:
-            """Describe one command: its usage, its help, its arguments, and its subcommands by name.
-
-            command is a command's name, or a path with spaces, such as "server add", which names a subcommand. Each
-            subcommand's typed field is the spelling to append to this path for the next lookup. See usage for arguments
-            or an end-of-options marker needed to run the command at the prompt.
-            Each argument's parser_default is declared by argparse. The application can supply a different value
-            when the argument is omitted.
+            command is a command's name, or a path with spaces, such as "server add", which names a subcommand. The
+            answer is its usage and help, as the application's own help command shows them. See usage for arguments or
+            an end-of-options marker needed to run the command at the prompt. After the help comes what it leaves out:
+            choices it does not list, each parser default, written as JSON (it is declared by argparse; the application
+            can supply a different value when the argument is omitted), and how each subcommand is typed.
             """
             snapshot = self.mcp_snapshot
             try:
-                return answer_describe_command(snapshot, command)
+                return answer_help(snapshot, command)
             except (UnknownCommandError, DescriptionUnavailableError) as error:
                 if snapshot.stale_reason is not None:
-                    raise exceptions.ToolError(f"{error} The description is out of date: {snapshot.stale_reason}") from error
+                    raise exceptions.ToolError(f"{error} {OUT_OF_DATE}{snapshot.stale_reason}") from error
                 raise exceptions.ToolError(str(error)) from error
 
-        def list_shortcuts_aliases_macros() -> Tables:
-            """List the shortcuts, aliases and macros: other words the person can type, which stand for commands."""
-            snapshot = self.mcp_snapshot
-            return answer_tables(snapshot)
-
-        for tool in (list_commands, describe_command, list_shortcuts_aliases_macros):
-            server.add_tool(tool, annotations=read_only)
+        # Plain text alone: with structured output the SDK would send the same text a second time, wrapped in JSON.
+        server.add_tool(read_help, name="help", annotations=read_only, structured_output=False)
         return server.streamable_http_app(host=HOST, json_response=True, stateless_http=True)
 
     def _mcp_rebuild(self) -> None:
