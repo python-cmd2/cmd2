@@ -94,6 +94,9 @@
     - Macros now expand `{1}` correctly when it is followed by an escaped `{{1}}`. For example,
       after `macro create fake {1} "{{1}}"`, running `fake help` calls `help` with the literal
       argument `{1}`. Placeholder text in a supplied argument is also preserved.
+    - `Cmd.select()` now returns `None` when the selected entry's value is `None` in a terminal
+      menu. Previously, the menu was displayed again each time that entry was selected. The numbered
+      menu shown when there is no terminal already returned it.
 
 - Breaking Changes
     - Replaced `enable_bottom_toolbar` with `bottom_toolbar_mode` in `Cmd.__init__()`. The default,

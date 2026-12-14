@@ -5321,6 +5321,9 @@ class Cmd:
                     fulloptions.append((opt[0], str(opt[0])))
 
         if self._is_tty_session(self.main_session):
+            # Identify each entry to choice() by its position. A bare None from choice() then means cancellation
+            # even when None is a menu value, and the menu compares positions instead of the caller's values.
+            indexed_options = [(idx, text) for idx, (_, text) in enumerate(fulloptions)]
             try:
                 while True:
                     with create_app_session(input=self.main_session.input, output=self.main_session.output) as app_session:
@@ -5334,19 +5337,19 @@ class Cmd:
                                 # its application first gives the initial frame reserved geometry.
                                 selection = ChoiceInput(
                                     message=prompt,
-                                    options=fulloptions,
+                                    options=indexed_options,
                                     style=self.main_session.style,
                                     enable_suspend=self.main_session.enable_suspend,
                                 )._create_application()
                                 with reserved.prompt_application(selection):
                                     result = selection.run()
                             else:
-                                result = choice(message=prompt, options=fulloptions)
+                                result = choice(message=prompt, options=indexed_options)
                         finally:
                             self._select_app_session = None
                             self._flush_pending_window_title_quietly()
                     if result is not None:
-                        return result
+                        return fulloptions[result][0]
             except KeyboardInterrupt:
                 self.poutput("^C")
                 raise
