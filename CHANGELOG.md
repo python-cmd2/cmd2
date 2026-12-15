@@ -27,6 +27,9 @@
     - `Cmd.select()` now returns `None` when the selected entry's value is `None` in a terminal
       menu. Previously, the menu was displayed again each time that entry was selected. The numbered
       menu shown when there is no terminal already returned it.
+    - Punctuation inside quotes which are part of a larger token, such as the `;` in
+      `--sep=";"` or the `|` in `--pattern='a|b'`, no longer ends the command or starts a
+      redirection. Only a token that began with a quote was left alone before.
 - Enhancements
     - `enable_bottom_toolbar=True` now keeps the toolbar visible and refreshing during command
       execution. Command output appears above it. A line of output left unfinished when a command

@@ -104,6 +104,13 @@ def test_tokenize_default(default_parser, line, tokens) -> None:
         ("termbare& > /tmp/output", ["termbare", "&", ">", "/tmp/output"]),
         ("help|less", ["help", "|", "less"]),
         ("l|less", ["shell", "ls", "-al", "|", "less"]),
+        # Punctuation inside quotes which are embedded in a token is literal
+        ('command --sep=";" next', ["command", '--sep=";"', "next"]),
+        ("command --pattern='a|b' | less", ["command", "--pattern='a|b'", "|", "less"]),
+        ('command >"out;1.txt"', ["command", ">", '"out;1.txt"']),
+        ('command a"b&c"d>e', ["command", 'a"b&c"d', ">", "e"]),
+        # A quote without its closing quote in the same token does not hide punctuation
+        ("it's;fine", ["it's", ";", "fine"]),
     ],
 )
 def test_tokenize(parser, line, tokens) -> None:
@@ -418,6 +425,16 @@ def test_redirect_then_append(parser) -> None:
     assert statement.suffix == ""
     assert statement.redirector == ">"
     assert statement.redirect_to == "file.txt"
+
+
+def test_parse_embedded_quoted_punctuation(parser) -> None:
+    # An option value such as --sep=";" must not end the command or start a redirection
+    statement = parser.parse('export --sep=";" --filter="a|b" > "out.csv"')
+    assert statement.command == "export"
+    assert statement.args == '--sep=";" --filter="a|b"'
+    assert statement.terminator == ""
+    assert statement.redirector == ">"
+    assert statement.redirect_to == '"out.csv"'
 
 
 def test_redirect_to_quoted_string(parser) -> None:

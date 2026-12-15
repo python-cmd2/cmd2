@@ -711,42 +711,43 @@ class StatementParser:
                 punctuated_tokens.append(cur_initial_token)
                 continue
 
-            # Iterate over each character in this token
-            cur_index = 0
-            cur_char = cur_initial_token[cur_index]
-
-            # Keep track of the token we are building
+            # The token being built and the punctuation character of its run, if it is a punctuation run
             new_token = ""
+            cur_punc = ""
 
-            while True:
-                if cur_char not in punctuation:
-                    # Keep appending to new_token until we hit a punctuation char
-                    while cur_char not in punctuation:
-                        new_token += cur_char
-                        cur_index += 1
-                        if cur_index < len(cur_initial_token):
-                            cur_char = cur_initial_token[cur_index]
-                        else:
-                            break
+            # The quote character of the quoted section being scanned. shlex keeps quotes embedded in
+            # a token such as --sep=";", and punctuation inside them is literal.
+            cur_quote = ""
 
-                else:
-                    cur_punc = cur_char
+            for cur_index, cur_char in enumerate(cur_initial_token):
+                if cur_quote:
+                    new_token += cur_char
+                    if cur_char == cur_quote:
+                        cur_quote = ""
+                    continue
 
-                    # Keep appending to new_token until we hit something other than cur_punc
-                    while cur_char == cur_punc:
-                        new_token += cur_char
-                        cur_index += 1
-                        if cur_index < len(cur_initial_token):
-                            cur_char = cur_initial_token[cur_index]
-                        else:
-                            break
+                # A quote only opens a quoted section when this token also contains its closing quote. shlex
+                # splits a quoted section containing whitespace into separate tokens, leaving the quotes unpaired.
+                if cur_char in constants.QUOTES and cur_char in cur_initial_token[cur_index + 1 :]:
+                    if cur_punc:
+                        punctuated_tokens.append(new_token)
+                        new_token = ""
+                        cur_punc = ""
+                    cur_quote = cur_char
+                elif cur_char in punctuation:
+                    # Each run of the same punctuation character is a single token
+                    if cur_char != cur_punc:
+                        if new_token:
+                            punctuated_tokens.append(new_token)
+                            new_token = ""
+                        cur_punc = cur_char
+                elif cur_punc:
+                    punctuated_tokens.append(new_token)
+                    new_token = ""
+                    cur_punc = ""
 
-                # Save the new token
-                punctuated_tokens.append(new_token)
-                new_token = ""
+                new_token += cur_char
 
-                # Check if we've viewed all characters
-                if cur_index >= len(cur_initial_token):
-                    break
+            punctuated_tokens.append(new_token)
 
         return punctuated_tokens
