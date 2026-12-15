@@ -3,7 +3,8 @@
 import re
 import threading
 from array import array
-from collections.abc import Callable
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Sequence
 from functools import lru_cache, partial
 from itertools import accumulate
 
@@ -18,7 +19,14 @@ from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Window
 from prompt_toolkit.layout.containers import ConditionalContainer, WindowRenderInfo
-from prompt_toolkit.layout.controls import FormattedTextControl, UIContent
+from prompt_toolkit.layout.controls import (
+    BufferControl,
+    FormattedTextControl,
+    GetLinePrefixCallable,
+    SearchBufferControl,
+    UIContent,
+)
+from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.search import SearchDirection, SearchState, start_search
 from prompt_toolkit.utils import get_cwidth
@@ -42,6 +50,8 @@ _OTHER_ESCAPE_RE = re.compile(
 _RESETS = ("\x1b[0m", "\x1b[m")
 # How many lines keep their fragments. A screen shows far fewer.
 _PARSED_LINES = 1024
+# How many lines keep the rows they wrap onto.
+_MEASURED_LINES = 1024
 
 # What the terminal reports and what the mouse does, which come as keys and are prompt-toolkit's to handle.
 _NOT_TYPED = frozenset({Keys.CPRResponse, Keys.Vt100MouseEvent, Keys.WindowsMouseEvent, Keys.ScrollUp, Keys.ScrollDown})
@@ -88,6 +98,33 @@ def text_columns(columns: int) -> int:
     return max(1, columns - 1)
 
 
+def _row_starts(text: str, width: int) -> Sequence[int]:
+    """Return the column each row of a wrapped line starts at, as a window draws it.
+
+    A character which does not fit in what is left of a row goes to the next one. So a character two
+    columns wide leaves the last column of a row empty, and a line of them takes more rows than its
+    width divided by the window's, which is what prompt-toolkit takes a line's height for.
+
+    :param text: the line, with the space prompt-toolkit ends it with if it is a line of a buffer
+    :param width: how many columns the window has; one with none is measured as one with a column
+    """
+    width = max(1, width)
+    if text.isascii() and text.isprintable():
+        # Every character takes a column.
+        return range(0, max(1, len(text)), width)
+    # A window draws a control character as more than one character.
+    drawn = Char.display_mappings
+    starts = [0]
+    used = 0
+    for column, char in enumerate(text):
+        size = get_cwidth(drawn.get(char, char))
+        if used + size > width:
+            starts.append(column)
+            used = 0
+        used += size
+    return starts
+
+
 def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
     """Check rendered line heights, including wrapping and wide Unicode characters.
 
@@ -103,12 +140,11 @@ def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
         # Even one wide line needs a pager so its hidden columns remain
         # accessible through horizontal scrolling.
         return all(get_cwidth(line) <= columns for line in lines)
-    # Reuse prompt-toolkit's own wrapping arithmetic so this matches what a Pager
-    # would render, without building a control to ask on the UI thread.
-    content = UIContent(get_line=lambda number: [("", lines[number])], line_count=len(lines))
+    # Count the rows a terminal wraps each line onto, which are the ones a Pager draws it on, without
+    # building a control to ask on the UI thread.
     height = 0
-    for line in range(content.line_count):
-        height += content.get_height_for_line(line, columns, None)
+    for line in lines:
+        height += len(_row_starts(line, columns))
         if height > rows:
             return False
     return True
@@ -162,6 +198,75 @@ class _AnsiLexer(Lexer):
         return get_line
 
 
+class _WrappedContent(UIContent):
+    """What a window shows of a text, with each wrapped line as tall as the rows it is drawn on."""
+
+    def __init__(self, content: UIContent, control: "_WrappedControl") -> None:
+        """Take the place of the content a control made.
+
+        :param content: what the control made
+        :param control: the control, which measures the lines
+        """
+        super().__init__(
+            get_line=content.get_line,
+            line_count=content.line_count,
+            cursor_position=content.cursor_position,
+            menu_position=content.menu_position,
+            show_cursor=content.show_cursor,
+        )
+        self._control = control
+
+    def get_height_for_line(
+        self,
+        lineno: int,
+        width: int,
+        get_line_prefix: GetLinePrefixCallable | None,  # noqa: ARG002
+        slice_stop: int | None = None,
+    ) -> int:
+        """Return how many rows a line takes, or how many of them it takes to show a column of it.
+
+        A window asks for the second to scroll a line taller than it is no further than shows the
+        cursor. prompt-toolkit answers with the rows the text before the cursor takes. That text ends
+        on the row above when the cursor is on the first character of a row, which left a match found
+        there just under the window. So the row that character is on is counted. The place after
+        the end of a line is no character: there the text before it is what there is to show.
+
+        :param lineno: the line
+        :param width: how many columns the window has
+        :param get_line_prefix: not used, since a pager's window gives its lines no prefix
+        :param slice_stop: the column to show, or None for the whole line
+        """
+        starts = self._control.row_starts(lineno, width)
+        if slice_stop is None:
+            return len(starts)
+        if slice_stop >= len(self._control.buffer.document.lines[lineno]):
+            return max(1, bisect_left(starts, slice_stop))
+        return bisect_right(starts, slice_stop)
+
+
+class _WrappedControl(BufferControl):
+    """Draws a pager's text, and measures its wrapped lines by the rows they are drawn on."""
+
+    def __init__(self, buffer: Buffer, lexer: Lexer, search_buffer_control: SearchBufferControl) -> None:
+        """Draw a buffer as a TextArea's own control does.
+
+        :param buffer: the text
+        :param lexer: what styles it
+        :param search_buffer_control: where what to search for is typed
+        """
+        super().__init__(buffer=buffer, lexer=lexer, search_buffer_control=search_buffer_control, preview_search=True)
+        self.row_starts = lru_cache(maxsize=_MEASURED_LINES)(self._measure)
+
+    def _measure(self, number: int, width: int) -> Sequence[int]:
+        """Return the column each row of a line starts at in a window of a width."""
+        # The space is the one prompt-toolkit ends each line of a buffer with, as a place for the cursor after it.
+        return _row_starts(self.buffer.document.lines[number] + " ", width)
+
+    def create_content(self, width: int, height: int, preview_search: bool = False) -> UIContent:
+        """Return what to show, as BufferControl makes it but for the heights of its lines."""
+        return _WrappedContent(super().create_content(width, height, preview_search), self)
+
+
 class Pager:
     """Scrollable, searchable output; the host supplies the persistent toolbar."""
 
@@ -172,15 +277,19 @@ class Pager:
         self.chop = chop
         styled, plain = _styled_and_plain(text)
         self.search = SearchToolbar()
+        lexer = _AnsiLexer(styled)
         self.text = TextArea(
             text=plain,
-            lexer=_AnsiLexer(styled),
+            lexer=lexer,
             read_only=True,
             wrap_lines=not chop,
             search_field=self.search,
             # A text which is submitted is emptied, as a prompt's is, unless whatever takes it says to keep it.
             accept_handler=lambda _buffer: True,
         )
+        # A TextArea makes its own control, which takes a wrapped line for as tall as prompt-toolkit does.
+        self._control = _WrappedControl(self.text.buffer, lexer, self.search.control)
+        self.text.control = self.text.window.content = self._control
         self.text.window.always_hide_cursor = to_filter(True)
         # The frame after which a key which scrolls last set the window's offsets, and where it put the cursor.
         self._placed: tuple[WindowRenderInfo, int] | None = None
@@ -323,7 +432,7 @@ class Pager:
         ):
             return buffer.cursor_position
         document = buffer.document
-        origin_line = document.translate_index_to_position(self._origin)[0]
+        origin_line, origin_column = document.translate_index_to_position(self._origin)
         first = last = self.text.window.vertical_scroll
         if origin_line < first:
             # The end of the line above the window, so that a match which begins the first line shown is not passed.
@@ -336,7 +445,43 @@ class Pager:
             last = number
         if origin_line > last:
             return document.translate_row_col_to_index(last, len(document.lines[last]))
-        return self._origin
+        # The line is shown, which is not to say that all of it is.
+        edge = self._edge_passed(info, origin_line, origin_column)
+        if edge is None:
+            return self._origin
+        # The column before, so that a match which begins at the edge is not passed.
+        return document.translate_row_col_to_index(origin_line, edge) - 1
+
+    def _edge_passed(self, info: WindowRenderInfo, number: int, column: int) -> int | None:
+        """Return the edge of what is shown of a line which a column of it is beyond, or None if the column is shown.
+
+        Chopped lines are scrolled sideways, and a line taller than the window is shown a window of rows at
+        a time. Either way some of a line is shown without the rest.
+
+        :param info: the last frame drawn
+        :param number: a line the window shows
+        :param column: a column of that line
+        :return: the first column shown, if the column is before it; the one after the last column shown, if
+                 the column is that one or after it
+        """
+        window = self.text.window
+        if self.chop:
+            line = self.text.document.lines[number]
+            left = window.horizontal_scroll
+            right = left + info.window_width
+            offset = get_cwidth(line[:column])
+            if left <= offset < right:
+                return None
+            return self._column_at_width(line, left if offset < left else right)
+        starts = self._control.row_starts(number, info.window_width)
+        row = bisect_right(starts, column) - 1
+        # Only the first line shown can have rows above the window, and only a line taller than it has.
+        top = window.vertical_scroll_2 if number == window.vertical_scroll else 0
+        if row < top:
+            return starts[top]
+        if row >= top + info.window_height:
+            return starts[top + info.window_height]
+        return None
 
     @staticmethod
     def _column_at_width(line: str, width: int) -> int:
@@ -392,7 +537,7 @@ class Pager:
             # The window shows a line which fits in it from its first row. So the cursor counts the
             # rows of the first line which have been scrolled over, and the next line comes to the
             # top of the window when they all have been.
-            row = get_cwidth(document.current_line_before_cursor) // info.window_width
+            row = bisect_right(self._control.row_starts(line, info.window_width), document.cursor_position_col) - 1
         row = min(row, last_row(line))
 
         target = row + rows
@@ -428,7 +573,7 @@ class Pager:
         if self.chop:
             self._show_chopped(buffer, info, line, window.horizontal_scroll)
             return
-        column = self._column_at_width(document.lines[line], target * info.window_width)
+        column = self._control.row_starts(line, info.window_width)[target]
         if is_tall(line):
             # The window shows a row of such a line first only if some of the text before
             # the cursor is on that row.

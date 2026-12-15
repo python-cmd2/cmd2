@@ -110,9 +110,10 @@ the `!` shortcut like so:
 
 !!! warning
 
-    Once you are in an external terminal pager, that program temporarily has control of your terminal,
-    **NOT** `cmd2`. Typically you can use either the arrow keys or `<PageUp>`/`<PageDown>` keys to
-    scroll around or type `q` to quit the pager and return control to your `cmd2` application.
+    Once you are in an external terminal pager, that program temporarily has control of your
+    terminal, **NOT** `cmd2`. Typically you can use either the arrow keys or `<PageUp>`/`<PageDown>`
+    keys to scroll around or type `q` to quit the pager and return control to your `cmd2`
+    application.
 
 ## Exit codes
 

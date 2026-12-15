@@ -2056,7 +2056,8 @@ class Cmd:
         command instead; external pagers temporarily hide the toolbar. Where no toolbar is
         running, such as outside the command loop, the external pager is used regardless. That
         includes the rest of a command whose toolbar stopped after an error: if that happens while
-        the built-in pager is open, the output is paged again with the external pager.
+        the built-in pager is open, the output is paged again with the external pager, as it was
+        rendered for the built-in one.
 
         The built-in pager keeps the last column of each row free, so output is rendered for one
         column less than its window has. A ``width`` in ``rich_print_kwargs`` narrower than that
@@ -2132,30 +2133,19 @@ class Cmd:
                 )
             output = capture.get()
 
-            if builtin_pager is not None:
-                if not builtin_pager.page(output, chop=chop):
-                    # The toolbar stopped after an error while its pager was open, and the pager with it. The command
-                    # carries on without a toolbar, so page the output again the way that is done where none is running.
-                    self.ppaged(
-                        *objects,
-                        sep=sep,
-                        end=end,
-                        style=style,
-                        chop=chop,
-                        soft_wrap=soft_wrap,
-                        justify=justify,
-                        emoji=emoji,
-                        markup=markup,
-                        highlight=highlight,
-                        rich_print_kwargs=rich_print_kwargs,
-                    )
+            if builtin_pager is not None and builtin_pager.page(output, chop=chop):
                 return
+            # Either no toolbar is running, or it stopped after an error while its pager was open, and the pager
+            # with it. That command carries on without a toolbar, so its output is paged the way that is done where
+            # none is running. It is not rendered again for that: what it was rendered from may not give it twice.
 
             if console.legacy_windows:
                 # A legacy Windows console prints ANSI style sequences as text when an external pager writes them.
                 output = su.strip_style(output)
-            if sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"} and not output.isascii():
-                # Windows more can silently drop Unicode text while returning exit code 0.
+            windows_more = sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"}
+            if (windows_more and not output.isascii()) or pager in self._unrunnable_pagers:
+                # Windows more can silently drop Unicode text while returning exit code 0. A pager which could not
+                # be run is only got this far with by the built-in pager giving way, and is not tried again.
                 try:
                     self.stdout.write(output)
                 except UnicodeEncodeError:

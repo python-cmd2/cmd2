@@ -167,10 +167,39 @@ def test_pager_parses_only_the_lines_it_is_asked_for(monkeypatch) -> None:
 def test_output_fits_measures_only_text_short_enough_to_fit(monkeypatch, chop) -> None:
     """Text with more lines than rows cannot fit, however narrow, so none of it is measured."""
     monkeypatch.setattr(pager_module, "get_cwidth", mock.Mock(side_effect=AssertionError("measured")))
-    monkeypatch.setattr(pager_module, "UIContent", mock.Mock(side_effect=AssertionError("measured")))
+    monkeypatch.setattr(pager_module, "_row_starts", mock.Mock(side_effect=AssertionError("measured")))
 
     assert not output_fits("\x1b[31mrow\x1b[0m\n" * 24, 80, 23, chop=chop)
     assert not output_fits("", 80, 0, chop=chop)
+
+
+def test_output_fits_counts_the_rows_wide_characters_wrap_onto() -> None:
+    """A character two columns wide which does not fit at the end of a row goes to the next one."""
+    # Seventy-nine of them are 158 columns, which is twice 79. A row of 79 columns has room for 39 of them, though.
+    text = "\u754c" * 79 + "\n"
+    assert not output_fits(text, 79, 2, chop=False)
+    assert output_fits(text, 79, 3, chop=False)
+    assert output_fits(text, 80, 2, chop=False)
+    # One which would begin in the last column leaves it empty.
+    assert not output_fits("x" + "\u754c" * 2 + "\n", 4, 1, chop=False)
+    assert output_fits("x" + "\u754c" * 2 + "\n", 5, 1, chop=False)
+
+
+@pytest.mark.parametrize(
+    ("text", "width", "starts"),
+    [
+        pytest.param("", 5, [0], id="nothing"),
+        pytest.param("abcde", 5, [0], id="as wide as the window"),
+        pytest.param("abcdef", 5, [0, 5], id="a column wider"),
+        pytest.param("a\u754c\u754c\u754c", 5, [0, 3], id="a wide character which would begin in the last column"),
+        pytest.param("e\u0301" * 6, 5, [0, 10], id="combining characters take no column"),
+        pytest.param("a\tb\x00c", 3, [0, 2, 4], id="control characters are drawn as two characters"),
+        pytest.param("abc", 0, [0, 1, 2], id="a window with no columns"),
+    ],
+)
+def test_row_starts(text, width, starts) -> None:
+    """A line wraps where the next character does not fit in what is left of the row."""
+    assert list(pager_module._row_starts(text, width)) == starts
 
 
 def test_output_fits_counts_a_row_for_each_line_the_pager_shows_on_one() -> None:
@@ -277,6 +306,13 @@ class PagerKeys:
             )
             self.updated.notify_all()
 
+    def shown(self) -> list[str]:
+        """Return the rows of the pager's window as the last frame drew them, without the space after their text."""
+        renderer = self.app.main_session.app.renderer
+        screen, columns = renderer._last_screen, renderer._last_size.columns
+        height = self.pager.text.window.render_info.window_height
+        return ["".join(screen.data_buffer[row][column].char for column in range(columns)).rstrip() for row in range(height)]
+
     def press(self, keys, row=None, column=0, *, top=None) -> None:
         """Send keys and wait for a drawn frame that shows the expected position.
 
@@ -321,6 +357,10 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
         try:
             assert entered.wait(5)
             script(PagerKeys(app, pipe, created[0]))
+        except BaseException:
+            # A search which was still being typed would take the key which closes the pager as more to look for.
+            send_keys(app, pipe, "\x03")
+            raise
         finally:
             send_keys(app, pipe, "q")
 
@@ -784,6 +824,169 @@ def test_pager_scrolls_inside_a_tall_line_after_a_jump_to_its_end(toolbar_app) -
         keys.press("b", top=(0, last - (height - 1)))
 
     drive_pager(app, pipe, "z" * (columns * (rows - 1)), chop=False, script=script)
+
+
+def test_pager_scrolls_a_tall_line_of_wide_characters_by_the_rows_it_is_drawn_on(toolbar_app) -> None:
+    """A character two columns wide does not fit in the last column of a row, which is then left empty.
+
+    So a line of them takes more rows than its width divided by the window's, and each row starts
+    further back in the line than that many columns.
+    """
+    app, pipe, _ = toolbar_app
+    columns, to_a_row = 79, 39
+    app.main_session.output.size = Size(rows=24, columns=columns)
+    # Every character is another one, so a row says which row of the line it is.
+    chars = [chr(0x4E00 + index) for index in range(2000)]
+    rows = 52
+    assert divmod(len(chars), to_a_row) == (rows - 1, 11)
+
+    def row(number: int) -> str:
+        return "".join(chars[number * to_a_row : (number + 1) * to_a_row])
+
+    def script(keys) -> None:
+        info = keys.pager.text.window.render_info
+        height = info.window_height
+        assert info.window_width == columns
+        assert info.get_height_for_line(0) == rows
+        last = rows - height
+        assert keys.shown()[0] == row(0)
+        keys.press("j", top=(0, 1))
+        assert keys.shown()[0] == row(1)
+        keys.press(" ", top=(0, height))
+        assert keys.shown() == [row(number) for number in range(height, 2 * height)]
+        # The end of the line is its last row, which was past the last one that could be shown.
+        keys.press("G", top=(0, last))
+        assert keys.shown()[-1] == row(rows - 1) + "END"
+        keys.press("k", top=(0, last - 1))
+        assert keys.shown()[-1] == row(rows - 2)
+        keys.press("g", top=0)
+        keys.press(" ", top=(0, height - 1))
+        # A page which would pass the end of the line shows the end of it.
+        keys.press(" ", top=(0, last))
+        assert keys.shown() == [*(row(number) for number in range(last, rows - 1)), row(rows - 1) + "END"]
+        keys.press("b", top=(0, last - (height - 1)))
+        assert keys.shown()[0] == row(last - (height - 1))
+
+    drive_pager(app, pipe, "".join(chars) + "END", chop=False, script=script)
+
+
+def test_pager_shows_whole_lines_of_wide_characters_after_a_jump_to_the_end(toolbar_app) -> None:
+    """Lines which take a row more than their width divided by the window's are shown whole, down to the last."""
+    app, pipe, _ = toolbar_app
+    columns, to_a_row = 79, 39
+    app.main_session.output.size = Size(rows=24, columns=columns)
+    # Three rows of 39 characters and one more character. By their width, 236 columns, they would take three rows.
+    lines = [chr(0x4E00 + index) * (3 * to_a_row + 1) for index in range(30)]
+
+    def script(keys) -> None:
+        info = keys.pager.text.window.render_info
+        assert {info.get_height_for_line(number) for number in range(len(lines))} == {4}
+        shown = info.window_height // 4
+        top = len(lines) - shown
+        keys.press("G", row=29, top=top)
+        rows = keys.shown()
+        assert rows[: 4 * shown] == [row for line in lines[top:] for row in (*[line[:to_a_row]] * 3, line[0])]
+        # One row up is the last row of the line above, which brings that line into the window.
+        keys.press("k", top=top - 1)
+        assert keys.shown()[:4] == [*[lines[top - 1][:to_a_row]] * 3, lines[top - 1][0]]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_pager_shows_a_match_which_begins_a_row_of_a_tall_line(toolbar_app, backwards) -> None:
+    """A match is shown wherever it is in a line taller than the window, while it is typed and once it is accepted."""
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    line = "x" * (30 * columns) + "needle" + "y" * (25 * columns)
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        if backwards:
+            # From the end of the line, the match is above the window, and its row becomes the first one shown.
+            keys.press("G")
+            keys.press("?needl", top=(0, 30))
+            assert keys.shown()[0].startswith("needle")
+            keys.press("e\n", row=0, top=(0, 30))
+            assert keys.shown()[0].startswith("needle")
+        else:
+            # The window scrolls no further than shows the row the match begins.
+            keys.press("/needl", top=(0, 31 - height))
+            assert keys.shown()[-1].startswith("needle")
+            keys.press("e\n", row=0, top=(0, 31 - height))
+            assert keys.shown()[-1].startswith("needle")
+
+    drive_pager(app, pipe, line, chop=False, script=script)
+
+
+def test_pager_next_match_is_past_the_columns_shown_once_the_last_one_is_scrolled_out_sideways(toolbar_app) -> None:
+    """A match on a line which is shown still is not itself shown once the line is scrolled sideways past it."""
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    found = [0, 10, 1000, 2000]
+    line = "".join(
+        "needle" if column in found else "." for column in range(2200) if not any(0 < column - at < 6 for at in found)
+    )
+    assert [column for column in range(len(line)) if line.startswith("needle", column)] == found
+    lines = [line, *("filler" for _ in range(60))]
+
+    def script(keys) -> None:
+        buffer = keys.pager.text.buffer
+        window = keys.pager.text.window
+        keys.press("/needle\n", row=0)
+        assert buffer.cursor_position == found[0]
+        # Scrolled out to the left, the match is not shown. The next one is the first from the column the window
+        # starts at, which is not the one after it, further back than the window is.
+        keys.press("\x1b[C", column=columns // 2)
+        keys.press("\x1b[C", column=columns)
+        keys.press("n", row=0, column=None)
+        assert buffer.cursor_position == found[2]
+        # Scrolled out to the right, it is the next one itself: the first past the column the window ends at.
+        for _ in range(3):
+            keys.press("\x1b[D", column=None)
+        assert window.horizontal_scroll + columns <= found[2]
+        keys.press("n", row=0, column=None)
+        assert buffer.cursor_position == found[2]
+        # While it is shown, the next one is counted from it, wherever scrolling sideways has put the cursor.
+        keys.press("\x1b[C", column=None)
+        assert window.horizontal_scroll <= found[2] < window.horizontal_scroll + columns
+        assert buffer.cursor_position < found[2]
+        keys.press("n", row=0, column=None)
+        assert buffer.cursor_position == found[3]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+def test_pager_next_match_is_past_the_rows_shown_of_a_tall_line(toolbar_app) -> None:
+    """A line taller than the window is the only one shown, and no more of it than the window has rows."""
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # Matches on the first row of the line, on its second, and on its hundredth.
+    line = "needle".ljust(columns, ".") + "needle".ljust(98 * columns, ".") + "needle".ljust(40 * columns, ".")
+    found = [0, columns, 99 * columns]
+    assert [column for column in range(len(line)) if line.startswith("needle", column)] == found
+
+    def script(keys) -> None:
+        buffer = keys.pager.text.buffer
+        height = keys.pager.text.window.render_info.window_height
+        keys.press("/needle\n", row=0, top=(0, 0))
+        assert buffer.cursor_position == found[0]
+        keys.press(" ", top=(0, height - 1))
+        keys.press(" ", top=(0, 2 * (height - 1)))
+        # Neither of the first two is shown now, and the next match is the first one from the row at the top.
+        keys.press("n", row=0, top=(0, 100 - height))
+        assert buffer.cursor_position == found[2]
+        assert keys.shown()[-1].startswith("needle")
+        # Scrolled back from there, it is the next match again: the first one past the last row shown.
+        keys.press("b", top=(0, 100 - height - (height - 1)))
+        keys.press("n", row=0, top=(0, 100 - height))
+        assert buffer.cursor_position == found[2]
+        # While its row is shown, the one before it is counted from it.
+        keys.press("k", top=(0, 100 - height - 1))
+        keys.press("N", row=0, top=(0, 1))
+        assert buffer.cursor_position == found[1]
+
+    drive_pager(app, pipe, line, chop=False, script=script)
 
 
 def test_pager_horizontal_scrolling_is_not_held_back_by_a_short_line(toolbar_app) -> None:

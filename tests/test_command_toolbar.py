@@ -1,8 +1,10 @@
 """Command toolbar lifecycle and terminal integration tests."""
 
+import gc
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from types import SimpleNamespace
@@ -25,6 +27,7 @@ from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
 
 from .conftest import RecordingOutput, Terminal
+from .test_cmd2 import RendersOnce
 from .test_pager import send_keys
 
 
@@ -433,6 +436,59 @@ def test_command_toolbar_tells_the_proxy_how_many_rows_it_takes(toolbar_app) -> 
     with app._command_toolbar_context():
         assert app._command_toolbar._toolbar_rows() == 2
         assert app._command_toolbar._proxy._toolbar_rows() == 2
+
+
+@pytest.mark.parametrize(
+    ("toolbar_text", "drawn_rows", "room"),
+    [
+        pytest.param("one\ntwo", 2, 22, id="drawn by the main prompt"),
+        pytest.param("one", None, 23, id="never drawn"),
+    ],
+)
+def test_builtin_pager_leaves_room_for_a_toolbar_which_is_not_drawn_yet(toolbar_text, drawn_rows, room) -> None:
+    """Output is paged if the toolbar would push its first rows off the screen once it is drawn.
+
+    prompt-toolkit leaves the toolbar out until the terminal has reported where its cursor is, and a
+    command can page its output before that. The toolbar measures no rows then. It is about to take
+    the rows it took when it was last drawn, or a row at least if it never was, and what is written
+    above it scrolls up by as many.
+    """
+    app = Cmd(allow_cli_args=False)
+    output = Terminal()
+    app.stdout = output
+
+    with create_pipe_input() as pipe:
+        app.main_session = PromptSession(
+            input=pipe,
+            output=CprOutput(output),
+            bottom_toolbar=toolbar_text,
+            refresh_interval=0.01,
+        )
+        ui = app.main_session.app
+        if drawn_rows is not None:
+            # What the main prompt leaves behind after drawing the toolbar.
+            window = app.main_session.layout.container.children[-1].content
+            window.render_info = SimpleNamespace(window_height=drawn_rows)
+        paged = []
+
+        def close(_) -> None:
+            if ui.full_screen:
+                paged.append(True)
+                send_keys(app, pipe, "q")
+
+        ui.after_render += close
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            assert not ui.renderer.height_is_known
+            assert toolbar.toolbar.preferred_height(80, 24).preferred == 0
+            # The terminal has 24 rows.
+            assert toolbar.page("fits\n" * room, chop=False) is True
+            assert not paged
+            assert toolbar.page("line\n" * (room + 1), chop=False) is True
+            assert paged
+
+    # What fits is written to the terminal, once it has had long enough to say where its cursor is.
+    assert output.getvalue().count("fits") == room
 
 
 class LegacyConsoleOutput(CursorOutput):
@@ -1462,6 +1518,45 @@ def test_builtin_pager_output_survives_a_toolbar_which_fails_while_paging(toolba
     assert app.main_session.app.layout is prompt_layout
 
 
+@pytest.mark.parametrize("runnable", [True, False], ids=["an external pager", "no external pager"])
+def test_builtin_pager_output_is_not_rendered_again_when_the_toolbar_fails_while_paging(
+    toolbar_app, monkeypatch, capsys, runnable
+) -> None:
+    """What the built-in pager was showing goes on as it was rendered, since rendering it again can give something else.
+
+    It goes to the external pager, or to the terminal if that pager is known not to run.
+    """
+    app, _, terminal = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    if not runnable:
+        app._unrunnable_pagers.add(app.pager)
+
+    def toolbar_text():
+        if app.main_session.app.full_screen:
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    rows = [f"row {i:03d}" for i in range(100)]
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        external.return_value.returncode = 0
+        app.ppaged(RendersOnce(*rows))
+        assert not app._command_toolbar.is_active
+
+    if runnable:
+        external.assert_called_once()
+        (paged,) = external.return_value.communicate.call_args.args
+        assert paged.decode().splitlines() == rows
+    else:
+        external.assert_not_called()
+        written = terminal.getvalue()
+        assert written[written.index("row 000") :].splitlines()[: len(rows)] == rows
+    err = capsys.readouterr().err
+    assert err.count("Bottom toolbar stopped after an error") == 1
+
+
 def test_builtin_pager_output_survives_a_toolbar_which_failed_before_paging(toolbar_app, monkeypatch, capsys) -> None:
     """A toolbar which stops while the output is being made ready is not there to page it.
 
@@ -1591,6 +1686,39 @@ def test_builtin_pager_says_whether_the_text_was_shown(toolbar_app) -> None:
     with app._command_toolbar_context():
         assert app._command_toolbar.page("short", chop=False) is True
         assert app._command_toolbar.page("line\n" * 100, chop=False) is True
+
+
+def test_builtin_pager_text_is_let_go_of_when_it_closes(toolbar_app) -> None:
+    """A pager's text takes as much memory as the output, and is not kept after the pager closes.
+
+    prompt-toolkit keeps the key bindings it merged for each of the last windows to have had the
+    focus. Those of a pager's window lead to the pager, its text, and the styles of each line.
+    """
+    app, pipe, _ = toolbar_app
+    made = []
+
+    class Tracked(command_toolbar.Pager):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            made.extend(weakref.ref(part) for part in (self, self.text.buffer, self.text.lexer))
+
+    def close(ui) -> None:
+        if ui.full_screen:
+            send_keys(app, pipe, "q")
+
+    app.main_session.app.after_render += close
+    with mock.patch("cmd2.command_toolbar.Pager", Tracked):
+        for number in range(3):
+            with app._command_toolbar_context():
+                assert app._command_toolbar.page(f"output {number}\n" * 100, chop=False) is True
+    # The binding for the last key pressed is kept until the application runs again, which is for the next command.
+    with app._command_toolbar_context():
+        pass
+    del Tracked
+    gc.collect()
+
+    assert len(made) == 9
+    assert [ref() for ref in made] == [None] * 9
 
 
 class WindowsSys:

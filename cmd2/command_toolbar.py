@@ -17,6 +17,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import TYPE_CHECKING, Any, TextIO, TypeVar, cast
 
 from prompt_toolkit.application import Application, create_app_session, run_in_terminal
+from prompt_toolkit.cache import SimpleCache
 from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.filters import Condition, to_filter
 from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
@@ -670,9 +671,19 @@ class CommandToolbar:
     def _page(self, text: str, *, chop: bool) -> None:
         """Write the text if it fits on the screen, and show it in a pager until that is closed if not."""
         size = self.app.output.get_size()
+
+        def measure_toolbar() -> int:
+            if not self.app.renderer.height_is_known:
+                # prompt-toolkit leaves the toolbar out until the terminal has reported where its cursor is,
+                # and it measures no rows until then. It is about to take the rows it took when it was last
+                # drawn, and whatever is written above it now scrolls up by as many. One which has not been
+                # drawn yet takes a row at least, which is what the stdout proxy leaves for it too.
+                return max(1, self._toolbar_rows())
+            return self.toolbar.preferred_height(size.columns, size.rows).preferred
+
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.
-        toolbar_height = self._call_in_ui(lambda: self.toolbar.preferred_height(size.columns, size.rows).preferred)
+        toolbar_height = self._call_in_ui(measure_toolbar)
         if output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
             # The pager draws styles without writing their escape sequences, which a legacy console shows
             # as text. This is not drawn by the pager.
@@ -716,6 +727,7 @@ class CommandToolbar:
                 own_screen.close()
             self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
             self.app.renderer.full_screen = self.app.full_screen
+            self._forget_merged_bindings()
             self.app.renderer.request_absolute_cursor_position()
             self.app.invalidate()
 
@@ -739,6 +751,23 @@ class CommandToolbar:
                 own_screen.close()
                 self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
                 self.app.renderer.full_screen = self.app.full_screen
+                self._forget_merged_bindings()
+
+    def _forget_merged_bindings(self) -> None:
+        """Have prompt-toolkit let go of the key bindings it has merged, once a pager's are among them.
+
+        It keeps the bindings it merges for each of the last few windows to have had the focus, with the
+        window and every control of its layout. A pager's bindings, window and controls lead to its text
+        and to the styles of each line of it, which take as much memory as the output paged. They would be
+        kept until as many other windows had been focused, which here is as many more pagers.
+
+        prompt-toolkit has no public way to drop them, so this reaches for the cache itself, and leaves it
+        alone if it is not where it is expected. The bindings of the other layouts are merged again when
+        a key is next pressed.
+        """
+        cache = getattr(getattr(self.app.key_processor, "_bindings", None), "_cache", None)
+        if isinstance(cache, SimpleCache):
+            cache.clear()
 
     @contextlib.contextmanager
     def suspend(self) -> Generator[None]:
