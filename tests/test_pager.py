@@ -1,15 +1,17 @@
 """Tests for the built-in pager view."""
 
+import gc
 import random
 import threading
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 from prompt_toolkit.application.current import set_app
-from prompt_toolkit.data_structures import Size
+from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.formatted_text import ANSI, fragment_list_to_text, to_formatted_text
 from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.input.typeahead import get_typeahead
@@ -17,11 +19,12 @@ from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.key_binding.bindings.page_navigation import load_page_navigation_bindings
 from prompt_toolkit.key_binding.defaults import load_key_bindings
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.utils import explode_text_fragments
 from rich.console import Console
 
 from cmd2 import pager as pager_module
-from cmd2.pager import Pager, output_fits, text_columns
+from cmd2.pager import Pager, _ChoppedContent, output_fits, text_columns
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -330,6 +333,27 @@ def send_keys(app, pipe, text) -> None:
     pipe.send_text(text)
 
 
+def wait_while_running(wait, seconds: float = 5) -> bool:
+    """Wait for what another thread of this process does, for as long as the process has run for some seconds.
+
+    A machine can stop a process for seconds at a time, as a busy CI runner does, and every thread of it
+    with it. Counted by the clock, a wait is then over with the thing it was for not yet done, though
+    that takes no time at all once the process goes on. So the time is counted in short waits, and a
+    stop costs no more than one of them.
+
+    :param wait: an Event's wait(), or any other which takes how long to wait and returns whether to stop waiting
+    :param seconds: how long to wait
+    :return: what the last wait returned
+    """
+    waited = 0.0
+    while waited < seconds:
+        started = time.monotonic()
+        if wait(0.1):
+            return True
+        waited += min(0.1, time.monotonic() - started)
+    return False
+
+
 class PagerKeys:
     """Send keys to the built-in pager and wait for the frame that reflects them."""
 
@@ -383,18 +407,23 @@ class PagerKeys:
         with self.updated:
             handled = self.presses
         send_keys(self.app, self.pipe, keys)
-        deadline = time.monotonic() + 5
         index = 0
+
+        def drawn(seconds: float) -> bool:
+            """Read the frames drawn since the last one read, and wait for another if none of them is the one."""
+            nonlocal index
+            while index < len(self.states):
+                presses, *position = self.states[index]
+                index += 1
+                if presses > handled and all(want in (None, saw) for want, saw in zip(wanted, position, strict=True)):
+                    return True
+            self.updated.wait(seconds)
+            return False
+
         with self.updated:
-            while True:
-                while index < len(self.states):
-                    presses, *position = self.states[index]
-                    index += 1
-                    if presses > handled and all(want in (None, saw) for want, saw in zip(wanted, position, strict=True)):
-                        return
-                remaining = deadline - time.monotonic()
-                notified = remaining > 0 and self.updated.wait(remaining)
-                assert notified, f"pager ignored {keys!r}: wanted {wanted}, saw {self.states[-3:]}"
+            # The frames are read once more after the last wait, which a frame can end as well as the time can.
+            found = wait_while_running(drawn) or drawn(0)
+            assert found, f"pager ignored {keys!r}: wanted {wanted}, saw {self.states[-3:]}"
 
 
 def drive_pager(app, pipe, text, *, chop, script) -> None:
@@ -413,7 +442,7 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
 
     def interact():
         try:
-            assert entered.wait(5)
+            assert wait_while_running(entered.wait)
             script(PagerKeys(app, pipe, created[0]))
         except BaseException:
             # A search which was still being typed would take the key which closes the pager as more to look for.
@@ -1300,7 +1329,8 @@ def test_pager_gives_a_window_no_more_of_a_chopped_line_than_it_shows(toolbar_ap
         keys.press("\x1b[C", top=0, column=width + half)
         assert shown() == [numbered[width + half :][:width].rstrip(), wide * (width // 2), "", row_of_accents]
         # The accent of the last letter left of the window is not one of the characters which take up its columns.
-        assert given() == [numbered[width + half :][:width], wide * (width // 2), "", "\u0301" + row_of_accents]
+        # A line which ends left of the window is given as a space, for a click on its row to be on.
+        assert given() == [numbered[width + half :][:width], wide * (width // 2), " ", "\u0301" + row_of_accents]
 
         # A match near the end of the first line is shown by scrolling no further than puts it at the edge of
         # the window. A wide character of the second line is half past that edge, which leaves a column empty.
@@ -1459,6 +1489,113 @@ def test_pager_scrolling_past_the_end_keeps_chopped_lines_where_they_are_scrolle
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_goes_to_the_only_match_from_the_edge_of_the_window_it_is_just_past(toolbar_app, chop) -> None:
+    """A search which reaches the end of the text goes on from its start, and can find a match where it started from.
+
+    The cursor is then where it was put to look from, which was taken for nothing having been found.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(300)]
+    lines[150] = "needle"
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        keys.press("/needle\n", row=150, top=150 - height + 1)
+        # The match is on the first row under the window, and a search back starts where it begins.
+        keys.press("k", top=150 - height)
+        keys.press("N", row=150, top=150 - height + 1)
+        # Forwards, with the match on the row above the window, the search goes around to it.
+        keys.press("j", top=150 - height + 2)
+        for rows in range(3, height + 2):
+            keys.press("j", top=150 - height + rows)
+        keys.press("n", row=150, top=150)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+@pytest.mark.parametrize("key", ["n", "N"])
+def test_pager_goes_nowhere_for_the_next_match_of_what_is_not_in_the_text(toolbar_app, key) -> None:
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(100)]
+
+    def script(keys) -> None:
+        keys.press(" ", row=21, top=21)
+        keys.press("/nothing\n", row=21, top=21)
+        keys.press(key, row=21, top=21)
+        keys.press("j", row=22, top=22)
+        keys.press(key, row=22, top=22)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_goes_from_match_to_match_by_the_ones_which_are_marked(toolbar_app, chop) -> None:
+    """A text can be found again one character on from where it was found, inside the match which is marked.
+
+    The next match was looked for that way and the one before was not, so the way back was not the way there.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(100)]
+    lines[0], lines[3], lines[5] = "aaab", "aaaaa", "xaa"
+    found = [(0, 0), (3, 0), (3, 2), (5, 1)]
+
+    def script(keys) -> None:
+        def at() -> tuple[int, int]:
+            document = keys.pager.text.buffer.document
+            return document.cursor_position_row, document.cursor_position_col
+
+        keys.press("/aa\n", row=0, top=0)
+        assert at() == found[0]
+        # There and around to the first one again, and all the way back.
+        for row, column in [*found[1:], found[0]]:
+            keys.press("n", row=row, top=0)
+            assert at() == (row, column)
+        for row, column in reversed(found):
+            keys.press("N", row=row, top=0)
+            assert at() == (row, column)
+        # Nothing else is found from the only match there is.
+        keys.press("/xaa\n", row=5, top=0)
+        for key in "nN":
+            keys.press(key, row=5, top=0)
+            assert at() == (5, 0)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+def test_pager_search_from_a_row_of_a_tall_line_finds_what_begins_that_row(toolbar_app) -> None:
+    """A key which scrolls puts the cursor where the first row shown begins, which is where a search then starts."""
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+
+    def row(text: str = "") -> str:
+        return text + "-" * (columns - len(text))
+
+    tall = [row() for _ in range(30)]
+    tall[1] = tall[10] = row("needle")
+    lines = ["".join(tall)[:-1]] + ["below"] * 30
+
+    def script(keys) -> None:
+        document = lambda: keys.pager.text.buffer.document  # noqa: E731
+        keys.press("j", row=0, top=(0, 1))
+        assert document().cursor_position_col == columns
+        keys.press("/needle\n", row=0, top=(0, 1))
+        assert document().cursor_position_col == columns
+        keys.press("n", row=0, top=(0, 1))
+        assert document().cursor_position_col == 10 * columns
+        # The same on the last row which the window starts on, and back up from there.
+        keys.press("G", row=30)
+        keys.press("g", row=0, top=(0, 0))
+        for rows in range(1, 9):
+            keys.press("j", top=(0, rows))
+        assert document().cursor_position_col == 8 * columns
+        keys.press("j", top=(1, 0))
+        keys.press("k", top=(0, 8))
+        assert document().cursor_position_col == 8 * columns
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
 def test_pager_looks_for_the_match_before_from_the_side_of_the_window_which_the_last_one_left_by(toolbar_app) -> None:
     """A search back finds what ends where it starts from, so it starts from the edge, and not from one place before it."""
     app, pipe, _ = toolbar_app
@@ -1553,6 +1690,55 @@ def test_pager_measures_a_control_character_of_a_chopped_line_as_it_is_drawn(too
         # An odd column is the second one of a control character, which is then not drawn.
         keys.press("/R\n", row=0, top=0, column=103 - width)
         assert keys.shown()[0] == " " + "^@" * ((width - 4) // 2) + "TAR"
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+def test_pager_frame_of_chopped_lines_is_freed_when_the_next_one_is_drawn() -> None:
+    """What a window shows of chopped lines is made anew for every frame, and holds the lines it was made from.
+
+    One which refers to itself is kept until the garbage collector next looks for such, which is many frames
+    of a text with a long line in it, each with that line's characters and their styles.
+    """
+    pager = Pager("x" * 200 + "\ny", chop=True)
+    whole = UIContent(get_line=lambda _number: [("", "x" * 200)], line_count=2, cursor_position=Point(x=0, y=0))
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        frame = _ChoppedContent(whole, pager._control, 80)
+        assert frame.get_line(0) == [("", "x" * 80)]
+        freed = weakref.ref(frame)
+        del frame
+        assert freed() is None
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def test_pager_click_on_a_row_which_shows_nothing_of_its_chopped_line_moves_nothing(toolbar_app) -> None:
+    """A line which ends left of the window leaves its row empty, and a click there is on no character of it.
+
+    prompt-toolkit takes a click on a row it drew nothing on for one on the first character of the text.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d} " + "x" * 192 for index in range(100)]
+    lines[30] = "short"
+
+    def script(keys) -> None:
+        document = lambda: keys.pager.text.buffer.document  # noqa: E731
+        info = keys.pager.text.window.render_info
+        top, half = info.window_height - 1, info.window_width // 2
+        keys.press(" ", top=top, column=0)
+        keys.press("l", top=top, column=half)
+        assert keys.shown()[30 - top] == ""
+        before = (document().cursor_position_row, document().cursor_position_col)
+        for column in (0, 5, half):
+            # A press without the release. A terminal counts columns and rows from one.
+            keys.press(f"\x1b[<0;{column + 1};{30 - top + 1}M", row=top, top=top, column=half)
+            assert (document().cursor_position_row, document().cursor_position_col) == before
+        # The rows around it are clicked on as before.
+        keys.press(f"\x1b[<0;6;{30 - top + 2}M", row=31, top=top, column=half)
+        assert document().cursor_position_col == half + 5
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 

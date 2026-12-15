@@ -99,6 +99,11 @@ def _styled_and_plain(text: str) -> tuple[str, str]:
     return styled, plain
 
 
+def _search_pattern(searched: SearchState) -> re.Pattern[str]:
+    """Return what finds the text which was searched for, as prompt-toolkit looks for it to mark it."""
+    return re.compile(re.escape(searched.text), re.IGNORECASE if searched.ignore_case() else 0)
+
+
 def text_columns(columns: int) -> int:
     """Return how many columns of a line a Pager shows on one row of a window.
 
@@ -329,43 +334,55 @@ class _ChoppedContent(UIContent):
         """
         # Where the cursor is in the text, which the window is told in the columns it is given.
         self.source_cursor = cursor = content.cursor_position
-        self._whole = content.get_line
-        self._control = control
-        self._width = width
-        self._first_column = control.first_column
-        self._cut: dict[int, StyleAndTextTuples] = {}
-        start, empty, stop = control.cut(cursor.y, self._first_column, width)
+        whole = content.get_line
+        first_column = control.first_column
+        cut: dict[int, StyleAndTextTuples] = {}
+
+        def get_line(number: int) -> StyleAndTextTuples:
+            """Return what the window shows of a line, which it asks for more than once to draw a frame."""
+            if number not in cut:
+                cut[number] = _cut_line(whole(number), *control.cut(number, first_column, width))
+            return cut[number]
+
+        start, empty, stop = control.cut(cursor.y, first_column, width)
         # A window scrolls sideways to show a cursor which is past what it is given of a line. The cursor is
         # only there at the end of the text, which the pager shows no more of a line for.
         shown = max(0, min(cursor.x, stop - 1) - start)
+        # The lines are got by a function which does not refer to this object. One which did would keep each
+        # frame, and the lines it was made from, until the garbage collector next looked for such objects.
         super().__init__(
-            get_line=self._get_line,
+            get_line=get_line,
             line_count=content.line_count,
             cursor_position=Point(x=empty + shown, y=cursor.y),
             menu_position=content.menu_position,
             show_cursor=content.show_cursor,
         )
 
-    def _get_line(self, number: int) -> StyleAndTextTuples:
-        """Return what the window shows of a line, which it asks for more than once to draw a frame."""
-        if number not in self._cut:
-            self._cut[number] = self._cut_line(number)
-        return self._cut[number]
 
-    def _cut_line(self, number: int) -> StyleAndTextTuples:
-        start, empty, stop = self._control.cut(number, self._first_column, self._width)
-        shown: StyleAndTextTuples = []
-        if empty:
-            shown.append(("", " " * empty))
-        at = 0
-        for style, text, *_ in self._whole(number):
-            end = at + len(text)
-            if end > start:
-                shown.append((style, text[max(0, start - at) : stop - at]))
-                if end >= stop:
-                    break
-            at = end
-        return shown
+def _cut_line(whole: StyleAndTextTuples, start: int, empty: int, stop: int) -> StyleAndTextTuples:
+    """Return what a window shows of a chopped line.
+
+    :param whole: the line
+    :param start: the first character shown
+    :param empty: how many empty columns are before it
+    :param stop: the character after the last one shown
+    """
+    if start == stop:
+        # The line ends left of the window. A window takes a click on a row it drew nothing on for one on the
+        # first character of the text, so the row is given a space, which a click on the row is then on.
+        return [("", " ")]
+    shown: StyleAndTextTuples = []
+    if empty:
+        shown.append(("", " " * empty))
+    at = 0
+    for style, text, *_ in whole:
+        end = at + len(text)
+        if end > start:
+            shown.append((style, text[max(0, start - at) : stop - at]))
+            if end >= stop:
+                break
+        at = end
+    return shown
 
 
 class _PagerControl(BufferControl):
@@ -469,7 +486,7 @@ class _PagerControl(BufferControl):
             text = searched.text
         else:
             return cursor.x
-        pattern = re.compile(re.escape(text), re.IGNORECASE if searched.ignore_case() else 0)
+        pattern = _search_pattern(SearchState(text, ignore_case=searched.ignore_case))
         match = pattern.match(self.buffer.document.lines[cursor.y], cursor.x)
         return match.end() if match else cursor.x
 
@@ -477,7 +494,11 @@ class _PagerControl(BufferControl):
         """Handle a click, which a window reports by the character it was on of the line it was given."""
         if self.chop:
             position = mouse_event.position
-            start, empty, _ = self.cut(position.y, self.first_column, self._width)
+            start, empty, stop = self.cut(position.y, self.first_column, self._width)
+            if start == stop:
+                # The line ends left of the window, so the click is on no character of it. The cursor would
+                # go to the end of the line, and the window would scroll sideways to show it there.
+                return None
             mouse_event = MouseEvent(
                 Point(x=start + max(0, position.x - empty), y=position.y),
                 mouse_event.event_type,
@@ -698,19 +719,59 @@ class Pager:
         if not searched.text:
             # Nothing has been searched for. A search for no text finds it wherever it starts, and wraps around.
             return
-        state = SearchState(text=searched.text, direction=self._direction, ignore_case=searched.ignore_case)
-        if reverse:
-            state = ~state
-        scrolled_to = buffer.cursor_position
-        start = self._search_start(buffer, backward=state.direction == SearchDirection.BACKWARD)
-        buffer.cursor_position = start
-        buffer.apply_search(state, include_current_position=False)
-        if buffer.cursor_position == start:
-            # Nothing else matches. A cursor left outside the window would scroll it.
-            buffer.cursor_position = scrolled_to
-        else:
+        backward = (self._direction == SearchDirection.BACKWARD) != reverse
+        found = self._find(self._search_start(buffer, backward=backward), backward=backward)
+        if found is not None:
+            # The only match there is can be where the search started from, which is not where the cursor is
+            # once a key which scrolls has moved it.
+            buffer.cursor_position = found
             self._jumped = True
-            self._control.found = buffer.cursor_position
+            self._control.found = found
+
+    def _find(self, position: int, *, backward: bool) -> int | None:
+        """Return where the match after a place in the text begins, or the one before it, or None if nothing matches.
+
+        The matches are the ones which are marked: in each line, the first one, and then the first after the
+        end of each. The text can be found again inside one of those, as "aa" is one character on in "aaa".
+        prompt-toolkit's search goes to such a match forwards and not backwards, and from the end of a line
+        backwards it finds the last "aa" of "aaa", which is not the one marked.
+
+        A search which reaches the end of the text goes on from its start, and the other way around.
+
+        :param position: where to look from. Forwards, no match which begins there or before is found
+                         without going around. Backwards, none which ends after there is.
+        :param backward: whether to look for the match before, and not the one after
+        """
+        searched = self._control.search_state
+        pattern = _search_pattern(searched)
+        document = self.text.buffer.document
+        text, lines = document.text, document.lines
+
+        def marked(number: int) -> list[tuple[int, int]]:
+            return [match.span() for match in pattern.finditer(lines[number])]
+
+        row, column = document.translate_index_to_position(position)
+        line_start = position - column
+        if backward:
+            before = [start for start, end in marked(row) if end <= column]
+            if before:
+                return line_start + before[-1]
+            # In a line before this one, or else the last one in the text.
+            for limit in (line_start, len(text)):
+                offset = Document(text, limit).find_backwards(searched.text, ignore_case=searched.ignore_case())
+                if offset is not None:
+                    row = document.translate_index_to_position(limit + offset)[0]
+                    return document.translate_row_col_to_index(row, marked(row)[-1][0])
+            return None
+        after = [start for start, _ in marked(row) if start > column]
+        if after:
+            return line_start + after[0]
+        # In a line after this one, or else the first one in the text.
+        match = pattern.search(text, line_start + len(lines[row])) or pattern.search(text)
+        if match is None:
+            return None
+        row = document.translate_index_to_position(match.start())[0]
+        return document.translate_row_col_to_index(row, marked(row)[0][0])
 
     def _search_start(self, buffer: Buffer, *, backward: bool) -> int:
         """Return where the next match is looked for from.
@@ -881,11 +942,9 @@ class Pager:
         if self.chop:
             self._show_chopped(buffer, info, line, self._control.first_column)
             return
+        # The cursor is put where the first row shown begins, which is where a search then starts. A window shows
+        # a line taller than it is from the row its cursor is on, as _WrappedContent counts the rows.
         column = self._control.row_starts(line, info.window_width)[target]
-        if is_tall(line):
-            # The window shows a row of such a line first only if some of the text before
-            # the cursor is on that row.
-            column = min(column + 1, len(document.lines[line]))
         buffer.cursor_position = document.translate_row_col_to_index(line, column)
         window.vertical_scroll = line
         window.vertical_scroll_2 = target if is_tall(line) else 0
