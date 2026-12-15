@@ -1699,6 +1699,102 @@ def test_command_toolbar_ui_call_after_display_failed(toolbar_app, capsys) -> No
     assert "broken toolbar" in capsys.readouterr().err
 
 
+def test_builtin_pager_gives_way_when_the_toolbar_stops_between_being_found_and_being_asked(toolbar_app, capsys) -> None:
+    """A display which an error stops closes its loop, which a thread can have found open a moment before."""
+    app, _, _ = toolbar_app
+    broken = threading.Event()
+
+    def toolbar_text():
+        if broken.is_set():
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        loop = toolbar.app.loop
+        broken.set()
+        toolbar._thread.join(timeout=5)
+        assert loop.is_closed()
+        with mock.patch.object(toolbar.app, "loop", loop):
+            with pytest.raises(ValueError, match="broken toolbar") as raised:
+                toolbar._call_in_ui(lambda: None)
+            assert raised.value is toolbar._error
+            assert toolbar.page("line\n" * 100, chop=False) is False
+        # One which stopped for no error of its own has none to tell of.
+        toolbar._error = None
+        with mock.patch.object(toolbar.app, "loop", loop), pytest.raises(RuntimeError, match="Toolbar is not running"):
+            toolbar._call_in_ui(lambda: None)
+
+    assert capsys.readouterr().err.count("Bottom toolbar stopped after an error") == 1
+
+
+def test_builtin_pager_which_was_closed_has_paged_when_the_toolbar_stops_after_it(toolbar_app, capsys) -> None:
+    """Output which its reader has closed the pager on is not to be shown again some other way.
+
+    page() asks the display to put the toolbar's layout back, whether or not closing the pager did. A
+    display which stops before it answers has put nothing back, and has nothing more to say about the output.
+    """
+    app, pipe, _ = toolbar_app
+    broken = threading.Event()
+
+    def toolbar_text():
+        if broken.is_set():
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        ui = toolbar.app
+        layout = ui.layout
+        call_in_ui = toolbar._call_in_ui
+        calls = []
+
+        def call(func):
+            calls.append(func.__name__)
+            if func.__name__ == "enter":
+                result = call_in_ui(func)
+                send_keys(app, pipe, "q")
+                return result
+            if func.__name__ == "leave":
+                # The pager has been closed, and the toolbar stops before it is asked to put its layout back.
+                broken.set()
+                toolbar._thread.join(timeout=5)
+                assert not toolbar._thread.is_alive()
+            return call_in_ui(func)
+
+        with mock.patch.object(toolbar, "_call_in_ui", side_effect=call):
+            assert toolbar.page("line\n" * 100, chop=False) is True
+        assert calls[-2:] == ["enter", "leave"]
+        assert ui.layout is layout
+        assert not ui.full_screen
+
+    assert capsys.readouterr().err.count("Bottom toolbar stopped after an error") == 1
+
+
+def test_builtin_pager_does_not_take_what_interrupts_a_running_toolbar_for_its_stopping(toolbar_app) -> None:
+    """Only a display which has stopped is excused from putting the toolbar's layout back."""
+    app, pipe, _ = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        call_in_ui = toolbar._call_in_ui
+
+        def call(func):
+            if func.__name__ == "enter":
+                result = call_in_ui(func)
+                send_keys(app, pipe, "q")
+                return result
+            if func.__name__ == "leave":
+                # Ctrl-C, while the command waits for the display to answer.
+                raise KeyboardInterrupt
+            return call_in_ui(func)
+
+        with mock.patch.object(toolbar, "_call_in_ui", side_effect=call), pytest.raises(KeyboardInterrupt):
+            toolbar.page("line\n" * 100, chop=False)
+        assert toolbar.is_active
+
+
 @pytest.mark.parametrize(("supported", "enabled"), [(True, True), (True, False), (False, True)])
 def test_builtin_pager_ctrl_z(toolbar_app, supported, enabled) -> None:
     """Ctrl-Z suspends the application from its pager as it does while a command prints."""

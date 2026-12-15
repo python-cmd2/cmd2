@@ -9,6 +9,7 @@ from functools import lru_cache, partial
 from itertools import accumulate
 from typing import TYPE_CHECKING
 
+from prompt_toolkit.application import get_app
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.document import Document
@@ -16,7 +17,6 @@ from prompt_toolkit.filters import has_focus, is_searching, to_filter
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.formatted_text.base import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.key_binding.bindings import search
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Window
@@ -31,7 +31,7 @@ from prompt_toolkit.layout.controls import (
 from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.mouse_events import MouseEvent
-from prompt_toolkit.search import SearchDirection, SearchState, accept_search, start_search
+from prompt_toolkit.search import SearchDirection, SearchState, accept_search, start_search, stop_search
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
@@ -374,6 +374,9 @@ class _PagerControl(BufferControl):
         """
         super().__init__(buffer=buffer, lexer=lexer, search_buffer_control=search_buffer_control, preview_search=True)
         self.chop = chop
+        self._search_field = search_buffer_control
+        # Where a search last put the cursor, which is at the start of what it found.
+        self.found: int | None = None
         # How many columns of chopped lines are left of the window. The window's own count of them stays at
         # none, since it is given no more of a line than it shows.
         self.first_column = 0
@@ -427,11 +430,33 @@ class _PagerControl(BufferControl):
         if not self.chop:
             return _WrappedContent(content, self)
         # As a window does, scroll sideways no further than shows the cursor, wherever a jump or a search put it.
+        # A search puts it at the start of a match, which is shown to its end if the window has room for it.
         cursor = content.cursor_position
         before = self._width_before(cursor.y, cursor.x)
-        self.first_column = max(min(self.first_column, before), before + 1 - max(1, width))
+        end = self._width_before(cursor.y, self._match_end(cursor))
+        self.first_column = max(min(self.first_column, before), before + 1 - max(1, width), min(before, end - width))
         self._width = width
         return _ChoppedContent(content, self, width)
+
+    def _match_end(self, cursor: Point) -> int:
+        """Return the column after the match which the cursor is shown at the start of, or the cursor's own at no match.
+
+        The cursor is shown at a match while a search for it is typed, wherever the cursor is. It is at one
+        once a search has gone to it, and until anything else moves it. A click or a key which scrolls can
+        put it where a match starts too, and neither is to show more of the line for that.
+
+        :param cursor: where the cursor is shown
+        """
+        searched = self.search_state
+        if get_app().layout.search_target_buffer_control is self:
+            text = self._search_field.buffer.text
+        elif self.found == self.buffer.cursor_position:
+            text = searched.text
+        else:
+            return cursor.x
+        pattern = re.compile(re.escape(text), re.IGNORECASE if searched.ignore_case() else 0)
+        match = pattern.match(self.buffer.document.lines[cursor.y], cursor.x)
+        return match.end() if match else cursor.x
 
     def mouse_handler(self, mouse_event: MouseEvent) -> "NotImplementedOrNone":
         """Handle a click, which a window reports by the character it was on of the line it was given."""
@@ -481,6 +506,8 @@ class Pager:
         self._origin: int | None = None
         # Which way the last search to be accepted went. prompt-toolkit's own note of that is changed by starting one.
         self._direction = SearchDirection.FORWARD
+        # The window's offsets when a search was begun, and how far sideways chopped lines were scrolled.
+        self._before_search = (0, 0, 0)
         self.container = HSplit(
             [
                 self.text,
@@ -562,15 +589,15 @@ class Pager:
         @bindings.add("end", filter=focused)
         def last(event: KeyPressEvent) -> None:
             self._jumped = True
-            event.current_buffer.cursor_position = len(event.current_buffer.text)
+            event.current_buffer.cursor_position = self._end(event.current_buffer)
 
         @bindings.add("/", filter=focused)
         def find(event: KeyPressEvent) -> None:  # noqa: ARG001
-            start_search(direction=SearchDirection.FORWARD)
+            self._start_search(SearchDirection.FORWARD)
 
         @bindings.add("?", filter=focused)
         def find_backwards(event: KeyPressEvent) -> None:  # noqa: ARG001
-            start_search(direction=SearchDirection.BACKWARD)
+            self._start_search(SearchDirection.BACKWARD)
 
         @bindings.add("n", filter=focused)
         def next_match(event: KeyPressEvent) -> None:
@@ -579,18 +606,6 @@ class Pager:
         @bindings.add("N", filter=focused)
         def previous_match(event: KeyPressEvent) -> None:
             self._search_again(event.current_buffer, reverse=True)
-
-        # Explicit search bindings also work when the main prompt uses Vi mode.
-        @bindings.add("enter", filter=is_searching)
-        def accept(event: KeyPressEvent) -> None:  # noqa: ARG001
-            # A search becomes the one which the next match is looked for by once it is accepted, and no
-            # sooner. One which is given up, by whichever key, then leaves the last one as it was.
-            self._direction = self._control.search_state.direction
-            self._jumped = True
-            accept_search()
-
-        bindings.add("escape", filter=is_searching, eager=True)(search.abort_search)
-        bindings.add("c-c", filter=is_searching)(search.abort_search)
 
         # prompt-toolkit's own bindings stay in effect whatever bindings an application is given, and one
         # of them for a key is preferred to the binding for any key above. For a text they move its cursor,
@@ -601,6 +616,71 @@ class Pager:
         for key in Keys:
             if key not in _NOT_TYPED and (key,) not in used:
                 bindings.add(key, filter=focused, eager=True)(ignore)
+
+        # Explicit search bindings also work when the main prompt uses Vi mode.
+        @bindings.add("enter", filter=is_searching)
+        def accept(event: KeyPressEvent) -> None:  # noqa: ARG001
+            # A search becomes the one which the next match is looked for by once it is accepted, and no
+            # sooner. One which is given up, by whichever key, then leaves the last one as it was.
+            self._direction = self._control.search_state.direction
+            self._jumped = True
+            buffer = self.text.buffer
+            searched_from = buffer.cursor_position
+            accept_search()
+            if buffer.cursor_position == searched_from:
+                # Nothing was found, or the match which the cursor is at. Something else can have been, and
+                # been shown, before all of what to look for was typed.
+                self._show_as_before_search()
+            self._control.found = buffer.cursor_position
+
+        @bindings.add("escape", filter=is_searching, eager=True)
+        @bindings.add("c-c", filter=is_searching)
+        @bindings.add("c-g", filter=is_searching)
+        def give_up(event: KeyPressEvent) -> None:  # noqa: ARG001
+            stop_search()
+            self._show_as_before_search()
+
+        # While a search is typed, prompt-toolkit goes to the next match with these keys, or to the one before.
+        # That moves the cursor and says which way the search goes, and neither is undone by giving the search up.
+        for key in ("up", "down", "c-r", "c-s"):
+            bindings.add(key, filter=is_searching)(ignore)
+
+    def _start_search(self, direction: SearchDirection) -> None:
+        """Begin a search, and note what the window shows, which the search can scroll before it finds nothing."""
+        window = self.text.window
+        self._before_search = (window.vertical_scroll, window.vertical_scroll_2, self._control.first_column)
+        start_search(direction=direction)
+
+    def _show_as_before_search(self) -> None:
+        """Show what the window showed when the last search was begun.
+
+        A match is shown while a search is typed, wherever the cursor is, and the window scrolls to it. The
+        cursor has not moved when a search is given up or finds nothing. The window scrolls no further than
+        shows the cursor, and so would stay wherever the last match shown left it.
+        """
+        window = self.text.window
+        window.vertical_scroll, window.vertical_scroll_2, self._control.first_column = self._before_search
+
+    def _end(self, buffer: Buffer) -> int:
+        """Return where a jump to the end of the text puts the cursor.
+
+        That is the end of the text, unless its lines are chopped and the last one goes on past the window.
+        The window would scroll sideways to show the cursor there. So the cursor goes no further along the
+        line than the window shows of it, and a search back from there passes nothing which is shown.
+
+        :param buffer: the pager's text
+        """
+        info = self.text.window.render_info
+        end = len(buffer.text)
+        if not self.chop or info is None:
+            return end
+        line = buffer.document.lines[-1]
+        last = self._control.first_column + max(1, info.window_width) - 1
+        column = _column_at_width(line, last)
+        if _width(line[:column]) > last:
+            # A character two columns wide begins at the last column, and the cursor after it would be past the window.
+            column -= 1
+        return end - (len(line) - column)
 
     def _search_again(self, buffer: Buffer, *, reverse: bool) -> None:
         """Go to the next match, counted from the last one for as long as that is shown.
@@ -629,6 +709,7 @@ class Pager:
             buffer.cursor_position = scrolled_to
         else:
             self._jumped = True
+            self._control.found = buffer.cursor_position
 
     def _search_start(self, buffer: Buffer) -> int:
         """Return where the next match is looked for from."""

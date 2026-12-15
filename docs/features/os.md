@@ -55,6 +55,12 @@ and keeps refreshing beneath the paged output, and `cmd2` never gives up control
 Output which already fits in the space above the toolbar is printed directly, so there is no pager
 to dismiss.
 
+The embedded pager takes over the whole screen while it is open, and the terminal shows what it
+showed before once the pager is closed. So none of the paged output is left on the screen or in the
+terminal's scrollback to read or copy afterwards. The default external pager on POSIX systems,
+`less -RXF`, leaves the last page it showed. Applications whose users rely on that can set
+`self.use_builtin_pager = False`, as [External pagers](#external-pagers) describes.
+
 | Keys                               | Action                                            |
 | ---------------------------------- | ------------------------------------------------- |
 | `Space`, `PageDown`, `f`, `Ctrl-F` | Forward one page                                  |
@@ -70,6 +76,14 @@ to dismiss.
 
 Any other key is ignored. None of them edits or selects the output, and none is kept for the next
 prompt.
+
+The keys which scroll count rows of the screen, and a wrapped line takes more than one. The embedded
+pager shows a line which fits on the screen from its first row, so it scrolls past such a line all
+at once, when as many rows have been counted as the line has. `Down` pressed on a line which takes
+three rows therefore changes nothing on the screen until it is pressed for the third time, and a
+page forward can leave the screen as it was when the lines are about as tall as the screen. Only a
+line taller than the screen is scrolled a row at a time. Chopped output has none of this, since
+every line of it takes one row.
 
 Passing `chop=True` truncates lines longer than the screen width instead of wrapping them, and the
 hidden columns remain reachable with the left and right arrow keys. Unlike the default external

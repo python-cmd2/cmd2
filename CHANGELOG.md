@@ -39,8 +39,10 @@
       toolbar stays visible and refreshing instead of the terminal being handed to an external
       pager. It supports vertical and horizontal scrolling, incremental search, and chopped lines on
       every platform, including Windows where the default external pager (`more`) always wraps.
-      Output which already fits on the screen is printed directly rather than paged. Set
-      `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop` commands.
+      Output which already fits on the screen is printed directly rather than paged. The embedded
+      pager takes over the whole screen, so unlike the default `less -RXF`, it leaves none of the
+      output in the terminal's scrollback once it is closed. Set `self.use_builtin_pager = False` to
+      keep using the external `pager`/`pager_chop` commands.
     - On Windows, cmd2 now asks the console to process escape sequences, and no longer treats one
       which does as a legacy console. The Windows console host (`conhost.exe`) processes them only
       when asked, so its output was styled the way a legacy console's is. Output there now uses the

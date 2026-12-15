@@ -617,13 +617,19 @@ class CommandToolbar:
                 result.set_result(value)
 
         loop = self.app.loop
-        if loop is None:
+        stopped = loop is None
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(call)
+            except RuntimeError:
+                # The display stopped once its loop had been found here, and a loop which is closed takes nothing.
+                stopped = True
+        if stopped:
             # The display has stopped. If an error of its own stopped it, that is what the caller is
             # told, as it is when the display stops before it has answered.
             if self._error is not None:
                 raise self._error
             raise RuntimeError("Toolbar is not running")
-        loop.call_soon_threadsafe(call)
         while True:
             try:
                 value = result.result(timeout=0.1)
@@ -755,9 +761,17 @@ class CommandToolbar:
             while not pager.closed.wait(0.1):
                 self._check_running()
         finally:
-            if self._thread is not None and self._thread.is_alive():
-                self._call_in_ui(leave)
-            else:
+            stopped = self._thread is None or not self._thread.is_alive()
+            if not stopped:
+                try:
+                    self._call_in_ui(leave)
+                except BaseException:
+                    # The display can stop before it is asked, or before it answers. That is no failure to
+                    # page what a reader has closed the pager on, and the output is not to be shown again.
+                    if self.app.loop is not None and self._thread is not None and self._thread.is_alive():
+                        raise
+                    stopped = True
+            if stopped:
                 # The application's shutdown already reset the renderer.
                 own_screen.close()
                 self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
