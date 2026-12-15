@@ -14,10 +14,10 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import has_focus, is_searching, to_filter
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+from prompt_toolkit.formatted_text import ANSI, fragment_list_to_text, to_formatted_text
 from prompt_toolkit.formatted_text.base import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Window
 from prompt_toolkit.layout.containers import ConditionalContainer, WindowRenderInfo
@@ -28,12 +28,22 @@ from prompt_toolkit.layout.controls import (
     SearchBufferControl,
     UIContent,
 )
+from prompt_toolkit.layout.processors import (
+    HighlightIncrementalSearchProcessor,
+    HighlightSelectionProcessor,
+    Processor,
+    Transformation,
+    TransformationInput,
+)
 from prompt_toolkit.layout.screen import Char
+from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.mouse_events import MouseEvent
-from prompt_toolkit.search import SearchDirection, SearchState, accept_search, start_search, stop_search
+from prompt_toolkit.search import SearchDirection, SearchState, start_search, stop_search
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
+
+from .styles import Cmd2Style
 
 if TYPE_CHECKING:
     from prompt_toolkit.key_binding.key_bindings import NotImplementedOrNone
@@ -97,6 +107,48 @@ def _styled_and_plain(text: str) -> tuple[str, str]:
         styled = _OTHER_ESCAPE_RE.sub(_other_escape, styled)
         plain = _SGR_RE.sub("", styled)
     return styled, plain
+
+
+def _keys_begun_by_escape(data: str, after: Sequence[KeyPress]) -> tuple[int, bool]:
+    """Return how many of the keys which arrived after an Escape it began, and whether it was pressed for itself.
+
+    A terminal sends Escape for the key itself. It also sends it before a key which is pressed with Alt, and
+    to begin a key which prompt-toolkit has no name for, whose other characters then come as keys of their
+    own. What an Escape begins arrives with it, and so can keys which it did not begin: several can be
+    read from a terminal at once.
+
+    :param data: what was read from the terminal for the Escape
+    :param after: the keys which were typed, in the order they arrived, that are still to be handled
+    :return: how many of those keys are no keys of their own, and whether the Escape key itself was pressed
+    """
+    if data != "\x1b":
+        if data:
+            # A key which prompt-toolkit has a name for, as Alt-Left. It comes as Escape and the key, and
+            # all of what was read for the two is given as the Escape's.
+            count = 0
+            while count < len(after) and not after[count].data:
+                count += 1
+            return count, False
+        # The Windows console says that Alt was held down, and prompt-toolkit makes an Escape of that.
+        return min(1, len(after)), False
+    if not after:
+        return 0, True
+    first = after[0]
+    if first.key == Keys.Escape:
+        # Pressed again by a reader in a hurry. The second one is not kept for the next prompt, and neither is
+        # what it began.
+        return 1 + _keys_begun_by_escape(first.data, after[1:])[0], True
+    if first.data == "[":
+        # A control sequence: any number of parameters, and then one character which ends it.
+        count = 1
+        while count < len(after) and len(after[count].data) == 1 and " " <= after[count].data <= "?":
+            count += 1
+        return min(count + 1, len(after)), False
+    if first.data == "O":
+        # A function key is this and one more character.
+        return min(2, len(after)), False
+    # A key pressed with Alt.
+    return 1, False
 
 
 def _search_pattern(searched: SearchState) -> re.Pattern[str]:
@@ -385,6 +437,31 @@ def _cut_line(whole: StyleAndTextTuples, start: int, empty: int, stop: int) -> S
     return shown
 
 
+class _MarkMatches(Processor):
+    """Marks what was searched for, and the match which was last gone to apart from the others.
+
+    prompt-toolkit marks the match its cursor is in apart, with a style which is by default no different.
+    A pager's cursor is hidden, and goes with the text as it is scrolled, so it is in no match for long,
+    or in one which a key which scrolls happened to put it in.
+    """
+
+    def apply_transformation(self, transformation_input: TransformationInput) -> Transformation:
+        """Return the fragments of a line with the styles of its matches added to them."""
+        control = transformation_input.buffer_control
+        fragments = transformation_input.fragments
+        if control.search_state.text:
+            found = control.found if isinstance(control, _PagerControl) else None
+            line_start = transformation_input.document.translate_row_col_to_index(transformation_input.lineno, 0)
+            fragments = explode_text_fragments(fragments)
+            for match in _search_pattern(control.search_state).finditer(fragment_list_to_text(fragments)):
+                style = " class:search "
+                if line_start + match.start() == found:
+                    style += f"class:{Cmd2Style.PAGER_SEARCH_CURRENT} "
+                for column in range(*match.span()):
+                    fragments[column] = (fragments[column][0] + style, fragments[column][1])
+        return Transformation(fragments)
+
+
 class _PagerControl(BufferControl):
     """Draws a pager's text.
 
@@ -400,10 +477,18 @@ class _PagerControl(BufferControl):
         :param search_buffer_control: where what to search for is typed
         :param chop: whether lines are cut off at the sides of the window, and not wrapped
         """
-        super().__init__(buffer=buffer, lexer=lexer, search_buffer_control=search_buffer_control, preview_search=True)
+        super().__init__(
+            buffer=buffer,
+            lexer=lexer,
+            # As a TextArea's own control marks its text, but for the matches of the last search.
+            input_processors=[_MarkMatches(), HighlightIncrementalSearchProcessor(), HighlightSelectionProcessor()],
+            include_default_input_processors=False,
+            search_buffer_control=search_buffer_control,
+            preview_search=True,
+        )
         self.chop = chop
         self._search_field = search_buffer_control
-        # Where a search last put the cursor, which is at the start of what it found.
+        # Where the match begins which a search last went to, or None if the last search found nothing.
         self.found: int | None = None
         # How many columns of chopped lines are left of the window. The window's own count of them stays at
         # none, since it is given no more of a line than it shows.
@@ -558,6 +643,9 @@ class Pager:
                 ),
             ]
         )
+        # A match is in one line, and is marked line by line. What is pasted can be several lines, which
+        # prompt-toolkit looks for as they are, so only the first of them is kept to look for.
+        self.search.control.buffer.on_text_changed += self._keep_one_line
         self.bindings = bindings = KeyBindings()
         focused = has_focus(self.text)
 
@@ -574,14 +662,15 @@ class Pager:
         @bindings.add("escape", filter=focused, eager=True)
         def escape(event: KeyPressEvent) -> None:
             # A terminal sends Escape for the key itself. It also sends it before a key which is pressed with
-            # Alt, and to begin a key which prompt-toolkit has no name for. What it begins arrives with it, as
-            # nothing typed after it does but a second Escape from a reader in a hurry. The pager has no use
-            # for such a key, and closed by its Escape would leave the rest of it for the next prompt.
+            # Alt, and to begin a key which prompt-toolkit has no name for. The pager has no use for such a
+            # key, and closed by its Escape would leave the rest of it for the next prompt. A key which
+            # arrived after that is one of its own, and is handled as it would be had it arrived later.
             queue = event.key_processor.input_queue
-            with_it = [press for press in queue if press.key not in _NOT_TYPED]
-            for press in with_it:
+            typed = [press for press in queue if press.key not in _NOT_TYPED]
+            begun, pressed = _keys_begun_by_escape(event.key_sequence[-1].data, typed)
+            for press in typed[:begun]:
                 queue.remove(press)
-            if all(press.key == Keys.Escape for press in with_it):
+            if pressed:
                 self.on_close()
 
         for keys, pages in (
@@ -665,16 +754,27 @@ class Pager:
         def accept(event: KeyPressEvent) -> None:  # noqa: ARG001
             # A search becomes the one which the next match is looked for by once it is accepted, and no
             # sooner. One which is given up, by whichever key, then leaves the last one as it was.
-            self._direction = self._control.search_state.direction
+            searched = self._control.search_state
+            field = self.search.control.buffer
+            self._direction = searched.direction
             self._jumped = True
+            if field.text:
+                # With nothing typed, what was looked for last is looked for again.
+                searched.text = field.text
+            field.append_to_history()
+            stop_search()
+            # The match is one of those which are marked, as the next one and the one before will be. Forwards,
+            # it can be the one the cursor is at.
             buffer = self.text.buffer
-            searched_from = buffer.cursor_position
-            accept_search()
-            if buffer.cursor_position == searched_from:
+            backward = searched.direction == SearchDirection.BACKWARD
+            found = self._find(buffer.cursor_position, backward=backward, at=True) if searched.text else None
+            if found is None or found == buffer.cursor_position:
                 # Nothing was found, or the match which the cursor is at. Something else can have been, and
                 # been shown, before all of what to look for was typed.
                 self._show_as_before_search()
-            self._control.found = buffer.cursor_position
+            if found is not None:
+                buffer.cursor_position = found
+            self._control.found = found
 
         @bindings.add("escape", filter=is_searching, eager=True)
         @bindings.add("c-c", filter=is_searching)
@@ -687,6 +787,13 @@ class Pager:
         # That moves the cursor and says which way the search goes, and neither is undone by giving the search up.
         for key in ("up", "down", "c-r", "c-s"):
             bindings.add(key, filter=is_searching)(ignore)
+
+    @staticmethod
+    def _keep_one_line(field: Buffer) -> None:
+        """Keep the first line of what is typed or pasted to search for."""
+        line = field.text.partition("\n")[0]
+        if line != field.text:
+            field.set_document(Document(line), bypass_readonly=True)
 
     def _start_search(self, direction: SearchDirection) -> None:
         """Begin a search, and note what the window shows, which the search can scroll before it finds nothing."""
@@ -728,7 +835,7 @@ class Pager:
             self._jumped = True
             self._control.found = found
 
-    def _find(self, position: int, *, backward: bool) -> int | None:
+    def _find(self, position: int, *, backward: bool, at: bool = False) -> int | None:
         """Return where the match after a place in the text begins, or the one before it, or None if nothing matches.
 
         The matches are the ones which are marked: in each line, the first one, and then the first after the
@@ -741,6 +848,7 @@ class Pager:
         :param position: where to look from. Forwards, no match which begins there or before is found
                          without going around. Backwards, none which ends after there is.
         :param backward: whether to look for the match before, and not the one after
+        :param at: whether a match which begins where the search looks from is found forwards
         """
         searched = self._control.search_state
         pattern = _search_pattern(searched)
@@ -763,7 +871,7 @@ class Pager:
                     row = document.translate_index_to_position(limit + offset)[0]
                     return document.translate_row_col_to_index(row, marked(row)[-1][0])
             return None
-        after = [start for start, _ in marked(row) if start > column]
+        after = [start for start, _ in marked(row) if start > column - at]
         if after:
             return line_start + after[0]
         # In a line after this one, or else the first one in the text.

@@ -77,6 +77,11 @@ terminal's scrollback to read or copy afterwards. The default external pager on 
 Any other key is ignored. None of them edits or selects the output, and none is kept for the next
 prompt.
 
+Every match of a search is marked, and the one which was last gone to is marked apart from the
+others, since the embedded pager shows no cursor. Its style is `Cmd2Style.PAGER_SEARCH_CURRENT`,
+which a [theme](./theme.md#customizing-the-embedded-pager) can change. A match is in one line, so
+only the first line of text pasted into a search is searched for.
+
 The keys which scroll count rows of the screen, and a wrapped line takes more than one. The embedded
 pager shows a line which fits on the screen from its first row, so it scrolls past such a line all
 at once, when as many rows have been counted as the line has. `Down` pressed on a line which takes

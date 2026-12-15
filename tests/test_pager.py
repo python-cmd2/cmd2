@@ -21,10 +21,13 @@ from prompt_toolkit.key_binding.defaults import load_key_bindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.utils import explode_text_fragments
+from prompt_toolkit.styles import default_ui_style, merge_styles
 from rich.console import Console
 
 from cmd2 import pager as pager_module
-from cmd2.pager import Pager, _ChoppedContent, output_fits, text_columns
+from cmd2.pager import Pager, _ChoppedContent, _keys_begun_by_escape, output_fits, text_columns
+from cmd2.styles import Cmd2Style
+from cmd2.theme import get_pt_theme
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -1514,6 +1517,107 @@ def test_pager_goes_to_the_only_match_from_the_edge_of_the_window_it_is_just_pas
     drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
 
 
+def test_pager_looks_for_the_first_line_of_what_is_pasted_to_search_for(toolbar_app) -> None:
+    """A terminal gives what is pasted as it is, lines and all, and a match is in one line.
+
+    Looked for as a whole, the lines were found where the text has them one after the other. They are marked
+    line by line, though, so no match was marked there, and the next match was looked for among none.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(100)]
+    lines[10], lines[11], lines[40] = "ab", "cd", "ab"
+
+    def script(keys) -> None:
+        searched = keys.pager._control.search_state
+        keys.press("/\x1b[200~ab\ncd\x1b[201~", row=0, top=0)
+        assert keys.pager.search.control.buffer.text == "ab"
+        keys.press("\n", row=10, top=0)
+        assert searched.text == "ab"
+        keys.press("n", row=40)
+        keys.press("N", row=10)
+        # What is typed after the paste is looked for with its first line.
+        keys.press("g", row=0, top=0)
+        keys.press("/r\x1b[200~ow 03\r\nrow\x1b[201~3\n", row=33)
+        assert searched.text == "row 033"
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_marks_the_match_which_was_last_gone_to_apart_from_the_others(toolbar_app, chop) -> None:
+    """The cursor is hidden, so nothing else says which of the matches on the screen is the one which was gone to."""
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(100)]
+    current = f"class:{Cmd2Style.PAGER_SEARCH_CURRENT}"
+
+    def script(keys) -> None:
+        window = keys.pager.text.window
+
+        def marked(number: int) -> list[bool | None]:
+            """Say for each character of a line whether it is of the match gone to, or of another, or of none."""
+            styles = [style for style, *_ in explode_text_fragments(window.render_info.ui_content.get_line(number))]
+            return [current in style if "class:search" in style else None for style in styles[: len(lines[number])]]
+
+        def of_row(gone_to: bool) -> list[bool | None]:
+            return [gone_to] * 3 + [None] * 4
+
+        keys.press("/row\n", row=0, top=0)
+        assert [marked(number) for number in range(3)] == [of_row(True), of_row(False), of_row(False)]
+        keys.press("n", row=1, top=0)
+        assert [marked(number) for number in range(3)] == [of_row(False), of_row(True), of_row(False)]
+        keys.press("N", row=0, top=0)
+        keys.press("n", row=1, top=0)
+        # Scrolling moves the cursor, and not the match which the next one is counted from.
+        keys.press("j", row=1, top=1)
+        keys.press("k", row=0, top=0)
+        assert [marked(number) for number in range(3)] == [of_row(False), of_row(True), of_row(False)]
+        # A search which finds nothing has gone to no match.
+        keys.press("/zzz\n", row=0, top=0)
+        assert [marked(number) for number in range(3)] == [[None] * 7] * 3
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+    # The two are drawn differently by an application with cmd2's theme, and not by their colors alone.
+    style = merge_styles([default_ui_style(), get_pt_theme()])
+    gone_to, other = style.get_attrs_for_style_str(f"class:search {current}"), style.get_attrs_for_style_str("class:search")
+    assert gone_to.bgcolor != other.bgcolor
+    assert gone_to.underline != other.underline
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_search_which_is_typed_goes_to_a_match_which_is_marked(toolbar_app, chop) -> None:
+    """A text can be found again inside a match, where it is not marked, and prompt-toolkit's own search goes there."""
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(100)]
+    lines[50] = "aaa"
+    lines[99] = "aaa"
+
+    def script(keys) -> None:
+        def at() -> tuple[int, int]:
+            document = keys.pager.text.buffer.document
+            return document.cursor_position_row, document.cursor_position_col
+
+        keys.press("G", row=99)
+        keys.press("?aa\n", row=99)
+        assert at() == (99, 0)
+        keys.press("?\n", row=50)
+        assert at() == (50, 0)
+        # Forwards, the match which the cursor is at is the one found, and the search goes around from the end.
+        keys.press("/aa\n", row=50)
+        assert at() == (50, 0)
+        keys.press("j")
+        keys.press("/aa\n", row=99)
+        assert at() == (99, 0)
+        keys.press("G", row=99)
+        keys.press("/aa\n", row=50)
+        assert at() == (50, 0)
+        # Nothing has been typed, and nothing was looked for before.
+        keys.pager._control.search_state.text = ""
+        keys.press("/\n", row=50)
+        assert at() == (50, 0)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
 @pytest.mark.parametrize("key", ["n", "N"])
 def test_pager_goes_nowhere_for_the_next_match_of_what_is_not_in_the_text(toolbar_app, key) -> None:
     app, pipe, _ = toolbar_app
@@ -2000,8 +2104,17 @@ def test_pager_looks_for_no_match_before_anything_has_been_searched_for(toolbar_
 
 @pytest.mark.parametrize(
     "key",
-    ["\x1b", "\x03", "q", "\x1b\x1b", "\x1b\x1b[5;1R"],
-    ids=["escape", "ctrl-c", "q", "escape twice", "escape and a report from the terminal"],
+    ["\x1b", "\x03", "q", "\x1b\x1b", "\x1b\x1b[5;1R", "\x1b\x1bq", "\x1b[1;3Dq", "\x1bvq"],
+    ids=[
+        "escape",
+        "ctrl-c",
+        "q",
+        "escape twice",
+        "escape and a report from the terminal",
+        "escape and a key pressed with alt",
+        "alt-left and q",
+        "alt-v and q",
+    ],
 )
 def test_pager_close_keys(toolbar_app, monkeypatch, key) -> None:
     """Each close key ends the pager without leaving the keystroke for the next prompt.
@@ -2062,14 +2175,48 @@ def test_pager_is_not_closed_by_an_escape_which_begins_another_key(toolbar_app) 
         keys.press("\x1b[C", top=0, column=half)
         keys.press(" ", top=page, column=half)
         # Alt-v, Alt-q, Alt-Left, and Ctrl-A as a terminal with the kitty keyboard protocol sends it,
-        # which ends in the letter the pager goes back half a page by.
-        for sequence in ("\x1bv", "\x1bq", "\x1b[1;3D", "\x1b[97;5u", "\x1b\x1bq"):
+        # which ends in the letter the pager goes back half a page by. Then a key which the terminal
+        # says is a function key, which prompt-toolkit has no name for.
+        sequences = ("\x1bv", "\x1bq", "\x1b[1;3D", "\x1b[97;5u", "\x1bOu")
+        for sequence in sequences:
             keys.press(sequence, top=page, column=half)
             assert not keys.pager.closed.is_set(), repr(sequence)
-        # The pager still takes its own keys.
-        keys.press("j", top=page + 1, column=half)
+        # A key which arrives with one of them, and after it, is none of what the Escape began.
+        for rows, sequence in enumerate(sequences, start=1):
+            keys.press(sequence + "j", top=page + rows, column=half)
+            assert not keys.pager.closed.is_set(), repr(sequence)
+        keys.press("\x1b[1;3D\x1b[D", top=page + len(sequences), column=0)
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+@pytest.mark.parametrize(
+    ("data", "after", "expected"),
+    [
+        ("\x1b", "", (0, True)),
+        ("\x1b", "v", (1, False)),
+        ("\x1b", "vj", (1, False)),
+        # A control sequence: its parameters, and the character which ends it.
+        ("\x1b", "[97;5uj", (6, False)),
+        ("\x1b", "[97;5", (5, False)),
+        ("\x1b", "[ q", (3, False)),
+        ("\x1b", "Oxj", (2, False)),
+        ("\x1b", "O", (1, False)),
+        # One which prompt-toolkit has a name for comes as Escape and the key, which was given none of what was read.
+        ("\x1b[1;3D", ["", "q"], (1, False)),
+        ("\x1b[1;3D", [], (0, False)),
+        # The Windows console says that Alt was held down, and prompt-toolkit makes an Escape of that.
+        ("", "vj", (1, False)),
+        ("", "", (0, False)),
+        # Escape, and Escape again in a hurry, with what the second one began.
+        ("\x1b", ["\x1b"], (1, True)),
+        ("\x1b", ["\x1b", "q", "j"], (2, True)),
+        ("\x1b", ["\x1b[1;3D", "", "j"], (2, True)),
+    ],
+)
+def test_pager_tells_what_an_escape_began_from_what_arrived_with_it(data, after, expected) -> None:
+    presses = [KeyPress(Keys.Escape if text.startswith("\x1b") else text or Keys.Left, text) for text in after]
+    assert _keys_begun_by_escape(data, presses) == expected
 
 
 # The keys the pager has a use for, or which the application showing it has: Ctrl-Z is the toolbar's.

@@ -23,6 +23,17 @@ green background to provide contrast. All others are left at `prompt-toolkit` de
 However, `cmd2` application authors are free to customimze these as they see fit in order to match a
 desired visual style and/or branding.
 
+## Customizing the Embedded Pager
+
+The [embedded pager](./os.md#embedded-pager) marks every match of a search in `prompt-toolkit`'s
+default style, which is black text on a bright yellow background. The match which was last gone to
+is marked apart from the others. Override this style in your `cmd2` theme to change how:
+
+- `Cmd2Style.PAGER_SEARCH_CURRENT` - Style for the search match the embedded pager last went to
+
+By default it is underlined black text on a bright cyan background. The underline tells it apart
+from the other matches where colors are disabled or hard to tell apart.
+
 ## Example
 
 See [rich_theme.py](https://github.com/python-cmd2/cmd2/blob/main/examples/rich_theme.py) for a

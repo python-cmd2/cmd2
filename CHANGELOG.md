@@ -41,7 +41,8 @@
       every platform, including Windows where the default external pager (`more`) always wraps.
       Output which already fits on the screen is printed directly rather than paged. The embedded
       pager takes over the whole screen, so unlike the default `less -RXF`, it leaves none of the
-      output in the terminal's scrollback once it is closed. Set `self.use_builtin_pager = False` to
+      output in the terminal's scrollback once it is closed. The search match it last went to has a
+      style of its own, `Cmd2Style.PAGER_SEARCH_CURRENT`. Set `self.use_builtin_pager = False` to
       keep using the external `pager`/`pager_chop` commands.
     - On Windows, cmd2 now asks the console to process escape sequences, and no longer treats one
       which does as a legacy console. The Windows console host (`conhost.exe`) processes them only
