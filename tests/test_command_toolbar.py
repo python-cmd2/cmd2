@@ -1854,7 +1854,7 @@ def test_builtin_pager_text_is_let_go_of_when_it_closes(toolbar_app) -> None:
     class Tracked(command_toolbar.Pager):
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
-            made.extend(weakref.ref(part) for part in (self, self.text.buffer, self.text.lexer))
+            made.extend(weakref.ref(part) for part in (self, self.text.buffer, self._control.styled))
 
     def close(ui) -> None:
         if ui.full_screen:

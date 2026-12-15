@@ -1,26 +1,35 @@
 """Tests for the built-in pager view."""
 
+import asyncio
 import gc
 import random
+import re
 import threading
 import time
+import tracemalloc
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.data_structures import Point, Size
+from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.formatted_text import ANSI, fragment_list_to_text, to_formatted_text
 from prompt_toolkit.formatted_text.utils import split_lines
+from prompt_toolkit.input import DummyInput
 from prompt_toolkit.input.typeahead import get_typeahead
 from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.key_binding.bindings.page_navigation import load_page_navigation_bindings
 from prompt_toolkit.key_binding.defaults import load_key_bindings
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.utils import explode_text_fragments
+from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.styles import default_ui_style, merge_styles
 from rich.console import Console
 
@@ -35,8 +44,7 @@ def test_pager_styles_and_wrapping(chop) -> None:
     pager = Pager("\x1b[31m" + "界" * 40 + "\x1b[0m\n", chop=chop)
     assert pager.text.text == "界" * 40
     assert pager.text.read_only
-    lexer = pager.text.lexer.lex_document(pager.text.document)
-    assert "ansired" in lexer(0)[0][0]
+    assert "ansired" in line_getter(pager)(0)[0][0]
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -53,8 +61,7 @@ def test_pager_rich_hyperlinks(chop, terminator) -> None:
 
     pager = Pager(captured, chop=chop)
     assert pager.text.text == "click here after"
-    lexer = pager.text.lexer.lex_document(pager.text.document)
-    assert "ansired" in lexer(0)[0][0]
+    assert "ansired" in line_getter(pager)(0)[0][0]
     assert output_fits(captured, len("click here after"), 1, chop=chop)
     assert not output_fits(captured, len("click here after") - 1, 1, chop=chop)
 
@@ -82,10 +89,20 @@ def parsed_whole(text: str) -> tuple[str, list[list[tuple[str, str]]]]:
 
 def shown_by_pager(text: str) -> tuple[str, list[list[tuple[str, str]]]]:
     """Return the text of a pager's view, and each of its lines as the view styles it."""
-    view = Pager(text, chop=False).text
-    get_line = view.lexer.lex_document(view.document)
-    lines = [[(style, char) for style, char, *_ in get_line(number) if char] for number in range(view.document.line_count)]
-    return view.text, lines
+    pager = Pager(text, chop=False)
+    get_line = line_getter(pager)
+    return pager.text.text, [by_character(get_line(number)) for number in range(pager.text.document.line_count)]
+
+
+def line_getter(pager):
+    """Return a function which returns a line of a pager's text with its styles."""
+    lines = pager.text.document.lines
+    return lambda number: pager._control.styled.fragments(number, 0, len(lines[number]))
+
+
+def by_character(fragments) -> list[tuple[str, str]]:
+    """Return each character of a line with its style, which comes as the style and any number of characters."""
+    return [(style, char) for style, text, *_ in fragments for char in text]
 
 
 RICH = Console(force_terminal=True, color_system="truecolor", no_color=False, legacy_windows=False, width=60)
@@ -160,14 +177,13 @@ def test_pager_parses_only_the_lines_it_is_asked_for(monkeypatch) -> None:
     text = "\n".join(f"\x1b[32mrow {number}\x1b[0m of output" for number in range(5000))
 
     assert not output_fits(text, 80, 23, chop=False)
-    view = Pager(text, chop=False).text
+    get_line = line_getter(Pager(text, chop=False))
     assert parsed == []
 
-    get_line = view.lexer.lex_document(view.document)
-    assert [char for _, char, *_ in get_line(4999)] == list("row 4999 of output")
-    assert get_line(4999)[0][0] == "ansigreen"
+    # The parser is given one character for each run of them with a style.
+    assert get_line(4999) == [("ansigreen", "row 4999"), ("", " of output")]
     assert get_line(4999) is get_line(4999)
-    assert parsed == ["\x1b[32mrow 4999\x1b[0m of output"]
+    assert parsed == ["\x1b[32mx\x1b[0mx"]
 
 
 def test_pager_reads_the_text_before_a_line_once_to_find_the_style_it_starts_in(monkeypatch) -> None:
@@ -196,14 +212,14 @@ def test_pager_reads_the_text_before_a_line_once_to_find_the_style_it_starts_in(
     monkeypatch.setattr(pager_module, "_STYLE_STRIDE", stride)
     count = 20_000
     styled = Text("\x1b[1mheading\x1b[0m \x1b[4m\n" + "\n".join(f"line {number} of plain output" for number in range(count)))
-    lexer = pager_module._AnsiLexer(styled)
+    view = pager_module._StyledText(styled)
     monkeypatch.setattr(pager_module, "_SGR_RE", Sequences)
-    get_line = lexer.lex_document(mock.sentinel.document)
 
     # The last screen of the text, then the one before it, and then one from the middle.
     for first in (count - 22, count - 44, count // 2):
         for number in range(first, first + 22):
-            assert get_line(number)[0] == ("underline", "l")
+            line = f"line {number - 1} of plain output"
+            assert view.fragments(number, 0, len(line)) == [("underline", line)]
     # The text is read once, in each of the three ways it is looked through for a style. After that no more
     # of it is read for a line than is between two of the lines which a style is kept for.
     assert sum(read) < 3 * (len(styled) + 3 * 22 * stride)
@@ -219,12 +235,13 @@ def test_pager_finds_the_style_a_line_starts_in_from_the_nearest_line_it_is_know
     for _ in range(300):
         text = "".join(randomizer.choices([*whole, "a", "b ", "\n", "\n"], k=randomizer.randrange(120)))
         expected = parsed_whole(text)[1]
-        view = Pager(text, chop=False).text
-        get_line = view.lexer.lex_document(view.document)
+        pager = Pager(text, chop=False)
+        get_line = line_getter(pager)
+        count = pager.text.document.line_count
         # In no order, and more than once, as a reader who jumps about the text asks for them.
-        numbers = randomizer.choices(range(view.document.line_count), k=3 * view.document.line_count)
+        numbers = randomizer.choices(range(count), k=3 * count)
         for number in numbers:
-            assert [(style, char) for style, char, *_ in get_line(number) if char] == expected[number], (repr(text), number)
+            assert by_character(get_line(number)) == expected[number], (repr(text), number)
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -1798,6 +1815,116 @@ def test_pager_measures_a_control_character_of_a_chopped_line_as_it_is_drawn(too
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
+@contextmanager
+def drawing(pager):
+    """Let a pager's frames be made without an application which is running to show them."""
+
+    async def start() -> None:
+        # Drawing a buffer starts to load its history, which takes an event loop.
+        pager.text.buffer.load_history_if_not_yet_loaded()
+
+    layout = Layout(pager.container, focused_element=pager.text)
+    with set_app(Application(layout=layout, input=DummyInput(), output=DummyOutput())):
+        asyncio.run(start())
+        yield
+
+
+@pytest.mark.parametrize("chop", [False, True])
+@pytest.mark.parametrize(
+    "line", ["abcdefghij" * 5000, "\x1b[31mabcde\x1b[0mfghij" * 500 + "x" * 45_000], ids=["plain", "styled"]
+)
+def test_pager_takes_little_memory_to_show_a_screen_of_long_lines(chop, line) -> None:
+    """A window has room for a few of a long line's characters, which is no reason to make a fragment of every one.
+
+    A screen of chopped lines of 50,000 characters took 80 megabytes to open and 160 to look for something in.
+    """
+    pager = Pager("\n".join([line] * 22), chop=chop)
+
+    def draw() -> None:
+        content = pager._control.create_content(80, 22)
+        for number in range(22):
+            content.get_line(number)
+
+    with drawing(pager):
+        tracemalloc.start()
+        try:
+            draw()
+            opened = tracemalloc.get_traced_memory()[1]
+            pager._control.search_state.text = "absent"
+            tracemalloc.reset_peak()
+            draw()
+            searched = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    # All of the text is one megabyte.
+    assert max(opened, searched) < 8_000_000, (opened, searched)
+
+
+def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for() -> None:
+    """The lines a reader has been past are kept for the next frame, and were counted whatever their length."""
+    line = "\x1b[31ma\x1b[0mb" * 2000
+    pager = Pager("\n".join([line] * 200), chop=False)
+    get_line = line_getter(pager)
+    tracemalloc.start()
+    try:
+        for number in range(200):
+            get_line(number)
+        kept = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert kept < 20_000_000, kept
+    # The last one shown is still there for the next frame.
+    assert get_line(199) is get_line(199)
+
+
+def test_pager_styles_the_part_of_a_chopped_line_it_shows_as_it_would_the_whole_line() -> None:
+    """Only the part in the window is parsed and marked, and the styles and matches before it can reach into it."""
+    sequences = ["\x1b[31m", "\x1b[1m", "\x1b[4;32m", "\x1b[22m", "\x1b[0m", "\x1b[m"]
+    randomizer = random.Random(6)
+    for _ in range(200):
+        text = "".join(randomizer.choices([*sequences, "a", "a", "b", "\n"], k=randomizer.randrange(1, 120)))
+        searched = randomizer.choice(["a", "aa", "aba", "absent"])
+        pager = Pager(text, chop=True)
+        pager._control.search_state.text = searched
+        expected = []
+        for line in parsed_whole(text)[1]:
+            marked = [(style, char, False) for style, char in line]
+            for match in re.finditer(searched, "".join(char for _, char in line)):
+                for column in range(*match.span()):
+                    marked[column] = (*marked[column][:2], True)
+            # The space which ends a line, as a place for the cursor after it.
+            expected.append([*marked, ("", " ", False)])
+        # The cursor is at the end of the text, which the pager does not scroll sideways to show.
+        pager.text.buffer.cursor_position = len(pager.text.text)
+        with drawing(pager):
+            for first in range(0, 40, 7):
+                pager._control.first_column = first
+                content = pager._control.create_content(10, 22)
+                for number, line in enumerate(expected):
+                    shown = [
+                        (style.replace(" class:search ", ""), char, "class:search" in style)
+                        for style, char in by_character(content.get_line(number))
+                    ]
+                    assert shown == (line[first : first + 10] or [("", " ", False)]), (text, searched, first, number)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_marks_what_is_selected_with_the_mouse(chop) -> None:
+    """An application can let prompt-toolkit have the mouse, and what it selects is then shown as selected."""
+    pager = Pager("first\n\nthird", chop=chop)
+    buffer = pager.text.buffer
+    buffer.cursor_position = 2
+    buffer.start_selection()
+    buffer.cursor_position = len("first\n\nth")
+    with drawing(pager):
+        content = pager._control.create_content(80, 22)
+        lines = [by_character(content.get_line(number)) for number in range(3)]
+    selected = ["".join(char for style, char in line if "class:selected" in style) for line in lines]
+    assert [text.rstrip() for text in selected] == ["rst", "", "th"]
+    # A line with nothing in it has a space to show that it is selected.
+    assert selected[1] == " "
+
+
 def test_pager_frame_of_chopped_lines_is_freed_when_the_next_one_is_drawn() -> None:
     """What a window shows of chopped lines is made anew for every frame, and holds the lines it was made from.
 
@@ -1949,6 +2076,102 @@ def test_pager_search_abort_keys(toolbar_app, key) -> None:
         keys.press("j", row=2)
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize("editing_mode", [EditingMode.EMACS, EditingMode.VI], ids=["emacs", "vi"])
+def test_pager_search_ignores_keys_which_are_not_about_what_is_typed(toolbar_app, editing_mode) -> None:
+    """prompt-toolkit clears the screen for Ctrl-L, for which it goes back to the one the pager is to leave as it was.
+
+    Ctrl-O submits what is typed as a prompt's line, and empties the field.
+    """
+    app, pipe, _ = toolbar_app
+    ui = app.main_session.app
+    ui.editing_mode = editing_mode
+    lines = [f"row {index:03d}" for index in range(100)]
+
+    def script(keys) -> None:
+        with (
+            mock.patch.object(ui.output, "quit_alternate_screen") as left,
+            mock.patch.object(ui.output, "erase_screen") as erased,
+        ):
+            keys.press("/row 0", row=0, top=0)
+            for key in ("\x0c", "\x0f"):
+                keys.press(key, row=0, top=0)
+                assert keys.pager.search.control.buffer.text == "row 0", repr(key)
+            assert not ui.pre_run_callables
+            keys.press("50\n", row=50)
+            left.assert_not_called()
+            erased.assert_not_called()
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_search_is_not_given_up_for_an_escape_which_begins_another_key(toolbar_app) -> None:
+    """A key pressed with Alt gave up the search, and then did to the text what the key does without Alt."""
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d}" for index in range(100)]
+
+    def script(keys) -> None:
+        field = keys.pager.search.control.buffer
+        keys.press("/row 0", row=0, top=0)
+        # Alt-f, Alt-q, Alt-Left, and Ctrl-A as a terminal with the kitty keyboard protocol sends it.
+        for sequence in ("\x1bf", "\x1bq", "\x1b[1;3D", "\x1b[97;5u"):
+            keys.press(sequence, row=0, top=0)
+            assert not keys.pager.closed.is_set(), repr(sequence)
+            assert field.text == "row 0", repr(sequence)
+        # A key which arrives with one of them, and after it, is typed.
+        keys.press("\x1bf5", row=0, top=29)
+        assert field.text == "row 05"
+        keys.press("0\n", row=50)
+        # Escape gives the search up, and a key pressed with Alt right after it is then none of the pager's.
+        keys.press("g/row 07", row=0)
+        keys.press("\x1b\x1bq", row=0, top=0)
+        assert not keys.pager.closed.is_set()
+        assert field.text == ""
+        keys.press("j", row=1)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_search_goes_to_the_match_which_was_shown_while_it_was_typed(toolbar_app, chop) -> None:
+    """The match shown for what is typed so far was found by prompt-toolkit, which finds a text again inside a match."""
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d} " + "x" * 200 for index in range(100)]
+    half = 40
+    lines[0] = "x" * (half - 2) + "anana more text"
+    lines[60] = "an ana"
+    lines[99] = "aaa"
+
+    def script(keys) -> None:
+        def shown() -> tuple[int, int, int]:
+            info = keys.pager.text.window.render_info
+            cursor = getattr(info.ui_content, "source_cursor", info.ui_content.cursor_position)
+            return cursor.y, cursor.x, info.vertical_scroll
+
+        def typed_and_accepted(search: str, match: tuple[int, int]) -> None:
+            keys.press(search, column=None)
+            previewed = shown()
+            # The match which is shown is marked apart from any other.
+            line = by_character(keys.pager.text.window.render_info.ui_content.get_line(match[0]))
+            current = "".join(char for style, char in line if "class:incsearch.current" in style)
+            assert (previewed[:2], current) == (match, search[1:])
+            keys.press("\n", row=match[0], column=None)
+            assert shown() == previewed
+
+        if chop:
+            # The first match starts left of the window, and the text is in it again past the edge.
+            keys.press("\x1b[C", row=0, column=half)
+            assert keys.pager.text.buffer.cursor_position == half
+            typed_and_accepted("/ana", (60, 3))
+        else:
+            typed_and_accepted("/ana", (0, half - 2))
+        # The match which the cursor is at is the one found.
+        typed_and_accepted("/ana", (60, 3) if chop else (0, half - 2))
+        keys.press("G", row=99, column=None)
+        typed_and_accepted("?aa", (99, 0))
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
 
 
 @pytest.mark.parametrize("chop", [False, True])

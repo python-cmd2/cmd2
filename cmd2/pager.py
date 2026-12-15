@@ -4,7 +4,8 @@ import re
 import threading
 from array import array
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Sequence
 from functools import lru_cache, partial
 from itertools import accumulate
 from typing import TYPE_CHECKING
@@ -14,7 +15,7 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import has_focus, is_searching, to_filter
-from prompt_toolkit.formatted_text import ANSI, fragment_list_to_text, to_formatted_text
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.formatted_text.base import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
@@ -28,18 +29,9 @@ from prompt_toolkit.layout.controls import (
     SearchBufferControl,
     UIContent,
 )
-from prompt_toolkit.layout.processors import (
-    HighlightIncrementalSearchProcessor,
-    HighlightSelectionProcessor,
-    Processor,
-    Transformation,
-    TransformationInput,
-)
 from prompt_toolkit.layout.screen import Char
-from prompt_toolkit.layout.utils import explode_text_fragments
-from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.mouse_events import MouseEvent
-from prompt_toolkit.search import SearchDirection, SearchState, start_search, stop_search
+from prompt_toolkit.search import SearchDirection, start_search, stop_search
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
@@ -64,10 +56,14 @@ _OTHER_ESCAPE_RE = re.compile(
     r"|\x01[^\x02]*(?:\x02|\Z)"
 )
 _RESETS = ("\x1b[0m", "\x1b[m")
-# How many lines keep their fragments. A screen shows far fewer.
-_PARSED_LINES = 1024
+# How many bytes, about, the fragments take which are kept of lines already shown, and how many each one takes
+# besides its text. A screen of chopped lines takes far fewer, and so do all but the longest wrapped ones.
+_PARSED_SIZE = 1 << 24
+_FRAGMENT_SIZE = 128
 # How many lines keep the rows they wrap onto.
 _MEASURED_LINES = 1024
+# How many lines keep where their matches are. A line can have as many as it has characters.
+_SEARCHED_LINES = 256
 # How many characters apart, at least, the lines are which the style they start in is kept for. The style
 # of any other line is found by reading the text from the nearest of them before it.
 _STYLE_STRIDE = 1 << 16
@@ -151,9 +147,35 @@ def _keys_begun_by_escape(data: str, after: Sequence[KeyPress]) -> tuple[int, bo
     return 1, False
 
 
-def _search_pattern(searched: SearchState) -> re.Pattern[str]:
-    """Return what finds the text which was searched for, as prompt-toolkit looks for it to mark it."""
-    return re.compile(re.escape(searched.text), re.IGNORECASE if searched.ignore_case() else 0)
+def _mark(fragments: StyleAndTextTuples, marks: Iterable[tuple[int, int, str]]) -> StyleAndTextTuples:
+    """Return fragments with a style added to some of their characters.
+
+    prompt-toolkit makes a fragment of each character of a line to do this. A line can have a great many
+    characters, and few of them are marked, so here the fragments are only divided where a mark begins or ends.
+
+    :param fragments: what to mark
+    :param marks: the first character of each mark, the one after its last, and the style it adds. They are in
+                  order, and none overlaps another.
+    """
+    marked: StyleAndTextTuples = []
+    rest = iter(marks)
+    mark = next(rest, None)
+    at = 0
+    for style, text, *_ in fragments:
+        end = at + len(text)
+        begin = at
+        while at < end:
+            while mark is not None and mark[1] <= at:
+                mark = next(rest, None)
+            if mark is None or mark[0] >= end:
+                stop, added = end, ""
+            elif mark[0] > at:
+                stop, added = mark[0], ""
+            else:
+                stop, added = min(mark[1], end), mark[2]
+            marked.append((style + added, text[at - begin : stop - begin]))
+            at = stop
+    return marked
 
 
 def text_columns(columns: int) -> int:
@@ -245,12 +267,13 @@ def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
     return True
 
 
-class _AnsiLexer(Lexer):
+class _StyledText:
     """Preserve captured Rich styles while searching and scrolling plain text.
 
     prompt-toolkit's ANSI parser makes a fragment of every character, which for a long text
     takes seconds and hundreds of bytes for each character. So a line is parsed when it is
-    asked for, which is when it is about to be shown.
+    asked for, which is when it is about to be shown, and no more of it than is. The parser is
+    given its styles and none of its characters.
     """
 
     def __init__(self, styled: str) -> None:
@@ -268,10 +291,63 @@ class _AnsiLexer(Lexer):
         # Lines the style they start in is known for, in order, and the sequences which set it. The text starts in none.
         self._known = [0]
         self._known_styles = [""]
-        self._parsed = lru_cache(maxsize=_PARSED_LINES)(self._parse)
+        # The parts of lines last asked for, the latest last, and how many bytes they take.
+        self._parsed: OrderedDict[tuple[int, int, int], StyleAndTextTuples] = OrderedDict()
+        self._parsed_size = 0
 
-    def _parse(self, number: int) -> StyleAndTextTuples:
-        return to_formatted_text(ANSI(self._styles_in_effect(number) + self._lines[number]))
+    def fragments(self, number: int, start: int, stop: int) -> StyleAndTextTuples:
+        """Return some of a line, as a fragment for each run of characters with the same style.
+
+        :param number: the line
+        :param start: the first character of it to return
+        :param stop: the character after the last one to return, which is no further on than the line's end
+        """
+        key = number, start, stop
+        fragments = self._parsed.get(key)
+        if fragments is not None:
+            self._parsed.move_to_end(key)
+            return fragments
+        self._parsed[key] = fragments = self._parse(number, start, stop)
+        self._parsed_size += self._size(key, fragments)
+        while self._parsed_size > _PARSED_SIZE and len(self._parsed) > 1:
+            self._parsed_size -= self._size(*self._parsed.popitem(last=False))
+        return fragments
+
+    @staticmethod
+    def _size(key: tuple[int, int, int], fragments: StyleAndTextTuples) -> int:
+        """Return how many bytes, about, some of a line takes to keep."""
+        _, start, stop = key
+        return stop - start + _FRAGMENT_SIZE * (1 + len(fragments))
+
+    def _parse(self, number: int, start: int, stop: int) -> StyleAndTextTuples:
+        """Return some of a line, with its styles parsed and none of its characters.
+
+        The parser is given one character in place of each run of them between two sequences. What it makes
+        of that character is the style of the run.
+        """
+        line = self._lines[number]
+        has_styles = "\x1b" in line
+        parsed = [self._styles_in_effect(number)]
+        runs: list[str] = []
+        # How much of the line has been read, and how many of the characters read are in the text.
+        read = before = 0
+        while before < stop:
+            sequence = _SGR_RE.search(line, read) if has_styles else None
+            end = len(line) if sequence is None else sequence.start()
+            run = line[read + max(0, start - before) : min(end, read + stop - before)]
+            if run:
+                runs.append(run)
+                parsed.append("x")
+            before += end - read
+            if sequence is None:
+                break
+            if not runs and sequence.group() in _RESETS:
+                # Nothing before this has a part in the style of what is asked for.
+                parsed.clear()
+            parsed.append(sequence.group())
+            read = sequence.end()
+        styles = to_formatted_text(ANSI("".join(parsed)))
+        return [(style, run) for (style, *_), run in zip(styles, runs, strict=True)]
 
     def _styles_in_effect(self, number: int) -> str:
         """Return the sequences which set the style a line starts in.
@@ -316,12 +392,6 @@ class _AnsiLexer(Lexer):
         later = "".join(_SGR_RE.findall(self._styled, since, stop))
         return later if since > start else styles + later
 
-    def lex_document(self, document: Document) -> Callable[[int], StyleAndTextTuples]:  # noqa: ARG002
-        def get_line(number: int) -> StyleAndTextTuples:
-            return self._parsed(number) if number < len(self._lines) else []
-
-        return get_line
-
 
 class _WrappedContent(UIContent):
     """What a window shows of a text, with each wrapped line as tall as the rows it is drawn on."""
@@ -330,10 +400,12 @@ class _WrappedContent(UIContent):
         """Take the place of the content a control made.
 
         :param content: what the control made
-        :param control: the control, which measures the lines
+        :param control: the control, which makes the lines and measures them
         """
+        lines = control.buffer.document.lines
         super().__init__(
-            get_line=content.get_line,
+            # The space which ends a line, as a place for the cursor after it, is one more character.
+            get_line=lambda number: control.line(number, 0, len(lines[number]) + 1),
             line_count=content.line_count,
             cursor_position=content.cursor_position,
             menu_position=content.menu_position,
@@ -381,85 +453,41 @@ class _ChoppedContent(UIContent):
         """Take the place of the content a control made.
 
         :param content: what the control made
-        :param control: the control, which says where the lines are cut
+        :param control: the control, which makes the lines and says where they are cut
         :param width: how many columns the window has
         """
         # Where the cursor is in the text, which the window is told in the columns it is given.
         self.source_cursor = cursor = content.cursor_position
-        whole = content.get_line
         first_column = control.first_column
         cut: dict[int, StyleAndTextTuples] = {}
 
         def get_line(number: int) -> StyleAndTextTuples:
             """Return what the window shows of a line, which it asks for more than once to draw a frame."""
             if number not in cut:
-                cut[number] = _cut_line(whole(number), *control.cut(number, first_column, width))
+                start, empty, stop = control.cut(number, first_column, width)
+                if start == stop:
+                    # The line ends left of the window. A window takes a click on a row it drew nothing on for
+                    # one on the first character of the text, so the row is given a space, which a click on the
+                    # row is then on.
+                    cut[number] = [("", " ")]
+                else:
+                    shown = control.line(number, start, stop)
+                    cut[number] = [("", " " * empty), *shown] if empty else shown
             return cut[number]
 
         start, empty, stop = control.cut(cursor.y, first_column, width)
         # A window scrolls sideways to show a cursor which is past what it is given of a line. The cursor is
         # only there at the end of the text, which the pager shows no more of a line for.
-        shown = max(0, min(cursor.x, stop - 1) - start)
+        column = empty + max(0, min(cursor.x, stop - 1) - start)
         # The lines are got by a function which does not refer to this object. One which did would keep each
         # frame, and the lines it was made from, until the garbage collector next looked for such objects.
         super().__init__(
             get_line=get_line,
             line_count=content.line_count,
-            cursor_position=Point(x=empty + shown, y=cursor.y),
+            cursor_position=Point(x=column, y=cursor.y),
             menu_position=content.menu_position,
             show_cursor=content.show_cursor,
         )
-
-
-def _cut_line(whole: StyleAndTextTuples, start: int, empty: int, stop: int) -> StyleAndTextTuples:
-    """Return what a window shows of a chopped line.
-
-    :param whole: the line
-    :param start: the first character shown
-    :param empty: how many empty columns are before it
-    :param stop: the character after the last one shown
-    """
-    if start == stop:
-        # The line ends left of the window. A window takes a click on a row it drew nothing on for one on the
-        # first character of the text, so the row is given a space, which a click on the row is then on.
-        return [("", " ")]
-    shown: StyleAndTextTuples = []
-    if empty:
-        shown.append(("", " " * empty))
-    at = 0
-    for style, text, *_ in whole:
-        end = at + len(text)
-        if end > start:
-            shown.append((style, text[max(0, start - at) : stop - at]))
-            if end >= stop:
-                break
-        at = end
-    return shown
-
-
-class _MarkMatches(Processor):
-    """Marks what was searched for, and the match which was last gone to apart from the others.
-
-    prompt-toolkit marks the match its cursor is in apart, with a style which is by default no different.
-    A pager's cursor is hidden, and goes with the text as it is scrolled, so it is in no match for long,
-    or in one which a key which scrolls happened to put it in.
-    """
-
-    def apply_transformation(self, transformation_input: TransformationInput) -> Transformation:
-        """Return the fragments of a line with the styles of its matches added to them."""
-        control = transformation_input.buffer_control
-        fragments = transformation_input.fragments
-        if control.search_state.text:
-            found = control.found if isinstance(control, _PagerControl) else None
-            line_start = transformation_input.document.translate_row_col_to_index(transformation_input.lineno, 0)
-            fragments = explode_text_fragments(fragments)
-            for match in _search_pattern(control.search_state).finditer(fragment_list_to_text(fragments)):
-                style = " class:search "
-                if line_start + match.start() == found:
-                    style += f"class:{Cmd2Style.PAGER_SEARCH_CURRENT} "
-                for column in range(*match.span()):
-                    fragments[column] = (fragments[column][0] + style, fragments[column][1])
-        return Transformation(fragments)
 
 
 class _PagerControl(BufferControl):
@@ -467,29 +495,35 @@ class _PagerControl(BufferControl):
 
     Wrapped lines are measured by the rows they are drawn on. Chopped ones are cut to what a window
     shows of them, which a window given the whole of them would have to do for itself.
+
+    The styles of a line and the marks in it are added here too, and not by a lexer and processors.
+    Those are given a whole line to work on, and prompt-toolkit's make a fragment of each of its characters.
     """
 
-    def __init__(self, buffer: Buffer, lexer: Lexer, search_buffer_control: SearchBufferControl, *, chop: bool) -> None:
+    def __init__(self, buffer: Buffer, styled: _StyledText, search_buffer_control: SearchBufferControl, *, chop: bool) -> None:
         """Draw a buffer as a TextArea's own control does.
 
         :param buffer: the text
-        :param lexer: what styles it
+        :param styled: the same text with its styles
         :param search_buffer_control: where what to search for is typed
         :param chop: whether lines are cut off at the sides of the window, and not wrapped
         """
         super().__init__(
             buffer=buffer,
-            lexer=lexer,
-            # As a TextArea's own control marks its text, but for the matches of the last search.
-            input_processors=[_MarkMatches(), HighlightIncrementalSearchProcessor(), HighlightSelectionProcessor()],
             include_default_input_processors=False,
             search_buffer_control=search_buffer_control,
-            preview_search=True,
+            # The match for what is typed is found here, as the search will find it once it is accepted.
+            preview_search=False,
         )
         self.chop = chop
+        self.styled = styled
         self._search_field = search_buffer_control
         # Where the match begins which a search last went to, or None if the last search found nothing.
         self.found: int | None = None
+        # What has been typed of a search when the text was last drawn, and where the match begins which the search
+        # goes to if it is accepted as it is.
+        self._typed = ""
+        self._previewed: int | None = None
         # How many columns of chopped lines are left of the window. The window's own count of them stays at
         # none, since it is given no more of a line than it shows.
         self.first_column = 0
@@ -498,6 +532,9 @@ class _PagerControl(BufferControl):
         self.row_starts = lru_cache(maxsize=_MEASURED_LINES)(self._measure)
         self.cut = lru_cache(maxsize=_MEASURED_LINES)(self._cut)
         self._width_before = lru_cache(maxsize=_MEASURED_LINES)(self._measure_before)
+        self._matches = lru_cache(maxsize=_SEARCHED_LINES)(self._search_line)
+        # The match for what is typed is looked for again for every frame, and can be a long way off.
+        self.find = lru_cache(maxsize=1)(self._find)
 
     def _measure(self, number: int, width: int) -> Sequence[int]:
         """Return the column each row of a line starts at in a window of a width."""
@@ -540,40 +577,138 @@ class _PagerControl(BufferControl):
     def create_content(self, width: int, height: int, preview_search: bool = False) -> UIContent:
         """Return what to show, as BufferControl makes it but for how tall wrapped lines are and how much of chopped ones."""
         content = super().create_content(width, height, preview_search)
+        document = self.buffer.document
+        # How much there is to show of what is at the cursor: a match which a search went to, for as long as nothing
+        # else has moved the cursor. A click or a key which scrolls can put it where a match starts too, and neither
+        # is to show more of the line for that.
+        length = len(self.search_state.text) if self.found == self.buffer.cursor_position else 0
+        self._typed, self._previewed = "", None
+        if get_app().layout.search_target_buffer_control is self:
+            self._typed = self._search_field.buffer.text
+        if self._typed:
+            backward = self.search_state.direction == SearchDirection.BACKWARD
+            self._previewed = self.find(self._typed, self.buffer.cursor_position, backward=backward, at=True)
+        if self._previewed is not None:
+            # The match for what is typed is shown as if the cursor were at it, wherever the cursor is.
+            row, column = document.translate_index_to_position(self._previewed)
+            content.cursor_position = Point(x=column, y=row)
+            length = len(self._typed)
         if not self.chop:
             return _WrappedContent(content, self)
         cursor = content.cursor_position
-        lines = self.buffer.document.lines
+        lines = document.lines
         if (cursor.y, cursor.x) != (len(lines) - 1, len(lines[-1])):
             # As a window does, scroll sideways no further than shows the cursor, wherever a search put it. That
             # is at the start of a match, which is shown to its end if the window has room for it. The end of the
             # text is where a jump to it puts the cursor, to look for a match from, and is the end of nothing
             # which the reader asked to see more of.
             before = self._width_before(cursor.y, cursor.x)
-            end = self._width_before(cursor.y, self._match_end(cursor))
+            end = self._width_before(cursor.y, cursor.x + length)
             self.first_column = max(min(self.first_column, before), before + 1 - max(1, width), min(before, end - width))
         self._width = width
         return _ChoppedContent(content, self, width)
 
-    def _match_end(self, cursor: Point) -> int:
-        """Return the column after the match which the cursor is shown at the start of, or the cursor's own at no match.
+    def line(self, number: int, start: int, stop: int) -> StyleAndTextTuples:
+        """Return some of a line as it is shown, with its styles and with its matches and what is selected marked.
 
-        The cursor is shown at a match while a search for it is typed, wherever the cursor is. It is at one
-        once a search has gone to it, and until anything else moves it. A click or a key which scrolls can
-        put it where a match starts too, and neither is to show more of the line for that.
-
-        :param cursor: where the cursor is shown
+        :param number: the line
+        :param start: the first character of it to return
+        :param stop: the character after the last one to return. The space which ends a line, as a place for the
+                     cursor after it, counts as a character of it.
         """
-        searched = self.search_state
-        if get_app().layout.search_target_buffer_control is self:
-            text = self._search_field.buffer.text
-        elif self.found == self.buffer.cursor_position:
-            text = searched.text
-        else:
-            return cursor.x
-        pattern = _search_pattern(SearchState(text, ignore_case=searched.ignore_case))
-        match = pattern.match(self.buffer.document.lines[cursor.y], cursor.x)
-        return match.end() if match else cursor.x
+        document = self.buffer.document
+        length = len(document.lines[number])
+        fragments = self.styled.fragments(number, start, min(stop, length))
+        if stop > length:
+            fragments = [*fragments, ("", " ")]
+        line_start = document.translate_row_col_to_index(number, 0)
+        for text, gone_to, name, current in (
+            # Every match is marked, and the one which was last gone to apart from the others. The cursor does not
+            # say which that is: it is hidden, and goes with the text as it is scrolled.
+            (self.search_state.text, self.found, "search", Cmd2Style.PAGER_SEARCH_CURRENT),
+            (self._typed, self._previewed, "incsearch", "incsearch.current"),
+        ):
+            if text:
+                fragments = _mark(
+                    fragments,
+                    (
+                        (
+                            match - start,
+                            match + len(text) - start,
+                            f" class:{name} " + (f"class:{current} " if line_start + match == gone_to else ""),
+                        )
+                        for match in self._matches(text, number, start, stop)
+                    ),
+                )
+        selected = document.selection_range_at_line(number)
+        if selected is not None:
+            # A line with nothing in it is shown as selected by the space which ends it.
+            first, last = selected if length else (0, 1)
+            fragments = _mark(fragments, [(first - start, last - start, " class:selected ")])
+        return fragments
+
+    def _pattern(self, text: str) -> re.Pattern[str]:
+        """Return what finds a text as prompt-toolkit's search does, which leaves case out of it if it is told to."""
+        return re.compile(re.escape(text), re.IGNORECASE if self.search_state.ignore_case() else re.NOFLAG)
+
+    def _search_line(self, text: str, number: int, start: int, stop: int) -> Sequence[int]:
+        """Return where the matches in a line begin which some of it has any of.
+
+        A match begins after the end of the one before, so they are counted from the start of the line.
+
+        :param text: what to look for
+        :param number: the line
+        :param start: the first character of the part of it to return the matches of
+        :param stop: the character after the last one of that part
+        """
+        matches = self._pattern(text).finditer(self.buffer.document.lines[number], 0, stop + len(text) - 1)
+        return array("Q", (match.start() for match in matches if match.end() > start))
+
+    def _find(self, text: str, position: int, *, backward: bool, at: bool = False) -> int | None:
+        """Return where the match after a place in the buffer begins, or the one before it, or None if there is none.
+
+        The matches are the ones which are marked: in each line, the first one, and then the first after the
+        end of each. The text can be found again inside one of those, as "aa" is one character on in "aaa".
+        prompt-toolkit's search goes to such a match forwards and not backwards, and from the end of a line
+        backwards it finds the last "aa" of "aaa", which is not the one marked.
+
+        A search which reaches the end of the buffer goes on from its start, and the other way around.
+
+        :param text: what to look for
+        :param position: where to look from. Forwards, no match which begins there or before is found
+                         without going around. Backwards, none which ends after there is.
+        :param backward: whether to look for the match before, and not the one after
+        :param at: whether a match which begins where the search looks from is found forwards
+        """
+        pattern = self._pattern(text)
+        document = self.buffer.document
+        whole, lines = document.text, document.lines
+
+        def marked(number: int) -> list[tuple[int, int]]:
+            return [match.span() for match in pattern.finditer(lines[number])]
+
+        row, column = document.translate_index_to_position(position)
+        line_start = position - column
+        if backward:
+            before = [start for start, end in marked(row) if end <= column]
+            if before:
+                return line_start + before[-1]
+            # In a line before this one, or else the last one there is.
+            for limit in (line_start, len(whole)):
+                offset = Document(whole, limit).find_backwards(text, ignore_case=self.search_state.ignore_case())
+                if offset is not None:
+                    row = document.translate_index_to_position(limit + offset)[0]
+                    return document.translate_row_col_to_index(row, marked(row)[-1][0])
+            return None
+        after = [start for start, _ in marked(row) if start > column - at]
+        if after:
+            return line_start + after[0]
+        # In a line after this one, or else the first one there is.
+        match = pattern.search(whole, line_start + len(lines[row])) or pattern.search(whole)
+        if match is None:
+            return None
+        row = document.translate_index_to_position(match.start())[0]
+        return document.translate_row_col_to_index(row, marked(row)[0][0])
 
     def mouse_handler(self, mouse_event: MouseEvent) -> "NotImplementedOrNone":
         """Handle a click, which a window reports by the character it was on of the line it was given."""
@@ -603,10 +738,8 @@ class Pager:
         self.chop = chop
         styled, plain = _styled_and_plain(text)
         self.search = SearchToolbar()
-        lexer = _AnsiLexer(styled)
         self.text = TextArea(
             text=plain,
-            lexer=lexer,
             read_only=True,
             wrap_lines=not chop,
             search_field=self.search,
@@ -615,7 +748,7 @@ class Pager:
         )
         # A TextArea makes its own control, which takes a wrapped line for as tall as prompt-toolkit does
         # and gives a window the whole of a chopped one.
-        self._control = _PagerControl(self.text.buffer, lexer, self.search.control, chop=chop)
+        self._control = _PagerControl(self.text.buffer, _StyledText(styled), self.search.control, chop=chop)
         self.text.control = self.text.window.content = self._control
         self.text.window.always_hide_cursor = to_filter(True)
         # The frame after which a key which scrolls last set the window's offsets, and where it put the cursor.
@@ -659,17 +792,24 @@ class Pager:
         def close(event: KeyPressEvent) -> None:  # noqa: ARG001
             self.on_close()
 
+        def begun_by_escape(event: KeyPressEvent) -> tuple[list[KeyPress], bool]:
+            """Return the keys which an Escape began, and whether it was pressed for itself."""
+            typed = [press for press in event.key_processor.input_queue if press.key not in _NOT_TYPED]
+            count, pressed = _keys_begun_by_escape(event.key_sequence[-1].data, typed)
+            return typed[:count], pressed
+
+        def drop(event: KeyPressEvent, presses: list[KeyPress]) -> None:
+            for press in presses:
+                event.key_processor.input_queue.remove(press)
+
         @bindings.add("escape", filter=focused, eager=True)
         def escape(event: KeyPressEvent) -> None:
             # A terminal sends Escape for the key itself. It also sends it before a key which is pressed with
             # Alt, and to begin a key which prompt-toolkit has no name for. The pager has no use for such a
             # key, and closed by its Escape would leave the rest of it for the next prompt. A key which
             # arrived after that is one of its own, and is handled as it would be had it arrived later.
-            queue = event.key_processor.input_queue
-            typed = [press for press in queue if press.key not in _NOT_TYPED]
-            begun, pressed = _keys_begun_by_escape(event.key_sequence[-1].data, typed)
-            for press in typed[:begun]:
-                queue.remove(press)
+            begun, pressed = begun_by_escape(event)
+            drop(event, begun)
             if pressed:
                 self.on_close()
 
@@ -767,7 +907,9 @@ class Pager:
             # it can be the one the cursor is at.
             buffer = self.text.buffer
             backward = searched.direction == SearchDirection.BACKWARD
-            found = self._find(buffer.cursor_position, backward=backward, at=True) if searched.text else None
+            found = None
+            if searched.text:
+                found = self._control.find(searched.text, buffer.cursor_position, backward=backward, at=True)
             if found is None or found == buffer.cursor_position:
                 # Nothing was found, or the match which the cursor is at. Something else can have been, and
                 # been shown, before all of what to look for was typed.
@@ -777,6 +919,16 @@ class Pager:
             self._control.found = found
 
         @bindings.add("escape", filter=is_searching, eager=True)
+        def escape_search(event: KeyPressEvent) -> None:
+            # As for the text, only the key itself gives the search up, and not one which begins another key. That
+            # one is no part of what to look for, nor is what it begins a key for the text. A second Escape is left
+            # for the text, which then has the focus.
+            begun, pressed = begun_by_escape(event)
+            if pressed:
+                give_up(event)
+            else:
+                drop(event, begun)
+
         @bindings.add("c-c", filter=is_searching)
         @bindings.add("c-g", filter=is_searching)
         def give_up(event: KeyPressEvent) -> None:  # noqa: ARG001
@@ -785,7 +937,9 @@ class Pager:
 
         # While a search is typed, prompt-toolkit goes to the next match with these keys, or to the one before.
         # That moves the cursor and says which way the search goes, and neither is undone by giving the search up.
-        for key in ("up", "down", "c-r", "c-s"):
+        # Ctrl-L clears the screen, for which prompt-toolkit first goes back to the one which is to be as it was once
+        # the pager is closed. Ctrl-O submits what is typed as a prompt's line.
+        for key in ("up", "down", "c-r", "c-s", "c-l", "c-o"):
             bindings.add(key, filter=is_searching)(ignore)
 
     @staticmethod
@@ -827,59 +981,13 @@ class Pager:
             # Nothing has been searched for. A search for no text finds it wherever it starts, and wraps around.
             return
         backward = (self._direction == SearchDirection.BACKWARD) != reverse
-        found = self._find(self._search_start(buffer, backward=backward), backward=backward)
+        found = self._control.find(searched.text, self._search_start(buffer, backward=backward), backward=backward)
         if found is not None:
             # The only match there is can be where the search started from, which is not where the cursor is
             # once a key which scrolls has moved it.
             buffer.cursor_position = found
             self._jumped = True
             self._control.found = found
-
-    def _find(self, position: int, *, backward: bool, at: bool = False) -> int | None:
-        """Return where the match after a place in the text begins, or the one before it, or None if nothing matches.
-
-        The matches are the ones which are marked: in each line, the first one, and then the first after the
-        end of each. The text can be found again inside one of those, as "aa" is one character on in "aaa".
-        prompt-toolkit's search goes to such a match forwards and not backwards, and from the end of a line
-        backwards it finds the last "aa" of "aaa", which is not the one marked.
-
-        A search which reaches the end of the text goes on from its start, and the other way around.
-
-        :param position: where to look from. Forwards, no match which begins there or before is found
-                         without going around. Backwards, none which ends after there is.
-        :param backward: whether to look for the match before, and not the one after
-        :param at: whether a match which begins where the search looks from is found forwards
-        """
-        searched = self._control.search_state
-        pattern = _search_pattern(searched)
-        document = self.text.buffer.document
-        text, lines = document.text, document.lines
-
-        def marked(number: int) -> list[tuple[int, int]]:
-            return [match.span() for match in pattern.finditer(lines[number])]
-
-        row, column = document.translate_index_to_position(position)
-        line_start = position - column
-        if backward:
-            before = [start for start, end in marked(row) if end <= column]
-            if before:
-                return line_start + before[-1]
-            # In a line before this one, or else the last one in the text.
-            for limit in (line_start, len(text)):
-                offset = Document(text, limit).find_backwards(searched.text, ignore_case=searched.ignore_case())
-                if offset is not None:
-                    row = document.translate_index_to_position(limit + offset)[0]
-                    return document.translate_row_col_to_index(row, marked(row)[-1][0])
-            return None
-        after = [start for start, _ in marked(row) if start > column - at]
-        if after:
-            return line_start + after[0]
-        # In a line after this one, or else the first one in the text.
-        match = pattern.search(text, line_start + len(lines[row])) or pattern.search(text)
-        if match is None:
-            return None
-        row = document.translate_index_to_position(match.start())[0]
-        return document.translate_row_col_to_index(row, marked(row)[0][0])
 
     def _search_start(self, buffer: Buffer, *, backward: bool) -> int:
         """Return where the next match is looked for from.
