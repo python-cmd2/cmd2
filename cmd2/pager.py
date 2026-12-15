@@ -794,7 +794,14 @@ class Pager:
 
         def begun_by_escape(event: KeyPressEvent) -> tuple[list[KeyPress], bool]:
             """Return the keys which an Escape began, and whether it was pressed for itself."""
-            typed = [press for press in event.key_processor.input_queue if press.key not in _NOT_TYPED]
+            queue = event.key_processor.input_queue
+            typed = [press for press in queue if press.key not in _NOT_TYPED]
+            if all(press.data == "\x1b" for press in typed):
+                # prompt-toolkit holds the last of several Escapes for half a second, to see if it begins another key.
+                # The pager is closed by then, and it would come to the next prompt, alone or with the next key typed.
+                while held := event.app.input.flush_keys():
+                    queue.extend(held)
+                    typed.extend(held)
             count, pressed = _keys_begun_by_escape(event.key_sequence[-1].data, typed)
             return typed[:count], pressed
 

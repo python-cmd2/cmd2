@@ -2327,12 +2327,25 @@ def test_pager_looks_for_no_match_before_anything_has_been_searched_for(toolbar_
 
 @pytest.mark.parametrize(
     "key",
-    ["\x1b", "\x03", "q", "\x1b\x1b", "\x1b\x1b[5;1R", "\x1b\x1bq", "\x1b[1;3Dq", "\x1bvq"],
+    [
+        "\x1b",
+        "\x03",
+        "q",
+        "\x1b\x1b",
+        "\x1b\x1b\x1b",
+        "/row\x1b\x1b",
+        "\x1b\x1b[5;1R",
+        "\x1b\x1bq",
+        "\x1b[1;3Dq",
+        "\x1bvq",
+    ],
     ids=[
         "escape",
         "ctrl-c",
         "q",
         "escape twice",
+        "escape three times",
+        "escape twice in a search",
         "escape and a report from the terminal",
         "escape and a key pressed with alt",
         "alt-left and q",
@@ -2366,7 +2379,8 @@ def test_pager_close_keys(toolbar_app, monkeypatch, key) -> None:
         send_keys(app, pipe, key)
         if not closed.wait(5):
             # Rescue the blocked main thread so this fails as an assertion, not a hang.
-            send_keys(app, pipe, "q")
+            # An Escape which prompt-toolkit still holds takes the first key for one pressed with Alt.
+            send_keys(app, pipe, "qq")
             raise AssertionError(f"{key!r} did not close the pager")
 
     app.main_session.app.after_render += observe
@@ -2380,6 +2394,8 @@ def test_pager_close_keys(toolbar_app, monkeypatch, key) -> None:
         finally:
             closed.set()
         interaction.result(timeout=10)
+    # Nothing is held back either, to come with the next key which is typed.
+    assert pipe.flush_keys() == []
     assert get_typeahead(pipe) == []
 
 
