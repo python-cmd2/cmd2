@@ -65,6 +65,8 @@ _STYLE_STRIDE = 1 << 16
 # which sets styles and never resets them, where keeping them for many lines would take more than the text.
 _STYLE_LIMIT = 1 << 12
 
+# What a window draws for each character which it does not draw as itself.
+_DRAWN_AS = str.maketrans(Char.display_mappings)
 # What the terminal reports and what the mouse does, which come as keys and are prompt-toolkit's to handle.
 _NOT_TYPED = frozenset({Keys.CPRResponse, Keys.Vt100MouseEvent, Keys.WindowsMouseEvent, Keys.ScrollUp, Keys.ScrollDown})
 
@@ -110,10 +112,18 @@ def text_columns(columns: int) -> int:
     return max(1, columns - 1)
 
 
+def _char_width(char: str) -> int:
+    """Return how many columns a window draws a character on.
+
+    A terminal gives a control character no column. A window draws one as two characters or more, such as ^@.
+    """
+    return get_cwidth(Char.display_mappings.get(char, char))
+
+
 def _width(text: str) -> int:
-    """Return how many columns a text takes."""
+    """Return how many columns a window draws a text on."""
     # Every character of most text takes a column, which is much quicker to find out than to add them all up.
-    return len(text) if text.isascii() and text.isprintable() else get_cwidth(text)
+    return len(text) if text.isascii() and text.isprintable() else get_cwidth(text.translate(_DRAWN_AS))
 
 
 def _column_at_width(line: str, width: int) -> int:
@@ -124,7 +134,7 @@ def _column_at_width(line: str, width: int) -> int:
     for column, char in enumerate(line):
         if used >= width:
             return column
-        used += get_cwidth(char)
+        used += _char_width(char)
     return len(line)
 
 
@@ -142,12 +152,10 @@ def _row_starts(text: str, width: int) -> Sequence[int]:
     if text.isascii() and text.isprintable():
         # Every character takes a column.
         return range(0, max(1, len(text)), width)
-    # A window draws a control character as more than one character.
-    drawn = Char.display_mappings
     starts = [0]
     used = 0
     for column, char in enumerate(text):
-        size = get_cwidth(drawn.get(char, char))
+        size = _char_width(char)
         if used + size > width:
             starts.append(column)
             used = 0
@@ -326,11 +334,14 @@ class _ChoppedContent(UIContent):
         self._width = width
         self._first_column = control.first_column
         self._cut: dict[int, StyleAndTextTuples] = {}
-        start, empty, _ = control.cut(cursor.y, self._first_column, width)
+        start, empty, stop = control.cut(cursor.y, self._first_column, width)
+        # A window scrolls sideways to show a cursor which is past what it is given of a line. The cursor is
+        # only there at the end of the text, which the pager shows no more of a line for.
+        shown = max(0, min(cursor.x, stop - 1) - start)
         super().__init__(
             get_line=self._get_line,
             line_count=content.line_count,
-            cursor_position=Point(x=empty + max(0, cursor.x - start), y=cursor.y),
+            cursor_position=Point(x=empty + shown, y=cursor.y),
             menu_position=content.menu_position,
             show_cursor=content.show_cursor,
         )
@@ -420,7 +431,7 @@ class _PagerControl(BufferControl):
             return start, empty, min(start + room, len(line) + 1)
         stop = start
         while room > 0 and stop < len(line):
-            room -= get_cwidth(line[stop])
+            room -= _char_width(line[stop])
             stop += 1
         return start, empty, stop + 1 if room > 0 else stop
 
@@ -429,12 +440,16 @@ class _PagerControl(BufferControl):
         content = super().create_content(width, height, preview_search)
         if not self.chop:
             return _WrappedContent(content, self)
-        # As a window does, scroll sideways no further than shows the cursor, wherever a jump or a search put it.
-        # A search puts it at the start of a match, which is shown to its end if the window has room for it.
         cursor = content.cursor_position
-        before = self._width_before(cursor.y, cursor.x)
-        end = self._width_before(cursor.y, self._match_end(cursor))
-        self.first_column = max(min(self.first_column, before), before + 1 - max(1, width), min(before, end - width))
+        lines = self.buffer.document.lines
+        if (cursor.y, cursor.x) != (len(lines) - 1, len(lines[-1])):
+            # As a window does, scroll sideways no further than shows the cursor, wherever a search put it. That
+            # is at the start of a match, which is shown to its end if the window has room for it. The end of the
+            # text is where a jump to it puts the cursor, to look for a match from, and is the end of nothing
+            # which the reader asked to see more of.
+            before = self._width_before(cursor.y, cursor.x)
+            end = self._width_before(cursor.y, self._match_end(cursor))
+            self.first_column = max(min(self.first_column, before), before + 1 - max(1, width), min(before, end - width))
         self._width = width
         return _ChoppedContent(content, self, width)
 
@@ -589,7 +604,14 @@ class Pager:
         @bindings.add("end", filter=focused)
         def last(event: KeyPressEvent) -> None:
             self._jumped = True
-            event.current_buffer.cursor_position = self._end(event.current_buffer)
+            buffer = event.current_buffer
+            buffer.cursor_position = len(buffer.text)
+            info = self.text.window.render_info
+            if self.chop and info is not None:
+                # Chopped lines stay where they are scrolled to sideways, if any line of the last screen reaches
+                # that far. The end of the widest of them is as far as there is anything to scroll to.
+                shown = buffer.document.lines[-info.window_height :]
+                self._control.first_column = min(self._control.first_column, max(map(_width, shown)))
 
         @bindings.add("/", filter=focused)
         def find(event: KeyPressEvent) -> None:  # noqa: ARG001
@@ -661,27 +683,6 @@ class Pager:
         window = self.text.window
         window.vertical_scroll, window.vertical_scroll_2, self._control.first_column = self._before_search
 
-    def _end(self, buffer: Buffer) -> int:
-        """Return where a jump to the end of the text puts the cursor.
-
-        That is the end of the text, unless its lines are chopped and the last one goes on past the window.
-        The window would scroll sideways to show the cursor there. So the cursor goes no further along the
-        line than the window shows of it, and a search back from there passes nothing which is shown.
-
-        :param buffer: the pager's text
-        """
-        info = self.text.window.render_info
-        end = len(buffer.text)
-        if not self.chop or info is None:
-            return end
-        line = buffer.document.lines[-1]
-        last = self._control.first_column + max(1, info.window_width) - 1
-        column = _column_at_width(line, last)
-        if _width(line[:column]) > last:
-            # A character two columns wide begins at the last column, and the cursor after it would be past the window.
-            column -= 1
-        return end - (len(line) - column)
-
     def _search_again(self, buffer: Buffer, *, reverse: bool) -> None:
         """Go to the next match, counted from the last one for as long as that is shown.
 
@@ -701,7 +702,7 @@ class Pager:
         if reverse:
             state = ~state
         scrolled_to = buffer.cursor_position
-        start = self._search_start(buffer)
+        start = self._search_start(buffer, backward=state.direction == SearchDirection.BACKWARD)
         buffer.cursor_position = start
         buffer.apply_search(state, include_current_position=False)
         if buffer.cursor_position == start:
@@ -711,8 +712,15 @@ class Pager:
             self._jumped = True
             self._control.found = buffer.cursor_position
 
-    def _search_start(self, buffer: Buffer) -> int:
-        """Return where the next match is looked for from."""
+    def _search_start(self, buffer: Buffer, *, backward: bool) -> int:
+        """Return where the next match is looked for from.
+
+        A search forwards finds nothing which begins where it starts from, or before. A search backwards
+        finds nothing which ends after where it starts from.
+
+        :param buffer: the pager's text
+        :param backward: whether the match before is looked for, and not the one after
+        """
         info = self.text.window.render_info
         if (
             info is None
@@ -724,18 +732,20 @@ class Pager:
         ):
             return buffer.cursor_position
         document = buffer.document
-        # One place before an edge, so that a match which begins at the edge is not passed.
+        # Forwards, one place before an edge, so that a match which begins at the edge is not passed. Backwards,
+        # the edge itself, which a match can end at.
+        before = 0 if backward else 1
         begin, end = self._shown(info)
         if self._origin < begin:
-            return begin - 1
+            return begin - before
         if self._origin >= end:
-            return end - 1
+            return end - before
         if self.chop:
             # The line is shown, which is not to say that all of it is.
             line, column = document.translate_index_to_position(self._origin)
             edge = self._side_passed(info, line, column)
             if edge is not None:
-                return document.translate_row_col_to_index(line, edge) - 1
+                return document.translate_row_col_to_index(line, edge) - before
         return self._origin
 
     def _shown(self, info: WindowRenderInfo) -> tuple[int, int]:
@@ -938,6 +948,9 @@ class Pager:
         :param offset: how many columns to scroll past
         """
         lines = buffer.document.lines
+        # A window shows no less than a screen of the text. So a line which is asked to be scrolled past can
+        # stay on the screen, and counts among the lines which do or do not reach the column.
+        top = max(0, min(top, len(lines) - info.window_height))
         widest, reach = top, -1
         for number in range(top, min(top + info.window_height, len(lines))):
             width = _width(lines[number])

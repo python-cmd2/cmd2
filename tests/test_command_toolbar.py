@@ -1518,18 +1518,24 @@ def test_builtin_pager_output_survives_a_toolbar_which_fails_while_paging(toolba
     assert app.main_session.app.layout is prompt_layout
 
 
-@pytest.mark.parametrize("runnable", [True, False], ids=["an external pager", "no external pager"])
+@pytest.mark.parametrize(
+    ("runnable", "status"),
+    [(True, 0), (False, 0), (True, 127)],
+    ids=["an external pager", "no external pager", "an external pager which turns out not to run"],
+)
 def test_builtin_pager_output_is_not_rendered_again_when_the_toolbar_fails_while_paging(
-    toolbar_app, monkeypatch, capsys, runnable
+    toolbar_app, monkeypatch, capsys, runnable, status
 ) -> None:
     """What the built-in pager was showing goes on as it was rendered, since rendering it again can give something else.
 
-    It goes to the external pager, or to the terminal if that pager is known not to run.
+    It goes to the external pager, or to the terminal if that pager is known not to run, or is found not to.
     """
     app, _, terminal = toolbar_app
     app.use_builtin_pager = True
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
+    # What a POSIX shell says of a pager it cannot find. On Windows that is told by looking for the program.
+    monkeypatch.setattr(app, "_pager_failed_to_start", lambda _command, returncode: returncode == 127)
     if not runnable:
         app._unrunnable_pagers.add(app.pager)
 
@@ -1541,7 +1547,7 @@ def test_builtin_pager_output_is_not_rendered_again_when_the_toolbar_fails_while
     app.main_session.bottom_toolbar = toolbar_text
     rows = [f"row {i:03d}" for i in range(100)]
     with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
-        external.return_value.returncode = 0
+        external.return_value.returncode = status
         app.ppaged(RendersOnce(*rows))
         assert not app._command_toolbar.is_active
 
@@ -1551,6 +1557,8 @@ def test_builtin_pager_output_is_not_rendered_again_when_the_toolbar_fails_while
         assert paged.decode().splitlines() == rows
     else:
         external.assert_not_called()
+    if status or not runnable:
+        assert app.pager in app._unrunnable_pagers
         written = terminal.getvalue()
         assert written[written.index("row 000") :].splitlines()[: len(rows)] == rows
     err = capsys.readouterr().err
