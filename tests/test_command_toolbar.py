@@ -1601,6 +1601,56 @@ def test_builtin_pager_output_survives_a_toolbar_which_failed_before_paging(tool
     assert "Traceback" not in err
 
 
+def test_builtin_pager_output_survives_a_toolbar_which_fails_as_it_is_measured(toolbar_app, monkeypatch, capsys) -> None:
+    """page() measures the toolbar to know how many rows are left for the text, which can call the toolbar's callback.
+
+    A callback which raises then ends the display, as one which raises for a frame does. The command is not
+    ended by it, and what it has to show goes on some other way.
+    """
+    app, _, _ = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    rows = [f"row {i:03d}" for i in range(100)]
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        call_in_ui = toolbar._call_in_ui
+        measure = toolbar.toolbar.preferred_height
+        measuring = False
+
+        def call_measuring(func):
+            def measured():
+                nonlocal measuring
+                measuring = True
+                try:
+                    return func()
+                finally:
+                    measuring = False
+
+            return call_in_ui(measured)
+
+        def preferred_height(*args):
+            # Only for page(), and not for the frames the display goes on drawing in the meantime.
+            if measuring:
+                raise ValueError("broken toolbar")
+            return measure(*args)
+
+        monkeypatch.setattr(toolbar, "_call_in_ui", call_measuring)
+        monkeypatch.setattr(toolbar.toolbar, "preferred_height", preferred_height)
+        external.return_value.returncode = 0
+        app.ppaged(RendersOnce(*rows))
+        assert not toolbar.is_active
+        app.poutput("the command carries on")
+
+    external.assert_called_once()
+    (paged,) = external.return_value.communicate.call_args.args
+    assert paged.decode().splitlines() == rows
+    err = capsys.readouterr().err
+    assert err.count("Bottom toolbar stopped after an error") == 1
+    assert "broken toolbar" in err
+    assert "Traceback" not in err
+
+
 def test_builtin_pager_gives_way_when_the_toolbar_stops_as_it_is_asked_to_page(toolbar_app, capsys) -> None:
     """The first thing page() asks of the toolbar's display is how many rows the toolbar takes."""
     app, _, _ = toolbar_app

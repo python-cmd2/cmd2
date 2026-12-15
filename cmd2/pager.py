@@ -474,6 +474,9 @@ class Pager:
         self.text.window.always_hide_cursor = to_filter(True)
         # The frame after which a key which scrolls last set the window's offsets, and where it put the cursor.
         self._placed: tuple[WindowRenderInfo, int] | None = None
+        # Whether a jump or a search has put the cursor where it is since a key which scrolls last did. Where
+        # the cursor is does not say: a match which begins the first line shown is where scrolling left it.
+        self._jumped = False
         # Where a jump or a search left the cursor, once a key which scrolls has moved it from there.
         self._origin: int | None = None
         # Which way the last search to be accepted went. prompt-toolkit's own note of that is changed by starting one.
@@ -501,10 +504,22 @@ class Pager:
             pass
 
         @bindings.add("q", filter=focused)
-        @bindings.add("escape", filter=focused, eager=True)
         @bindings.add("c-c", filter=focused)
         def close(event: KeyPressEvent) -> None:  # noqa: ARG001
             self.on_close()
+
+        @bindings.add("escape", filter=focused, eager=True)
+        def escape(event: KeyPressEvent) -> None:
+            # A terminal sends Escape for the key itself. It also sends it before a key which is pressed with
+            # Alt, and to begin a key which prompt-toolkit has no name for. What it begins arrives with it, as
+            # nothing typed after it does but a second Escape from a reader in a hurry. The pager has no use
+            # for such a key, and closed by its Escape would leave the rest of it for the next prompt.
+            queue = event.key_processor.input_queue
+            with_it = [press for press in queue if press.key not in _NOT_TYPED]
+            for press in with_it:
+                queue.remove(press)
+            if all(press.key == Keys.Escape for press in with_it):
+                self.on_close()
 
         for keys, pages in (
             ((" ", "pagedown", "f", "c-f"), 1.0),
@@ -540,13 +555,13 @@ class Pager:
         @bindings.add("g", filter=focused)
         @bindings.add("home", filter=focused)
         def first(event: KeyPressEvent) -> None:
-            self._origin = None
+            self._jumped = True
             event.current_buffer.cursor_position = 0
 
         @bindings.add("G", filter=focused)
         @bindings.add("end", filter=focused)
         def last(event: KeyPressEvent) -> None:
-            self._origin = None
+            self._jumped = True
             event.current_buffer.cursor_position = len(event.current_buffer.text)
 
         @bindings.add("/", filter=focused)
@@ -571,7 +586,7 @@ class Pager:
             # A search becomes the one which the next match is looked for by once it is accepted, and no
             # sooner. One which is given up, by whichever key, then leaves the last one as it was.
             self._direction = self._control.search_state.direction
-            self._origin = None
+            self._jumped = True
             accept_search()
 
         bindings.add("escape", filter=is_searching, eager=True)(search.abort_search)
@@ -613,7 +628,7 @@ class Pager:
             # Nothing else matches. A cursor left outside the window would scroll it.
             buffer.cursor_position = scrolled_to
         else:
-            self._origin = None
+            self._jumped = True
 
     def _search_start(self, buffer: Buffer) -> int:
         """Return where the next match is looked for from."""
@@ -622,7 +637,8 @@ class Pager:
             info is None
             or self._origin is None
             or self._placed is None
-            # A jump or a search has moved the cursor since it was scrolled.
+            # A jump or a search has moved the cursor since it was scrolled, as has a click if it is elsewhere.
+            or self._jumped
             or self._placed[1] != buffer.cursor_position
         ):
             return buffer.cursor_position
@@ -783,6 +799,7 @@ class Pager:
         window.vertical_scroll = line
         window.vertical_scroll_2 = target if is_tall(line) else 0
         self._placed = (info, buffer.cursor_position)
+        self._jumped = False
 
     def _scroll_horizontal(self, event: KeyPressEvent, direction: int) -> None:
         window = self.text.window
@@ -798,7 +815,7 @@ class Pager:
 
     def _leave(self, buffer: Buffer) -> None:
         """Note where the cursor is before scrolling moves it, if a jump or a search put it there."""
-        if self._placed is None or self._placed[1] != buffer.cursor_position:
+        if self._jumped or self._placed is None or self._placed[1] != buffer.cursor_position:
             self._origin = buffer.cursor_position
 
     def _window_shows_cursor(self, buffer: Buffer, info: WindowRenderInfo) -> bool:
@@ -852,3 +869,4 @@ class Pager:
         self.text.window.vertical_scroll = top
         self._control.first_column = min(offset, reach)
         self._placed = (info, buffer.cursor_position)
+        self._jumped = False

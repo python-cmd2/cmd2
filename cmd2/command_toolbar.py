@@ -665,6 +665,11 @@ class CommandToolbar:
             # The display stopped after an error of its own, such as one from the toolbar's callback, and has
             # reported it. The command carries on without a toolbar, and so without the pager it draws. That
             # can be before the pager opens: the text was rendered since the toolbar was found running.
+            thread = self._thread
+            if thread is not None:
+                # An error met while the toolbar was measured for the pager ends the display, which takes
+                # a moment more. The terminal is the command's once it has, to show the text some other way.
+                thread.join()
             return False
         return True
 
@@ -679,7 +684,13 @@ class CommandToolbar:
                 # drawn, and whatever is written above it now scrolls up by as many. One which has not been
                 # drawn yet takes a row at least, which is what the stdout proxy leaves for it too.
                 return max(1, self._toolbar_rows())
-            return self.toolbar.preferred_height(size.columns, size.rows).preferred
+            try:
+                return self.toolbar.preferred_height(size.columns, size.rows).preferred
+            except Exception as exc:
+                # The toolbar's callback raised, as it would have for the next frame. The display ends as it
+                # does then, and the command is told of the error it ended after, which page() takes as that.
+                self._loop_error(asyncio.get_running_loop(), {"exception": exc})
+                raise
 
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.

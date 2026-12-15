@@ -690,6 +690,39 @@ def test_pager_next_match_is_looked_for_from_a_match_at_the_top_of_the_window(to
 
 
 @pytest.mark.parametrize("chop", [False, True])
+def test_pager_next_match_is_counted_from_one_found_where_scrolling_left_the_cursor(toolbar_app, chop) -> None:
+    """A match which begins the first line shown is where the hidden cursor is already, and is the last match all the same.
+
+    Whether a search or a jump has moved the cursor since it was scrolled cannot be told from where the cursor is.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"ERROR {index:03d}" for index in range(100)]
+
+    def script(keys) -> None:
+        page = keys.pager.text.window.render_info.window_height - 1
+        keys.press("/ERROR\n", row=0, top=0)
+        keys.press(" ", top=page)
+        keys.press("n", row=page, top=page)
+        # A row down takes that match out of the window, and the next one is on the line which is now the first.
+        keys.press("j", top=page + 1)
+        keys.press("n", row=page + 1, top=page + 1)
+        # The same with a search which is typed again.
+        keys.press("j", top=page + 2)
+        keys.press("/ERROR\n", row=page + 2, top=page + 2)
+        keys.press("j", top=page + 3)
+        keys.press("n", row=page + 3, top=page + 3)
+        # And with a jump to the start, where the cursor was scrolled back to already.
+        keys.press("g", row=0, top=0)
+        keys.press("j", top=1)
+        keys.press("k", row=0, top=0)
+        keys.press("g", row=0, top=0)
+        keys.press("j", top=1)
+        keys.press("n", row=1, top=1)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+@pytest.mark.parametrize("chop", [False, True])
 def test_pager_next_match_is_looked_for_from_a_window_which_shows_the_end_of_the_text(toolbar_app, chop) -> None:
     """Nothing is under such a window. The only match is above it, where a search which finds none after it starts again."""
     app, pipe, _ = toolbar_app
@@ -1452,17 +1485,26 @@ def test_pager_looks_for_no_match_before_anything_has_been_searched_for(toolbar_
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
 
-@pytest.mark.parametrize("key", ["\x1b", "\x03", "q"], ids=["escape", "ctrl-c", "q"])
-def test_pager_close_keys(toolbar_app, key) -> None:
+@pytest.mark.parametrize(
+    "key",
+    ["\x1b", "\x03", "q", "\x1b\x1b", "\x1b\x1b[5;1R"],
+    ids=["escape", "ctrl-c", "q", "escape twice", "escape and a report from the terminal"],
+)
+def test_pager_close_keys(toolbar_app, monkeypatch, key) -> None:
     """Each close key ends the pager without leaving the keystroke for the next prompt.
 
     Escape is bound eagerly, and it is also the first byte of every arrow and page
     key. Closing on a bare Escape must therefore not come at the cost of the escape
     sequences that arrive with more bytes behind them.
+
+    What arrives with an Escape is not always a key it begins. A reader in a hurry presses it
+    twice, and the terminal can say where its cursor is at any time, which is not thrown away.
     """
     app, pipe, _ = toolbar_app
     entered = threading.Event()
     closed = threading.Event()
+    reported = threading.Event()
+    monkeypatch.setattr(app.main_session.app.renderer, "report_absolute_cursor_row", lambda _row: reported.set())
 
     def observe(ui) -> None:
         if ui.full_screen:
@@ -1484,10 +1526,37 @@ def test_pager_close_keys(toolbar_app, key) -> None:
         try:
             with app._command_toolbar_context():
                 app._command_toolbar.page("\n".join(f"row {index:03d}" for index in range(200)), chop=False)
+                closed.set()
+                assert not key.endswith("R") or reported.wait(5)
         finally:
             closed.set()
         interaction.result(timeout=10)
     assert get_typeahead(pipe) == []
+
+
+def test_pager_is_not_closed_by_an_escape_which_begins_another_key(toolbar_app) -> None:
+    """A terminal sends Escape before a key pressed with Alt, and to begin a key which prompt-toolkit has no name for.
+
+    The pager has no use for either. Closed by the Escape, it left the rest for the next prompt to take as typed.
+    """
+    app, pipe, _ = toolbar_app
+    lines = [f"row {index:03d} " + "col " * 40 for index in range(100)]
+
+    def script(keys) -> None:
+        info = keys.pager.text.window.render_info
+        half, page = info.window_width // 2, info.window_height - 1
+        # Scrolled down and to the right, so that a key which scrolled back either way would show.
+        keys.press("\x1b[C", top=0, column=half)
+        keys.press(" ", top=page, column=half)
+        # Alt-v, Alt-q, Alt-Left, and Ctrl-A as a terminal with the kitty keyboard protocol sends it,
+        # which ends in the letter the pager goes back half a page by.
+        for sequence in ("\x1bv", "\x1bq", "\x1b[1;3D", "\x1b[97;5u", "\x1b\x1bq"):
+            keys.press(sequence, top=page, column=half)
+            assert not keys.pager.closed.is_set(), repr(sequence)
+        # The pager still takes its own keys.
+        keys.press("j", top=page + 1, column=half)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
 # The keys the pager has a use for, or which the application showing it has: Ctrl-Z is the toolbar's.
