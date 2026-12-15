@@ -15,6 +15,14 @@ Redirecting the output of a `cmd2` command to a file works just like in POSIX sh
 If you need to include any of these redirection characters in your command, you can enclose them in
 quotation marks, `mycommand 'with > in the argument'`.
 
+The quotation marks can also be around part of an argument, as in `mycommand --sep="|"`, provided
+there is no whitespace between them. Quotation marks like these are never removed, so the argument
+is `--sep="|"` with them included. Where `cmd2` removes quotation marks for you, as the
+[argument parsing decorators](./argument_processing.md) do, it removes only those which enclose a
+whole argument, as in `mycommand --sep "|"`. Whitespace ends an argument which does not begin with a
+quotation mark, so the `|` in `mycommand --sep="a |b"` still starts a pipe. All of this applies to a
+command terminator such as `;` as well.
+
 ### Redirect to the clipboard
 
 `cmd2` output redirection supports an additional feature not found in most shells - if the file name

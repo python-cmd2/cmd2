@@ -697,6 +697,10 @@ class StatementParser:
         unquoted strings. Each run of punctuation characters is treated as a
         single token.
 
+        A token which begins with a quote is a quoted string, and so is a
+        section of a token between a quote and the next quote of the same
+        kind, as in ``--sep=";"``.
+
         :param tokens: the tokens as parsed by shlex
         :return: a new list of tokens, further split using punctuation
         """
@@ -728,7 +732,7 @@ class StatementParser:
 
                 # A quote only opens a quoted section when this token also contains its closing quote. shlex
                 # splits a quoted section containing whitespace into separate tokens, leaving the quotes unpaired.
-                if cur_char in constants.QUOTES and cur_char in cur_initial_token[cur_index + 1 :]:
+                if cur_char in constants.QUOTES and cur_initial_token.find(cur_char, cur_index + 1) != -1:
                     if cur_punc:
                         punctuated_tokens.append(new_token)
                         new_token = ""

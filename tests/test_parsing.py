@@ -111,6 +111,12 @@ def test_tokenize_default(default_parser, line, tokens) -> None:
         ('command a"b&c"d>e', ["command", 'a"b&c"d', ">", "e"]),
         # A quote without its closing quote in the same token does not hide punctuation
         ("it's;fine", ["it's", ";", "fine"]),
+        # shlex ends a token at whitespace unless the token begins with a quote, which leaves these quotes unpaired
+        ('command --pattern="a |b"', ["command", '--pattern="a', "|", 'b"']),
+        # A pair of apostrophes in one token is a pair of quotes
+        ("say don't>can't", ["say", "don't>can't"]),
+        # A token is scanned again after a quoted section closes
+        ('command a"|"b|c";"d;e', ["command", 'a"|"b', "|", 'c";"d', ";", "e"]),
     ],
 )
 def test_tokenize(parser, line, tokens) -> None:
@@ -432,6 +438,8 @@ def test_parse_embedded_quoted_punctuation(parser) -> None:
     statement = parser.parse('export --sep=";" --filter="a|b" > "out.csv"')
     assert statement.command == "export"
     assert statement.args == '--sep=";" --filter="a|b"'
+    # Quotes are only stripped from a token which they enclose, so these stay in the arguments
+    assert statement.argv == ["export", '--sep=";"', '--filter="a|b"']
     assert statement.terminator == ""
     assert statement.redirector == ">"
     assert statement.redirect_to == '"out.csv"'

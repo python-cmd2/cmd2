@@ -27,9 +27,12 @@
     - `Cmd.select()` now returns `None` when the selected entry's value is `None` in a terminal
       menu. Previously, the menu was displayed again each time that entry was selected. The numbered
       menu shown when there is no terminal already returned it.
-    - Punctuation inside quotes which are part of a larger token, such as the `;` in
-      `--sep=";"` or the `|` in `--pattern='a|b'`, no longer ends the command or starts a
-      redirection. Only a token that began with a quote was left alone before.
+    - Redirection characters and command terminators inside quotes which are part of a larger
+      argument, such as the `;` in `--sep=";"` or the `|` in `--pattern='a|b'`, no longer end the
+      command or start a redirection. Previously, only an argument which began with a quote was left
+      alone. The quotes must have no whitespace between them, and they remain part of the argument,
+      so use `--sep ";"` to pass `;` by itself. A pair of apostrophes in one argument counts as
+      quotes too, so `say don't>can't` no longer redirects to a file named `can't`.
 - Enhancements
     - `enable_bottom_toolbar=True` now keeps the toolbar visible and refreshing during command
       execution. Command output appears above it. A line of output left unfinished when a command
