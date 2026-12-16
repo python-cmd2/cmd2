@@ -2185,11 +2185,14 @@ def test_pager_measures_a_long_line_once_to_scroll_sideways(toolbar_app, monkeyp
         far = 2 * length + len("needle") - 80
         keys.press("/needle\n", row=0, column=far)
         keys.press("h", column=far - 40)
+        frames = len(keys.states)
         measured.clear()
         for presses in range(2, 6):
             keys.press("h", column=far - 40 * presses)
-        # A screen of text for each key, and what it takes to find where that begins in each line.
-        assert sum(measured) < 4 * 22 * 3 * pager_module._WIDTH_STRIDE
+        # A screen of text for each frame, and what it takes to find where that begins in each line. The toolbar
+        # is drawn again every so often, so the slower a key is handled the more frames there are.
+        frames = len(keys.states) - frames
+        assert sum(measured) < (frames + 1) * 22 * 3 * pager_module._WIDTH_STRIDE
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
@@ -2229,6 +2232,7 @@ def test_pager_looks_through_a_long_line_once_for_its_matches(toolbar_app, monke
         far = length - 80
         keys.press(f"?{searched}\n", column=far)
         keys.press("h", column=far - 40)
+        frames = len(keys.states)
         found.clear()
         for presses in range(2, 6):
             keys.press("h", column=far - 40 * presses)
@@ -2236,7 +2240,10 @@ def test_pager_looks_through_a_long_line_once_for_its_matches(toolbar_app, monke
             position = keys.pager.text.buffer.cursor_position
             keys.press(key, column=None)
             assert keys.pager.text.buffer.cursor_position != position
-        assert len(found) < 8 * 22 * 4 * 256
+        # A screen of matches for each frame, and the ones from the nearest place before it in each line. As above,
+        # there can be any number of frames.
+        frames = len(keys.states) - frames
+        assert len(found) < (frames + 1) * 22 * 2 * 256
 
     drive_pager(app, pipe, "\n".join(["a" * length] * 30), chop=True, script=script)
 
