@@ -30,6 +30,9 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Never
 from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.history import History
+from prompt_toolkit.input import Input
+from prompt_toolkit.key_binding.key_processor import KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.shortcuts import CompleteStyle
@@ -648,3 +651,57 @@ class Cmd2Lexer(Lexer):
             return tokens
 
         return get_line
+
+
+def _is_high_surrogate(key: str) -> bool:
+    """Return whether a key is the first of the two UTF-16 surrogates which stand for one character."""
+    return "\ud800" <= key <= "\udbff"
+
+
+def _is_low_surrogate(key: str) -> bool:
+    """Return whether a key is the second of the two UTF-16 surrogates which stand for one character."""
+    return "\udc00" <= key <= "\udfff"
+
+
+def _join_surrogates(text: str) -> str:
+    """Return text with each pair of surrogates in it made the one character they stand for."""
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+def join_surrogate_pairs(console_input: Input) -> None:
+    """Make a Windows console input read a character such as an emoji as one character.
+
+    A Windows console sends a character outside the Basic Multilingual Plane as two UTF-16
+    surrogates. prompt-toolkit joins them, but not where the console sends escape sequences
+    for keys, as Windows Terminal does. The halves are not equal to the character, and text
+    with them in it cannot be encoded to be printed or saved.
+
+    This works around https://github.com/prompt-toolkit/python-prompt-toolkit/issues/1978, and
+    changes nothing which is read once that is fixed.
+
+    :param console_input: the input to change, which every prompt that reads from it then shares
+    """
+    if "read_keys" in vars(console_input):
+        # Applications which run in one prompt-toolkit session share its input.
+        return
+    read_keys = console_input.read_keys
+    # The first half of a pair, until the read which gives the second
+    held: list[KeyPress] = []
+
+    def read_joined_keys() -> list[KeyPress]:
+        presses = [*held, *read_keys()]
+        held.clear()
+        if presses and _is_high_surrogate(presses[-1].key):
+            held.append(presses.pop())
+        joined: list[KeyPress] = []
+        for press in presses:
+            if joined and _is_high_surrogate(joined[-1].key) and _is_low_surrogate(press.key):
+                character = _join_surrogates(joined.pop().key + press.key)
+                joined.append(KeyPress(character, character))
+            elif press.key == Keys.BracketedPaste:
+                joined.append(KeyPress(press.key, _join_surrogates(press.data)))
+            else:
+                joined.append(press)
+        return joined
+
+    vars(console_input)["read_keys"] = read_joined_keys

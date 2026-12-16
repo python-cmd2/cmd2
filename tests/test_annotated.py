@@ -3095,6 +3095,49 @@ class TestActionTightening:
         """A non-Optional store_true/store_false still defaults to its natural absence value."""
         assert build_parser_from_function(_make_func(annotation)).parse_args([]).value is omit_value
 
+    @pytest.mark.parametrize(
+        ("command", "flag", "parsed"),
+        [
+            pytest.param("append", "--tag blue", ["blue"], id="append"),
+            pytest.param("extend", "--tag blue red", ["blue", "red"], id="extend"),
+            pytest.param("append_const", "--tag", ["blue"], id="append_const"),
+            pytest.param("root leaf", "--tag blue", ["blue"], id="subcommand"),
+        ],
+    )
+    def test_implicit_list_default_not_shared_across_calls(self, command, flag, parsed) -> None:
+        """A command that mutates the list supplied for an omitted flag does not affect later calls."""
+
+        class App(cmd2.Cmd):
+            def _report_then_mutate(self, tags: list[str]) -> None:
+                self.poutput(f"tags={tags}")
+                tags.append("mutated")
+
+            @with_annotated
+            def do_append(self, tags: Annotated[list[str], Option("--tag", action="append")]) -> None:
+                self._report_then_mutate(tags)
+
+            @with_annotated
+            def do_extend(self, tags: Annotated[list[str], Option("--tag", action="extend")]) -> None:
+                self._report_then_mutate(tags)
+
+            @with_annotated
+            def do_append_const(self, tags: Annotated[list[str], Option("--tag", const="blue")]) -> None:
+                self._report_then_mutate(tags)
+
+            @with_annotated(base_command=True)
+            def do_root(self, cmd2_subcommand_func) -> None:
+                cmd2_subcommand_func()
+
+            @with_annotated(subcommand_to="root")
+            def root_leaf(self, tags: Annotated[list[str], Option("--tag", action="append")]) -> None:
+                self._report_then_mutate(tags)
+
+        app = App()
+        app.stdout = cmd2.utils.StdSim(app.stdout)
+        assert run_cmd(app, command)[0] == ["tags=[]"]
+        assert run_cmd(app, command)[0] == ["tags=[]"]
+        assert run_cmd(app, f"{command} {flag}")[0] == [f"tags={parsed}"]
+
 
 # ---------------------------------------------------------------------------
 # const= on Option (store_const / append_const), inferred from the declared type

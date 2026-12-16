@@ -20,6 +20,9 @@ from prompt_toolkit.formatted_text import (
     to_formatted_text,
 )
 from prompt_toolkit.input.defaults import DummyInput
+from prompt_toolkit.input.vt100_parser import Vt100Parser
+from prompt_toolkit.key_binding.key_processor import KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.containers import Window
 from prompt_toolkit.layout.controls import BufferControl
@@ -1593,3 +1596,62 @@ class TestRichToPtStyle:
         style = Style(dim=False)
         pt_style = pt_utils.rich_to_pt_style(style)
         assert "nodim" in pt_style
+
+
+class ConsoleInput(DummyInput):
+    """An input which parses what each read of a Windows console gives, one UTF-16 code unit at a time, as prompt-toolkit does."""
+
+    def __init__(self, *reads: str) -> None:
+        self._reads = list(reads)
+        self._keys: list[KeyPress] = []
+        self._parser = Vt100Parser(self._keys.append)
+
+    def read_keys(self) -> list[KeyPress]:
+        if self._reads:
+            units = self._reads.pop(0).encode("utf-16-le", "surrogatepass")
+            for start in range(0, len(units), 2):
+                self._parser.feed(chr(int.from_bytes(units[start : start + 2], "little")))
+        keys = self._keys.copy()
+        self._keys.clear()
+        return keys
+
+
+# A character outside the Basic Multilingual Plane, and the two UTF-16 surrogates a Windows console sends for it
+ROCKET = "\U0001f680"
+HIGH, LOW = "\ud83d", "\ude80"
+
+
+def typed(*data: str) -> list[KeyPress]:
+    """Return the key presses of characters which are typed."""
+    return [KeyPress(text, text) for text in data]
+
+
+@pytest.mark.parametrize(
+    ("reads", "expected"),
+    [
+        pytest.param([f"a{ROCKET}b"], [typed("a", ROCKET, "b")], id="typed"),
+        pytest.param([ROCKET * 2], [typed(ROCKET, ROCKET)], id="two in a row"),
+        pytest.param(
+            [f"\x1b[200~a{ROCKET}b\x1b[201~"], [[KeyPress(Keys.BracketedPaste, f"a{ROCKET}b")]], id="bracketed paste"
+        ),
+        pytest.param([f"a{HIGH}", f"{LOW}b"], [typed("a"), typed(ROCKET, "b")], id="split over two reads"),
+        pytest.param([HIGH, "", LOW], [[], [], typed(ROCKET)], id="nothing read in between"),
+        pytest.param([f"{HIGH}a{LOW}"], [typed(HIGH, "a", LOW)], id="not a pair"),
+        pytest.param([HIGH, "a"], [[], typed(HIGH, "a")], id="never completed"),
+        pytest.param(["\xe9\u6f22\x1b[A"], [[*typed("\xe9", "\u6f22"), KeyPress(Keys.Up, "\x1b[A")]], id="other keys"),
+    ],
+)
+def test_join_surrogate_pairs(reads: list[str], expected: list[list[KeyPress]]) -> None:
+    """An emoji typed or pasted into a Windows console is read as one character."""
+    console = ConsoleInput(*reads)
+    pt_utils.join_surrogate_pairs(console)
+    assert [console.read_keys() for _ in reads] == expected
+
+
+def test_join_surrogate_pairs_only_wraps_once() -> None:
+    """An input which several applications share, as they do in one prompt-toolkit session, is changed only once."""
+    console = ConsoleInput()
+    pt_utils.join_surrogate_pairs(console)
+    read_keys = console.read_keys
+    pt_utils.join_surrogate_pairs(console)
+    assert console.read_keys is read_keys
