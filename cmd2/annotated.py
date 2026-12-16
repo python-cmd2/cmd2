@@ -1044,6 +1044,10 @@ class _NargsMode(enum.Enum):
     CLEAR = "clear"  # take one value per flag, so emit no nargs
 
 
+class _ImplicitList(list[Any]):
+    """Empty default supplied for an omitted list action, replaced by a plain list on every call."""
+
+
 @dataclass(frozen=True)
 class _ActionPolicy:
     """Declarative data for an explicit ``Option(action=...)``.
@@ -1555,18 +1559,18 @@ _ACTION_TABLE: dict[str, _ActionPolicy] = {
         requires=lambda a: a._is_list,
         requires_label="list[T]",
         nargs_mode=_NargsMode.CLEAR,
-        default_factory=list,
+        default_factory=_ImplicitList,
     ),
     "extend": _ActionPolicy(
         requires=lambda a: a._is_list,
         requires_label="list[T]",
-        default_factory=list,
+        default_factory=_ImplicitList,
     ),
     # const actions: shape (scalar vs list[T]) and the const value itself are validated by dedicated
     # _CONSTRAINTS rows, so requires=None here.  Both store a fixed value, so the converter/choices are
     # dropped (drop_converter) and they take no command-line value (nargs CLEAR).
     "store_const": _ActionPolicy(drop_converter=True, nargs_mode=_NargsMode.CLEAR),
-    "append_const": _ActionPolicy(drop_converter=True, nargs_mode=_NargsMode.CLEAR, default_factory=list),
+    "append_const": _ActionPolicy(drop_converter=True, nargs_mode=_NargsMode.CLEAR, default_factory=_ImplicitList),
 }
 
 
@@ -2581,7 +2585,7 @@ def _filtered_namespace_kwargs(
             continue
         if exclude_subcommand and key == "subcommand":
             continue
-        filtered[key] = value
+        filtered[key] = list(value) if isinstance(value, _ImplicitList) else value
 
     return filtered
 
