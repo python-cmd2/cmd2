@@ -27,6 +27,10 @@
     - `Cmd.select()` now returns `None` when the selected entry's value is `None` in a terminal
       menu. Previously, the menu was displayed again each time that entry was selected. The numbered
       menu shown when there is no terminal already returned it.
+    - On Windows, an emoji or another character outside the Basic Multilingual Plane can now be
+      typed or pasted at a prompt. `prompt-toolkit` reads it as two halves in a console which sends
+      escape sequences for keys, such as Windows Terminal, and a command given them failed with
+      `surrogates not allowed` when it printed them.
 - Enhancements
     - `enable_bottom_toolbar=True` now keeps the toolbar visible and refreshing during command
       execution. Command output appears above it. A line of output left unfinished when a command
