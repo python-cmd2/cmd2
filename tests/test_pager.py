@@ -8,6 +8,7 @@ import threading
 import time
 import tracemalloc
 import weakref
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from prompt_toolkit.application.current import set_app
 from prompt_toolkit.clipboard import ClipboardData
 from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.enums import EditingMode
+from prompt_toolkit.filters import to_filter
 from prompt_toolkit.formatted_text import ANSI, fragment_list_to_text, to_formatted_text
 from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.input import DummyInput
@@ -35,6 +37,7 @@ from prompt_toolkit.selection import SelectionType
 from prompt_toolkit.styles import default_ui_style, merge_styles
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
+from rich.control import Control
 
 from cmd2 import pager as pager_module
 from cmd2.pager import Pager, _ChoppedContent, _keys_begun_by_escape, output_fits, text_columns
@@ -129,7 +132,7 @@ def rich_output(*renderables: object) -> str:
         pytest.param("\x1b[31mred\n\x1b[39mdefault\n\x1b[4munderlined\nstill\x1b[m\nplain", id="styles ended without a reset"),
         pytest.param("\x1b[38;5;196mindexed\x1b[0m \x1b[38;2;1;2;3mtrue color\x1b[0m", id="indexed and true color"),
         pytest.param("a\x1b[5Cb\x1b[Cc", id="cursor forward becomes spaces"),
-        pytest.param("a\x1b[2Kb\x1b[?25lc\x1b[Hd", id="other control sequences"),
+        pytest.param("a\x1b[2Kb\x1b[Hd", id="other control sequences"),
         pytest.param("a\x1bXb\x1b\nc", id="an escape which starts no control sequence"),
         pytest.param("a\x1b[31\nb\x1b[0mc", id="a newline inside a control sequence"),
         pytest.param("a\x1b[31", id="a control sequence cut short"),
@@ -151,12 +154,63 @@ def test_pager_shows_what_parsing_the_whole_text_showed(text) -> None:
 
 def test_pager_shows_what_parsing_the_whole_text_showed_for_arbitrary_input() -> None:
     """The same, for input nobody thought of: escapes and their parts in every order."""
-    pieces = ["\x1b", "[", "0", "1", "3", "9", ";", "m", "C", "?", "\x9b", "\r", "a", "\u754c", " ", "\n", "\n"]
+    pieces = ["\x1b", "[", "0", "1", "3", "9", ";", "m", "C", "\x9b", "\r", "a", "\u754c", "\n", "\n"]
     whole = ["\x1b[31m", "\x1b[1m", "\x1b[4;32m", "\x1b[39m", "\x1b[22m", "\x1b[0m", "\x1b[m", "\x1b[0;33m"]
     randomizer = random.Random(1743)
     for _ in range(3000):
         text = "".join(randomizer.choices(pieces + whole, k=randomizer.randrange(24)))
         assert shown_by_pager(text) == parsed_whole(text), repr(text)
+
+
+@pytest.mark.parametrize(
+    ("sequence", "shown"),
+    [
+        pytest.param("\x1b[?25l", "", id="private"),
+        pytest.param("\x9b?1049h", "", id="private, one-character introducer"),
+        pytest.param("\x1b[>4;2m", "", id="private which ends as a style does"),
+        pytest.param("\x1b[?3C", "", id="private which ends as cursor forward does"),
+        pytest.param("\x1b[38:2::1:2:3m", "", id="parts of parameters"),
+        pytest.param("\x1b[2 q", "", id="intermediate"),
+        pytest.param("\x1b[3 C", "", id="intermediate and the end of cursor forward"),
+        pytest.param("\x1b[?1$p", "", id="private and intermediate"),
+        pytest.param("\x1b(B", "", id="character set"),
+        pytest.param("\x1b[3C", "   ", id="cursor forward"),
+        pytest.param("\x1b[C\x1b[0C", "", id="cursor forward by none"),
+        # What ends a sequence too early is taken for its end.
+        pytest.param("\x1b[?2\x00", "", id="cut short by a character"),
+        pytest.param("\x1b[ 3", "3", id="cut short by a parameter"),
+    ],
+)
+def test_pager_leaves_out_the_whole_of_a_control_sequence(sequence, shown) -> None:
+    """prompt-toolkit's parser ends a sequence at the first character it does not know, and the rest of it was shown."""
+    text = f"\x1b[31ma{sequence}b\x1b[0mc"
+    red = [("ansired", char) for char in f"a{shown}b"]
+    assert shown_by_pager(text) == (f"a{shown}bc", [[*red, ("", "c")]])
+    assert pager_module.writable(text, styled=True) == f"\x1b[31ma{shown}b\x1b[0mc"
+    assert pager_module.writable(text, styled=False) == f"a{shown}bc"
+    # One the text ends in the middle of is left out too.
+    for length in range(1, len(sequence) if not shown else 1):
+        assert "\x1b" not in shown_by_pager("a" + sequence[:length])[0]
+
+
+def test_pager_leaves_out_what_rich_hides_the_cursor_with() -> None:
+    text = rich_output(Control.show_cursor(False), "hello", Control.show_cursor(True))
+    assert "\x1b[?25l" in text
+    assert shown_by_pager(text)[0].split() == ["hello"]
+    assert pager_module.writable(text, styled=True).split() == ["hello"]
+
+
+def test_pager_shows_no_part_of_an_escape_for_arbitrary_input() -> None:
+    """No order of the parts of sequences gets one to a terminal, or leaves the styles of other text than is shown."""
+    pieces = ["\x1b", "[", "\x9b", "?", ">", ":", ";", "3", " ", "$", "(", "m", "C", "h", "\n", "a", "\x1b[31m", "\x1b[m"]
+    randomizer = random.Random(1815)
+    for _ in range(3000):
+        text = "".join(randomizer.choices(pieces, k=randomizer.randrange(24)))
+        plain, lines = shown_by_pager(text)
+        assert not {"\x1b", "\x9b"} & set(plain), repr(text)
+        assert "\n".join("".join(char for _, char in line) for line in lines) == plain, repr(text)
+        written = pager_module.writable(text, styled=True)
+        assert re.sub("\x1b\\[[0-9;]*m", "", written) in (plain, plain + "\n"), repr(text)
 
 
 def test_pager_leaves_out_zero_width_markers() -> None:
@@ -228,12 +282,69 @@ def test_pager_reads_the_text_before_a_line_once_to_find_the_style_it_starts_in(
     assert sum(read) < 3 * (len(styled) + 3 * 22 * stride)
 
 
-@pytest.mark.parametrize("limit", [pager_module._STYLE_LIMIT, 12], ids=["styles kept", "long ones not kept"])
+@pytest.mark.parametrize("reset", ["\x1b[0m", ""], ids=["styles reset", "styles never reset"])
+def test_pager_reads_the_styles_before_a_part_of_a_line_once(monkeypatch, reset) -> None:
+    """A line with a style for every few characters was read from its start for each part of it which is shown.
+
+    It took a seventh of a second to scroll a screen of lines of 50,000 characters sideways, near their end.
+    """
+    read = []
+    sequences = pager_module._SGR_RE
+
+    class Sequences:
+        @staticmethod
+        def search(text: str, start: int = 0) -> re.Match[str] | None:
+            found = sequences.search(text, start)
+            read.append((found.end() if found else len(text)) - start)
+            return found
+
+        @staticmethod
+        def match(text: str, start: int) -> re.Match[str] | None:
+            found = sequences.match(text, start)
+            read.append(found.end() - start)
+            return found
+
+        @staticmethod
+        def findall(text: str, start: int, stop: int) -> list[str]:
+            read.append(stop - start)
+            return sequences.findall(text, start, stop)
+
+    def counting(value: str) -> ANSI:
+        read.append(len(value))
+        return ANSI(value)
+
+    count = 10_000
+    styled = "\x1b[1m" * (not reset) + "".join(f"\x1b[3{number % 8}m{number:04d}{reset}" for number in range(count))
+    view = pager_module._StyledText(styled)
+    monkeypatch.setattr(pager_module, "_SGR_RE", Sequences)
+    monkeypatch.setattr(pager_module, "ANSI", counting)
+
+    def shown(first: int) -> str:
+        fragments = view.fragments(0, 4 * first, 4 * (first + 20))
+        colors = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "gray"]
+        bold = "" if reset else " bold"
+        assert fragments == [(f"ansi{colors[number % 8]}{bold}", f"{number:04d}") for number in range(first, first + 20)]
+
+    shown(count - 20)
+    # Each way to look through the text for a style reads it once.
+    assert sum(read) < 5 * len(styled)
+    read.clear()
+    for first in range(count - 30, count - 130, -10):
+        shown(first)
+    assert sum(read) < 10 * 10 * 1024
+
+
+@pytest.mark.parametrize("limit", [pager_module._STYLE_LIMIT, 12], ids=["sequences kept", "long ones made one"])
 def test_pager_finds_the_style_a_line_starts_in_from_the_nearest_line_it_is_known_for(monkeypatch, limit) -> None:
     """The lines a style is kept for are far apart, which no text made up for a test is long enough to show."""
     monkeypatch.setattr(pager_module, "_STYLE_STRIDE", 8)
     monkeypatch.setattr(pager_module, "_STYLE_LIMIT", limit)
+    # And so are the places in a line.
+    monkeypatch.setattr(pager_module, "_STYLED_STRIDE", 8)
     whole = ["\x1b[31m", "\x1b[1m", "\x1b[4;32m", "\x1b[39m", "\x1b[22m", "\x1b[0m", "\x1b[m", "\x1b[0;33m"]
+    # Each other style and color there is, and colors which are cut short.
+    whole += ["\x1b[2;3;5;7;8;9m", "\x1b[27;29;49m", "\x1b[95;104m", "\x1b[38;5;196m", "\x1b[48;2;1;20;255m"]
+    whole += ["\x1b[48;5;3;1m", "\x1b[38;5m", "\x1b[38;2;1m", "\x1b[38;5;999m"]
     randomizer = random.Random(1814)
     for _ in range(300):
         text = "".join(randomizer.choices([*whole, "a", "b ", "\n", "\n"], k=randomizer.randrange(120)))
@@ -244,6 +355,11 @@ def test_pager_finds_the_style_a_line_starts_in_from_the_nearest_line_it_is_know
         # In no order, and more than once, as a reader who jumps about the text asks for them.
         numbers = randomizer.choices(range(count), k=3 * count)
         for number in numbers:
+            # A part of it, which it takes no more than a place before to find the style of, and then all of it.
+            length = len(expected[number])
+            start, stop = sorted(randomizer.choices(range(length + 1), k=2))
+            part = pager._control.styled.fragments(number, start, stop)
+            assert by_character(part) == expected[number][start:stop], (repr(text), number, start, stop)
             assert by_character(get_line(number)) == expected[number], (repr(text), number)
 
 
@@ -255,6 +371,15 @@ def test_output_fits_measures_only_text_short_enough_to_fit(monkeypatch, chop) -
 
     assert not output_fits("\x1b[31mrow\x1b[0m\n" * 24, 80, 23, chop=chop)
     assert not output_fits("", 80, 0, chop=chop)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_output_fits_measures_control_characters_as_they_are_shown(chop) -> None:
+    """A control character takes no column, but the two or four others which are shown in place of it do."""
+    text = "\x00" * 50 + "TARGET\n"
+    assert get_cwidth(pager_module.writable(text, styled=True).rstrip("\n")) == 106
+    assert not output_fits(text, 105, 1, chop=chop)
+    assert output_fits(text, 106, 1, chop=chop)
 
 
 def test_output_fits_counts_the_rows_wide_characters_wrap_onto() -> None:
@@ -2067,6 +2192,73 @@ def test_pager_measures_a_long_line_once_to_scroll_sideways(toolbar_app, monkeyp
         assert sum(measured) < 4 * 22 * 3 * pager_module._WIDTH_STRIDE
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+@pytest.mark.parametrize("searched", ["a", "aa"])
+def test_pager_looks_through_a_long_line_once_for_its_matches(toolbar_app, monkeypatch, searched) -> None:
+    """A match begins after the end of the one before, so each is found from the ones before it, back to the first.
+
+    It took half a second for each key which scrolls sideways, near the end of a screen of lines of 500,000
+    matches, and as long to go from one of them to the next.
+    """
+    app, pipe, _ = toolbar_app
+    length = 20_000
+    found = []
+    pattern = pager_module._PagerControl._pattern
+
+    class Counting:
+        def __init__(self, compiled) -> None:
+            self._pattern = compiled
+
+        def search(self, *args) -> re.Match[str] | None:
+            return self._pattern.search(*args)
+
+        def finditer(self, *args) -> Iterator[re.Match[str]]:
+            for match in self._pattern.finditer(*args):
+                found.append(match)
+                yield match
+
+    def counting(control, text: str) -> Counting:
+        return Counting(pattern(control, text))
+
+    monkeypatch.setattr(pager_module._PagerControl, "_pattern", counting)
+
+    def script(keys) -> None:
+        # The last of them is found from the end, and shown at the side of the window.
+        keys.press("G", column=0)
+        far = length - 80
+        keys.press(f"?{searched}\n", column=far)
+        keys.press("h", column=far - 40)
+        found.clear()
+        for presses in range(2, 6):
+            keys.press("h", column=far - 40 * presses)
+        for key in "nNnN":
+            position = keys.pager.text.buffer.cursor_position
+            keys.press(key, column=None)
+            assert keys.pager.text.buffer.cursor_position != position
+        assert len(found) < 8 * 22 * 4 * 256
+
+    drive_pager(app, pipe, "\n".join(["a" * length] * 30), chop=True, script=script)
+
+
+def test_pager_finds_matches_in_a_line_as_if_it_looked_for_all_before_them(monkeypatch) -> None:
+    monkeypatch.setattr(pager_module, "_MATCH_STRIDE", 4)
+    randomizer = random.Random(9)
+    for _ in range(1000):
+        line = "".join(randomizer.choices("aAb", k=randomizer.randrange(40)))
+        searched = "".join(randomizer.choices("aAb", k=randomizer.randrange(1, 5)))
+        pager = Pager(line, chop=True)
+        pager._control.search_state.ignore_case = to_filter(randomizer.random() < 0.5)
+        flags = re.IGNORECASE if pager._control.search_state.ignore_case() else re.NOFLAG
+        spans = [match.span() for match in re.finditer(searched, line, flags)]
+        matches = pager._control.matches(searched, 0)
+        # In no order, as a reader who scrolls both ways asks for them.
+        for _ in range(5):
+            start, stop = sorted(randomizer.choices(range(len(line) + 1), k=2))
+            shown = [first for first, end in spans if end > start and first < stop]
+            assert list(matches.between(start, stop)) == shown, (line, searched, start, stop)
+            before = [first for first, end in spans if end <= stop]
+            assert matches.last_before(stop) == (before[-1] if before else None), (line, searched, stop)
 
 
 def test_pager_finds_columns_in_a_line_as_if_it_added_up_all_before_them(monkeypatch) -> None:

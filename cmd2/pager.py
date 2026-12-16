@@ -8,6 +8,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import lru_cache, partial
 from itertools import accumulate
+from operator import itemgetter
 from typing import TYPE_CHECKING
 
 from prompt_toolkit.application import get_app
@@ -32,6 +33,7 @@ from prompt_toolkit.layout.controls import (
 )
 from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.mouse_events import MouseEvent
+from prompt_toolkit.output.vt100 import BG_ANSI_COLORS, FG_ANSI_COLORS
 from prompt_toolkit.search import SearchDirection, start_search, stop_search
 from prompt_toolkit.selection import PasteMode
 from prompt_toolkit.utils import get_cwidth
@@ -48,18 +50,24 @@ _LINK_RE = re.compile(r"(\x1b\]8;[^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\))")
 # A sequence which sets the style of the text after it. It begins with characters which can
 # be searched for quickly, which matters in a text with one or more of these on every line.
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
-# Everything else prompt-toolkit's ANSI parser takes out of the text, in the order it reads.
+# Every other escape. prompt-toolkit's ANSI parser takes them out of the text as well, but it ends a control sequence
+# at the first character which is in none that sets a style, and leaves the rest of it in the text.
 _OTHER_ESCAPE_RE = re.compile(
     # A style sequence which begins with the one-character introducer.
-    r"\x9b[0-9;]*m"
-    # Any other control sequence, or one the text ends in the middle of.
-    r"|(?:\x1b\[|\x9b)[0-9;]*(?:[^0-9;m]|\Z)"
-    # An escape which begins no control sequence, and the character after it.
-    r"|\x1b(?:[^\[]|\Z)"
+    r"\x9b(?P<style>[0-9;]*m)"
+    # Cursor forward, by the first of its parameters.
+    r"|(?:\x1b\[|\x9b)(?P<forward>[0-9]*)[0-9;]*C"
+    # Any other control sequence: its parameters, what is between them and its end, and that. Any character which can
+    # be in none is taken for the end, and the text can end in the middle of one.
+    r"|(?!\x1b\[[0-9;]*m)(?:\x1b\[|\x9b)[0-?]*[ -/]*[^0-?]?"
+    # An escape which begins no control sequence, and the character after it, or those up to its end.
+    r"|\x1b(?:[ -/]+[0-~]|[^\[]|\Z)"
     # Readline's zero-width markers and what is between them.
     r"|\x01[^\x02]*(?:\x02|\Z)"
 )
 _RESETS = ("\x1b[0m", "\x1b[m")
+# What sets each style which is not a color, by the name prompt-toolkit's parser gives it.
+_STYLE_CODES = {"bold": 1, "dim": 2, "italic": 3, "underline": 4, "blink": 5, "reverse": 7, "hidden": 8, "strike": 9}
 # How many bytes, about, the fragments take which are kept of lines already shown, and how many each one takes
 # besides its text. A screen of chopped lines takes far fewer, and so do all but the longest wrapped ones.
 _PARSED_SIZE = 1 << 24
@@ -73,9 +81,14 @@ _SEARCHED_LINES = 256
 # How many characters apart, at least, the lines are which the style they start in is kept for. The style
 # of any other line is found by reading the text from the nearest of them before it.
 _STYLE_STRIDE = 1 << 16
-# How long the sequences which set a style can be for a line to keep them. They only get long in a text
-# which sets styles and never resets them, where keeping them for many lines would take more than the text.
-_STYLE_LIMIT = 1 << 12
+# How many characters apart, at least, the places in a line are which the style in effect there is kept for. Those
+# of the sequences which set the styles count.
+_STYLED_STRIDE = 1 << 10
+# How long the sequences which set a style can be before one is kept which sets it alone. They only get long
+# in a text which sets styles and never resets them.
+_STYLE_LIMIT = 1 << 7
+# How many characters apart, about, the places in a line are which its matches are looked for from.
+_MATCH_STRIDE = 1 << 8
 
 # What a window draws for each character which it does not draw as itself.
 _DRAWN_AS = str.maketrans(Char.display_mappings)
@@ -89,15 +102,11 @@ _NOT_TYPED = frozenset({Keys.CPRResponse, Keys.Vt100MouseEvent, Keys.WindowsMous
 
 
 def _other_escape(match: re.Match[str]) -> str:
-    """Return what prompt-toolkit's parser leaves in the text for an escape which sets no style."""
-    sequence = match.group()
-    if sequence[0] == "\x9b" and sequence[-1] == "m":
-        return "\x1b[" + sequence[1:]
-    if sequence[0] != "\x01" and sequence[-1] == "C":
-        # Cursor forward is written as that many spaces.
-        count = sequence[2:-1] if sequence[0] == "\x1b" else sequence[1:-1]
-        return " " * min(int(count.split(";")[0] or 0), 9999)
-    return ""
+    """Return what is left in the text for an escape which is none that sets a style, as that is written otherwise."""
+    if match["style"] is not None:
+        return "\x1b[" + match["style"]
+    # Cursor forward is written as that many spaces.
+    return " " * min(int(match["forward"] or 0), 9999)
 
 
 def writable(text: str, *, styled: bool) -> str:
@@ -336,6 +345,63 @@ class _Columns:
         return len(self._line)
 
 
+class _Matches:
+    """Where the matches of a text are in a line.
+
+    A match begins after the end of the one before, so which ones there are depends on all before them, back to the
+    start of the line. A line can have a great many. So a place which no match goes across is kept every so often,
+    down to the furthest one asked about, and the matches after it are looked for from there.
+    """
+
+    def __init__(self, pattern: re.Pattern[str], length: int, line: str, *, overlaps: bool) -> None:
+        """Look for matches in a line, as far as it is asked about.
+
+        :param pattern: what finds the text
+        :param length: how long the text is
+        :param line: the line
+        :param overlaps: whether the text can be found again inside a match of it
+        """
+        self._pattern = pattern
+        self._length = length
+        self._line = line
+        self._overlaps = overlaps
+        self._places = array("Q", [0])
+
+    def _nearest_place(self, position: int) -> int:
+        """Return which of the places is the last one that is no further on than a character. There is one after it."""
+        while self._places[-1] <= position:
+            last = self._places[-1]
+            following = last + _MATCH_STRIDE
+            if self._overlaps:
+                # Only then do the matches after a place in the middle of one depend on whether that one is a match.
+                for match in self._pattern.finditer(self._line, last, following + self._length - 1):
+                    following = max(following, match.end())
+            self._places.append(following)
+        return bisect_right(self._places, position) - 1
+
+    def between(self, start: int, stop: int) -> Iterator[int]:
+        """Return where the matches begin which some of the line has any of.
+
+        :param start: the first character of that part of the line
+        :param stop: the character after the last one of it
+        """
+        place = self._places[self._nearest_place(max(0, start - self._length + 1))]
+        for match in self._pattern.finditer(self._line, place, stop + self._length - 1):
+            if match.end() > start:
+                yield match.start()
+
+    def last_before(self, stop: int) -> int | None:
+        """Return where the last match begins which ends no further on than a character, or None if there is none."""
+        for nearest in range(self._nearest_place(stop), -1, -1):
+            last = None
+            following = self._places[nearest + 1] + self._length - 1
+            for match in self._pattern.finditer(self._line, self._places[nearest], min(stop, following)):
+                last = match.start()
+            if last is not None:
+                return last
+        return None
+
+
 def _row_starts(text: str, width: int) -> Sequence[int]:
     """Return the column each row of a wrapped line starts at, as a window draws it.
 
@@ -375,7 +441,7 @@ def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
     if chop:
         # Even one wide line needs a pager so its hidden columns remain
         # accessible through horizontal scrolling.
-        return all(get_cwidth(line) <= columns for line in lines)
+        return all(_width(line) <= columns for line in lines)
     # Count the rows a terminal wraps each line onto, which are the ones a Pager draws it on, without
     # building a control to ask on the UI thread.
     height = 0
@@ -413,6 +479,7 @@ class _StyledText:
         # The parts of lines last asked for, the latest last, and how many bytes they take.
         self._parsed: OrderedDict[tuple[int, int, int], StyleAndTextTuples] = OrderedDict()
         self._parsed_size = 0
+        self._places = lru_cache(maxsize=_MEASURED_LINES)(self._first_place)
 
     def fragments(self, number: int, start: int, stop: int) -> StyleAndTextTuples:
         """Return some of a line, as a fragment for each run of characters with the same style.
@@ -445,21 +512,22 @@ class _StyledText:
         of that character is the style of the run.
         """
         line = self._lines[number]
-        has_styles = "\x1b" in line
-        parsed = [self._styles_in_effect(number)]
-        runs: list[str] = []
         # How much of the line has been read, and how many of the characters read are in the text.
-        read = before = 0
+        read, before, styles_before = self._nearest_place(number, start)
+        parsed = [styles_before]
+        runs: list[str] = []
         while before < stop:
-            sequence = _SGR_RE.search(line, read) if has_styles else None
-            end = len(line) if sequence is None else sequence.start()
-            run = line[read + max(0, start - before) : min(end, read + stop - before)]
+            end = line.find("\x1b", read, read + stop - before)
+            sequence = None if end == -1 else _SGR_RE.match(line, end)
+            if sequence is None:
+                end = read + stop - before
+            run = line[read + max(0, start - before) : end]
             if run:
                 runs.append(run)
                 parsed.append("x")
-            before += end - read
             if sequence is None:
                 break
+            before += end - read
             if not runs and sequence.group() in _RESETS:
                 # Nothing before this has a part in the style of what is asked for.
                 parsed.clear()
@@ -467,6 +535,34 @@ class _StyledText:
             read = sequence.end()
         styles = to_formatted_text(ANSI("".join(parsed)))
         return [(style, run) for (style, *_), run in zip(styles, runs, strict=True)]
+
+    def _first_place(self, number: int) -> list[tuple[int, int, str]]:
+        """Return the places in a line which the style in effect there is known for, of which there is only its start."""
+        return [(0, 0, self._styles_in_effect(number))]
+
+    def _nearest_place(self, number: int, start: int) -> tuple[int, int, str]:
+        """Return a place in a line from which little has to be read to find the style of one of its characters.
+
+        A line can have a style for every few characters. So the style is kept for a place every so often, down to
+        the furthest one asked about. Each is where a sequence begins, so nothing without one is gone through.
+
+        :param number: the line
+        :param start: the character
+        :return: the place, how many characters of the text are before it in the line, and the sequences which set
+                 the style in effect there
+        """
+        line = self._lines[number]
+        places = self._places(number)
+        while places[-1][1] <= start:
+            read, before, styles = places[-1]
+            # A sequence which this would be in the middle of is passed whole.
+            following = line.find("\x1b", read + _STYLED_STRIDE)
+            if following == -1:
+                break
+            before += following - read - sum(map(len, _SGR_RE.findall(line, read, following)))
+            line_start = self._starts[number]
+            places.append((following, before, self._styles_after(styles, line_start + read, line_start + following)))
+        return places[bisect_right(places, start, key=itemgetter(1)) - 1]
 
     def _styles_in_effect(self, number: int) -> str:
         """Return the sequences which set the style a line starts in.
@@ -488,8 +584,6 @@ class _StyledText:
             if following >= number:
                 break
             later = self._styles_after(styles, self._starts[line], self._starts[following])
-            if len(later) > _STYLE_LIMIT:
-                break
             line, styles = following, later
             at += 1
             self._known.insert(at, line)
@@ -509,7 +603,24 @@ class _StyledText:
             if found != -1:
                 since = found + len(reset)
         later = "".join(_SGR_RE.findall(self._styled, since, stop))
-        return later if since > start else styles + later
+        styles = later if since > start else styles + later
+        return _as_one_sequence(styles) if len(styles) > _STYLE_LIMIT else styles
+
+
+def _as_one_sequence(styles: str) -> str:
+    """Return one sequence which sets the style that several set together, or none if they set no style."""
+    style, *_ = to_formatted_text(ANSI(styles + "x"))[0]
+    codes: list[int] = []
+    for part in style.split():
+        color = part.removeprefix("bg:")
+        named, other = (FG_ANSI_COLORS, 38) if color == part else (BG_ANSI_COLORS, 48)
+        if color in named:
+            codes.append(named[color])
+        elif color.startswith("#"):
+            codes += (other, 2, *bytes.fromhex(color[1:]))
+        else:
+            codes.append(_STYLE_CODES[part])
+    return f"\x1b[{';'.join(map(str, codes))}m" if codes else ""
 
 
 class _WrappedContent(UIContent):
@@ -673,7 +784,7 @@ class _PagerControl(BufferControl):
         self.row_starts = lru_cache(maxsize=_MEASURED_LINES)(self._measure)
         self.cut = lru_cache(maxsize=_MEASURED_LINES)(self._cut)
         self.columns = lru_cache(maxsize=_MEASURED_LINES)(self._measure_columns)
-        self._matches = lru_cache(maxsize=_SEARCHED_LINES)(self._search_line)
+        self.matches = lru_cache(maxsize=_SEARCHED_LINES)(self._search_line)
         # The match for what is typed is looked for again for every frame, and can be a long way off.
         self.find = lru_cache(maxsize=1)(self._find)
 
@@ -827,7 +938,7 @@ class _PagerControl(BufferControl):
                             match + len(text) - start,
                             f" class:{name} " + (f"class:{current} " if line_start + match == gone_to else ""),
                         )
-                        for match in self._matches(text, number, start, stop)
+                        for match in self.matches(text, number).between(start, stop)
                     ),
                 )
         selected = document.selection_range_at_line(number)
@@ -841,18 +952,11 @@ class _PagerControl(BufferControl):
         """Return what finds a text as prompt-toolkit's search does, which leaves case out of it if it is told to."""
         return re.compile(re.escape(text), re.IGNORECASE if self.search_state.ignore_case() else re.NOFLAG)
 
-    def _search_line(self, text: str, number: int, start: int, stop: int) -> Sequence[int]:
-        """Return where the matches in a line begin which some of it has any of.
-
-        A match begins after the end of the one before, so they are counted from the start of the line.
-
-        :param text: what to look for
-        :param number: the line
-        :param start: the first character of the part of it to return the matches of
-        :param stop: the character after the last one of that part
-        """
-        matches = self._pattern(text).finditer(self.buffer.document.lines[number], 0, stop + len(text) - 1)
-        return array("Q", (match.start() for match in matches if match.end() > start))
+    def _search_line(self, text: str, number: int) -> _Matches:
+        """Return where the matches of a text are in a line."""
+        # A match can only begin inside another if what the text begins with is in it again.
+        overlaps = self._pattern(text[0]).search(text, 1) is not None
+        return _Matches(self._pattern(text), len(text), self.buffer.document.lines[number], overlaps=overlaps)
 
     def _find(self, text: str, position: int, *, backward: bool, at: bool = False) -> int | None:
         """Return where the match after a place in the buffer begins, or the one before it, or None if there is none.
@@ -874,13 +978,10 @@ class _PagerControl(BufferControl):
         document = self.buffer.document
         whole, lines = document.text, document.lines
 
-        # A line can have as many matches as it has characters, so they are gone through and not kept.
         def last_marked(number: int, stop: int) -> int | None:
             """Return where the last match begins which ends no further on in a line than a column."""
-            last = None
-            for match in pattern.finditer(lines[number], 0, stop):
-                last = match
-            return None if last is None else document.translate_row_col_to_index(number, last.start())
+            last = self.matches(text, number).last_before(stop)
+            return None if last is None else document.translate_row_col_to_index(number, last)
 
         row, column = document.translate_index_to_position(position)
         line_start = position - column
@@ -895,9 +996,9 @@ class _PagerControl(BufferControl):
                     row = document.translate_index_to_position(limit + offset)[0]
                     return last_marked(row, len(lines[row]))
             return None
-        for match in pattern.finditer(lines[row]):
-            if match.start() > column - at:
-                return line_start + match.start()
+        for match in self.matches(text, row).between(column, len(lines[row])):
+            if match > column - at:
+                return line_start + match
         # In a line after this one, or else the first one there is. It is the first one in its line either way.
         first = pattern.search(whole, line_start + len(lines[row])) or pattern.search(whole)
         return None if first is None else first.start()

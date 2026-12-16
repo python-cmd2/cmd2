@@ -1887,14 +1887,28 @@ LINK = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
         ("a\x9b2J\x9b31mb\x1b[0m", "a\x1b[31mb\x1b[0m"),
         ("a\x1bcb\x1b7", "ab"),
         # What follows a sequence which is not ended is not taken for a part of it, but for one character.
-        ("a\x1b[ b", "ab"),
+        ("a\x1b[5;\x00b", "ab"),
+        ("a\x1b[?25lb\x1b[?25h", "ab"),
         (f"a\x1b[{LINK}", f"a{LINK}"),
         ("a\x1b]0;title\x1b\\b\x1b]52;c;aGk=", "ab52;c;aGk="),
         ("a\x1b]8;;x\x9b2J\x1b\\b", "ab"),
         ("nul \x00, so \x0e, del \x7f, dcs \x90, tab\tnext", "nul ^@, so ^N, del ^?, dcs <90>, tab\tnext"),
         ("a\xa0b", "a\xa0b"),
     ],
-    ids=["styles", "link", "csi", "c1 csi", "other", "unended", "unended link", "osc", "bad link", "characters", "space"],
+    ids=[
+        "styles",
+        "link",
+        "csi",
+        "c1 csi",
+        "other",
+        "unended",
+        "private",
+        "unended link",
+        "osc",
+        "bad link",
+        "characters",
+        "space",
+    ],
 )
 @pytest.mark.parametrize("legacy", [False, True], ids=["terminal", "legacy console"])
 def test_output_which_fits_is_written_with_nothing_which_controls_the_terminal(
