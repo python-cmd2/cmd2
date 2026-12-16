@@ -243,6 +243,19 @@ def test_pager_parses_only_the_lines_it_is_asked_for(monkeypatch) -> None:
     assert parsed == ["\x1b[32mx\x1b[0mx"]
 
 
+def count_kept_sequences(monkeypatch, read: list[int]) -> None:
+    """Add how much is read of a text to a list each time the sequences which are in effect after it are looked for."""
+    sequences = pager_module._SGR_OR_COLOR_RE
+
+    class Sequences:
+        @staticmethod
+        def finditer(text: str, start: int, stop: int) -> Iterator[re.Match[str]]:
+            read.append(stop - start)
+            return sequences.finditer(text, start, stop)
+
+    monkeypatch.setattr(pager_module, "_SGR_OR_COLOR_RE", Sequences)
+
+
 def test_pager_reads_the_text_before_a_line_once_to_find_the_style_it_starts_in(monkeypatch) -> None:
     """A style is in effect until the text is reset to none, which a text with one styled heading never is again.
 
@@ -271,6 +284,7 @@ def test_pager_reads_the_text_before_a_line_once_to_find_the_style_it_starts_in(
     styled = Text("\x1b[1mheading\x1b[0m \x1b[4m\n" + "\n".join(f"line {number} of plain output" for number in range(count)))
     view = pager_module._StyledText(styled)
     monkeypatch.setattr(pager_module, "_SGR_RE", Sequences)
+    count_kept_sequences(monkeypatch, read)
 
     # The last screen of the text, then the one before it, and then one from the middle.
     for first in (count - 22, count - 44, count // 2):
@@ -280,6 +294,29 @@ def test_pager_reads_the_text_before_a_line_once_to_find_the_style_it_starts_in(
     # The text is read once, in each of the three ways it is looked through for a style. After that no more
     # of it is read for a line than is between two of the lines which a style is kept for.
     assert sum(read) < 3 * (len(styled) + 3 * 22 * stride)
+
+
+def test_pager_parses_only_the_last_of_the_colors_before_a_part_of_a_line(monkeypatch) -> None:
+    """A line in all the colors of a gradient, and never reset, took as long to parse as it is.
+
+    With a screen of lines of 50,000 characters, the first jump to near their end took half a second.
+    """
+    parsed = []
+
+    def counting(value: str) -> ANSI:
+        parsed.append(len(value))
+        return ANSI(value)
+
+    monkeypatch.setattr(pager_module, "ANSI", counting)
+    count = 10_000
+    colors = [f"{number % 256};{number // 256};7" for number in range(count)]
+    # The text is in one gradient and what is behind it in another. Other styles are kept as they are set and unset.
+    styled = "\x1b[1m\x1b[4m" + "".join(f"\x1b[38;2;{color}m\x1b[48;2;7;{color[:-2]}mab\x1b[24m" for color in colors)
+    view = pager_module._StyledText(styled)
+    red, green = (count - 1) % 256, (count - 1) // 256
+    expected = f"#{red:02x}{green:02x}07 bg:#07{red:02x}{green:02x} bold"
+    assert view.fragments(0, 2 * count - 2, 2 * count) == [(expected, "ab")]
+    assert sum(parsed) < len(styled) / 4
 
 
 @pytest.mark.parametrize("limit", [pager_module._STYLE_LIMIT, 1], ids=["sequences kept", "long ones made one"])
@@ -341,6 +378,7 @@ def test_pager_reads_the_styles_before_a_part_of_a_line_once(monkeypatch, reset)
     view = pager_module._StyledText(styled)
     monkeypatch.setattr(pager_module, "_SGR_RE", Sequences)
     monkeypatch.setattr(pager_module, "ANSI", counting)
+    count_kept_sequences(monkeypatch, read)
 
     def shown(first: int) -> str:
         fragments = view.fragments(0, 4 * first, 4 * (first + 20))
@@ -389,7 +427,7 @@ def test_pager_finds_the_style_a_line_starts_in_from_the_nearest_line_it_is_know
 @pytest.mark.parametrize("chop", [False, True])
 def test_output_fits_measures_only_text_short_enough_to_fit(monkeypatch, chop) -> None:
     """Text with more lines than rows cannot fit, however narrow, so none of it is measured."""
-    monkeypatch.setattr(pager_module, "get_cwidth", mock.Mock(side_effect=AssertionError("measured")))
+    monkeypatch.setattr(pager_module, "_width", mock.Mock(side_effect=AssertionError("measured")))
     monkeypatch.setattr(pager_module, "_row_starts", mock.Mock(side_effect=AssertionError("measured")))
 
     assert not output_fits("\x1b[31mrow\x1b[0m\n" * 24, 80, 23, chop=chop)
@@ -2197,12 +2235,13 @@ def test_pager_measures_a_long_line_once_to_scroll_sideways(toolbar_app, monkeyp
     length = 40_000
     lines = ["界" * length + "needle" + "界" * 200] * 30
     measured = []
+    width = pager_module._width
 
     def counting(text: str) -> int:
         measured.append(len(text))
-        return get_cwidth(text)
+        return width(text)
 
-    monkeypatch.setattr(pager_module, "get_cwidth", counting)
+    monkeypatch.setattr(pager_module, "_width", counting)
 
     def script(keys) -> None:
         far = 2 * length + len("needle") - 80
@@ -2244,8 +2283,8 @@ def test_pager_looks_through_a_long_line_once_for_its_matches(toolbar_app, monke
                 found.append(match)
                 yield match
 
-    def counting(control, text: str) -> Counting:
-        return Counting(pattern(control, text))
+    def counting(*args, **kwargs) -> Counting:
+        return Counting(pattern(*args, **kwargs))
 
     monkeypatch.setattr(pager_module._PagerControl, "_pattern", counting)
 
@@ -2289,6 +2328,66 @@ def test_pager_finds_matches_in_a_line_as_if_it_looked_for_all_before_them(monke
             assert list(matches.between(start, stop)) == shown, (line, searched, start, stop)
             before = [first for first, end in spans if end <= stop]
             assert matches.last_before(stop) == (before[-1] if before else None), (line, searched, stop)
+
+
+def test_width_of_characters_which_are_counted_together_is_the_one_a_window_draws_them_on() -> None:
+    """Characters of one width are counted by what they are. Which ones those are has to agree with prompt-toolkit."""
+    even = [char for char in map(chr, range(0x110000)) if pager_module._EVEN_RE.fullmatch(char)]
+    assert len(even) > 30_000
+    wrong = [char for char in even if pager_module._width(char) != pager_module._char_width(char)]
+    assert wrong == []
+    # And the same together.
+    assert pager_module._width("".join(even)) == sum(map(pager_module._char_width, even))
+
+
+def test_width_of_a_text_is_found_without_measuring_each_of_its_characters(monkeypatch) -> None:
+    """Each was measured by itself, which took most of a second for the first jump to the end of a screen of long lines."""
+    measured = []
+
+    def counting(text: str) -> int:
+        measured.append(len(text))
+        return get_cwidth(text)
+
+    monkeypatch.setattr(pager_module, "get_cwidth", counting)
+    monkeypatch.setattr(pager_module, "_CHAR_WIDTHS", type(pager_module._CHAR_WIDTHS)())
+    assert pager_module._width("plain \u754c\u9762 d\u00e9j\u00e0 \ud55c\uae00 \u2500\u2502" * 100) == 100 * 23
+    assert measured == []
+    # One of the others is measured the first time there is one.
+    assert pager_module._width("\u754ce\u0301\x00\U0001f600" * 100) == 100 * (2 + 1 + 2 + 2)
+    assert sum(measured) < 10
+
+
+@pytest.mark.parametrize(
+    ("line", "searched", "runs"),
+    [("a" * 20_000, "aa", 1), (("-" * 60 + " x ") * 300, "---", 300)],
+    ids=["all of a line", "rulers"],
+)
+def test_pager_passes_matches_which_touch_at_once(monkeypatch, line, searched, runs) -> None:
+    """A match of a text which can begin inside another is only found from the ones before it, and there can be many."""
+    found = []
+    pattern = pager_module._PagerControl._pattern
+
+    class Counting:
+        def __init__(self, compiled) -> None:
+            self._pattern = compiled
+
+        def search(self, *args) -> re.Match[str] | None:
+            return self._pattern.search(*args)
+
+        def finditer(self, *args) -> Iterator[re.Match[str]]:
+            for match in self._pattern.finditer(*args):
+                found.append(match)
+                yield match
+
+    def counting(*args, **kwargs) -> Counting:
+        return Counting(pattern(*args, **kwargs))
+
+    monkeypatch.setattr(pager_module._PagerControl, "_pattern", counting)
+    matches = Pager(line, chop=True)._control.matches(searched, 0)
+    expected = [match.start() for match in re.finditer(searched, line) if match.end() > len(line) - 50]
+    assert list(matches.between(len(line) - 50, len(line))) == expected
+    # One for each place and one for each run, besides the ones from the last of the places.
+    assert len(found) < len(line) / 256 + runs + 2 * 256
 
 
 def test_pager_finds_columns_in_a_line_as_if_it_added_up_all_before_them(monkeypatch) -> None:

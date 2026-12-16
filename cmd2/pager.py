@@ -50,6 +50,14 @@ _LINK_RE = re.compile(r"(\x1b\]8;[^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\))")
 # A sequence which sets the style of the text after it. It begins with characters which can
 # be searched for quickly, which matters in a text with one or more of these on every line.
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+# The same, with a group for one which only sets the color of the text, and another for one which only sets the color
+# behind it. Nothing is left of what one of those set after another of its kind.
+_SGR_OR_COLOR_RE = re.compile(
+    r"\x1b\[(?:"
+    r"(?:3[0-79]|9[0-7]|38;(?:5;|2;[0-9]+;[0-9]+;)[0-9]+)(m)"
+    r"|(?:4[0-79]|10[0-7]|48;(?:5;|2;[0-9]+;[0-9]+;)[0-9]+)(m)"
+    r"|[0-9;]*m)"
+)
 # Every other escape. prompt-toolkit's ANSI parser takes them out of the text as well, but it ends a control sequence
 # at the first character which is in none that sets a style, and leaves the rest of it in the text.
 _OTHER_ESCAPE_RE = re.compile(
@@ -92,8 +100,12 @@ _STYLE_LIMIT = 1 << 7
 # How many characters apart, about, the places in a line are which its matches are looked for from.
 _MATCH_STRIDE = 1 << 8
 
-# What a window draws for each character which it does not draw as itself.
-_DRAWN_AS = str.maketrans(Char.display_mappings)
+# Characters which all take a column: those of Latin, Greek and Cyrillic, punctuation, and what boxes are drawn with.
+_NARROW = " -~\xa0-\xac\xae-\u02ff\u0370-\u0377\u0391-\u03a1\u03a3-\u0482\u048a-\u052f\u2010-\u2027\u2500-\u25fc"
+# Characters which all take two: those of Chinese, Japanese and Korean, and their punctuation.
+_WIDE = "\u3001-\u3029\u3041-\u3096\u30a0-\u30ff\u4e00-\u9fff\uac00-\ud7a3\uff01-\uff60"
+_EVEN_RE = re.compile(f"[{_NARROW}{_WIDE}]*")
+_WIDE_RE = re.compile(f"[{_WIDE}]+")
 # The same for the ones which do something to a terminal, but for the ones which lay out lines and the one which
 # begins the sequences which set a style.
 _WRITTEN_AS = {
@@ -293,10 +305,27 @@ def _char_width(char: str) -> int:
     return get_cwidth(Char.display_mappings.get(char, char))
 
 
+class _CharWidths(dict[str, int]):
+    """How many columns a window draws each character on which has been asked about."""
+
+    def __missing__(self, char: str) -> int:
+        """Measure a character the first time it is asked about."""
+        self[char] = width = _char_width(char)
+        return width
+
+
+_CHAR_WIDTHS = _CharWidths()
+
+
 def _width(text: str) -> int:
     """Return how many columns a window draws a text on."""
     # Every character of most text takes a column, which is much quicker to find out than to add them all up.
-    return len(text) if text.isascii() and text.isprintable() else get_cwidth(text.translate(_DRAWN_AS))
+    if text.isascii() and text.isprintable():
+        return len(text)
+    # So it is to count the ones which take two, in a text where every other takes one.
+    if _EVEN_RE.fullmatch(text):
+        return 2 * len(text) - len(_WIDE_RE.sub("", text))
+    return sum(map(_CHAR_WIDTHS.__getitem__, text))
 
 
 class _Columns:
@@ -355,18 +384,19 @@ class _Matches:
     down to the furthest one asked about, and the matches after it are looked for from there.
     """
 
-    def __init__(self, pattern: re.Pattern[str], length: int, line: str, *, overlaps: bool) -> None:
+    def __init__(self, pattern: re.Pattern[str], length: int, line: str, runs: re.Pattern[str] | None) -> None:
         """Look for matches in a line, as far as it is asked about.
 
         :param pattern: what finds the text
         :param length: how long the text is
         :param line: the line
-        :param overlaps: whether the text can be found again inside a match of it
+        :param runs: what finds each run of matches with nothing between them, if the text can be found again inside
+                     a match of it, or None if it cannot
         """
         self._pattern = pattern
         self._length = length
         self._line = line
-        self._overlaps = overlaps
+        self._runs = runs
         self._places = array("Q", [0])
 
     def _nearest_place(self, position: int) -> int:
@@ -374,10 +404,11 @@ class _Matches:
         while self._places[-1] <= position:
             last = self._places[-1]
             following = last + _MATCH_STRIDE
-            if self._overlaps:
+            if self._runs is not None:
                 # Only then do the matches after a place in the middle of one depend on whether that one is a match.
-                for match in self._pattern.finditer(self._line, last, following + self._length - 1):
-                    following = max(following, match.end())
+                # A line can be nothing but matches, and only where the last of them ends is needed.
+                for run in self._runs.finditer(self._line, last, following + self._length - 1):
+                    following = max(following, run.end())
             self._places.append(following)
         return bisect_right(self._places, position) - 1
 
@@ -603,7 +634,15 @@ class _StyledText:
             found = self._styled.rfind(reset, since, stop)
             if found != -1:
                 since = found + len(reset)
-        later = "".join(_SGR_RE.findall(self._styled, since, stop))
+        # The last of each kind, in the order they come in. Every sequence sets what it sets whatever was set before,
+        # so the same one later leaves nothing of it either.
+        last: dict[int | str, str] = {}
+        for match in _SGR_OR_COLOR_RE.finditer(self._styled, since, stop):
+            sequence = match.group()
+            kind = match.lastindex or sequence
+            last.pop(kind, None)
+            last[kind] = sequence
+        later = "".join(last.values())
         styles = later if since > start else styles + later
         return _as_one_sequence(styles) if len(styles) > _STYLE_LIMIT else styles
 
@@ -958,15 +997,25 @@ class _PagerControl(BufferControl):
             fragments = _mark(fragments, [(first - start, last - start, " class:selected ")])
         return fragments
 
-    def _pattern(self, text: str) -> re.Pattern[str]:
-        """Return what finds a text as prompt-toolkit's search does, which leaves case out of it if it is told to."""
-        return re.compile(re.escape(text), re.IGNORECASE if self.search_state.ignore_case() else re.NOFLAG)
+    def _pattern(self, text: str, *, runs: bool = False) -> re.Pattern[str]:
+        """Return what finds a text as prompt-toolkit's search does, which leaves case out of it if it is told to.
+
+        :param text: what to look for
+        :param runs: whether to find as many matches at once as there are with nothing between them
+        """
+        found = re.escape(text)
+        if runs:
+            # The first is looked for by itself, since it takes far longer to look for what begins with a group. None
+            # of the others is ever given back, since nothing has to follow them.
+            found += f"(?:{found})*+"
+        return re.compile(found, re.IGNORECASE if self.search_state.ignore_case() else re.NOFLAG)
 
     def _search_line(self, text: str, number: int) -> _Matches:
         """Return where the matches of a text are in a line."""
         # A match can only begin inside another if what the text begins with is in it again.
         overlaps = self._pattern(text[0]).search(text, 1) is not None
-        return _Matches(self._pattern(text), len(text), self.buffer.document.lines[number], overlaps=overlaps)
+        runs = self._pattern(text, runs=True) if overlaps else None
+        return _Matches(self._pattern(text), len(text), self.buffer.document.lines[number], runs)
 
     def _find(self, text: str, position: int, *, backward: bool, at: bool = False) -> int | None:
         """Return where the match after a place in the buffer begins, or the one before it, or None if there is none.
