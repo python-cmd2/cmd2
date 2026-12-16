@@ -1875,6 +1875,44 @@ def test_builtin_pager_text_is_let_go_of_when_it_closes(toolbar_app) -> None:
     assert [ref() for ref in made] == [None] * 9
 
 
+LINK = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+
+
+@pytest.mark.parametrize(
+    ("text", "written"),
+    [
+        ("\x1b[31mred\x1b[0m \x1b[mplain", "\x1b[31mred\x1b[0m \x1b[mplain"),
+        (f"a {LINK} b", f"a {LINK} b"),
+        ("a\x1b[2J\x1b[5;5Hb", "ab"),
+        ("a\x9b2J\x9b31mb\x1b[0m", "a\x1b[31mb\x1b[0m"),
+        ("a\x1bcb\x1b7", "ab"),
+        # What follows a sequence which is not ended is not taken for a part of it, but for one character.
+        ("a\x1b[ b", "ab"),
+        (f"a\x1b[{LINK}", f"a{LINK}"),
+        ("a\x1b]0;title\x1b\\b\x1b]52;c;aGk=", "ab52;c;aGk="),
+        ("a\x1b]8;;x\x9b2J\x1b\\b", "ab"),
+        ("nul \x00, so \x0e, del \x7f, dcs \x90, tab\tnext", "nul ^@, so ^N, del ^?, dcs <90>, tab\tnext"),
+        ("a\xa0b", "a\xa0b"),
+    ],
+    ids=["styles", "link", "csi", "c1 csi", "other", "unended", "unended link", "osc", "bad link", "characters", "space"],
+)
+@pytest.mark.parametrize("legacy", [False, True], ids=["terminal", "legacy console"])
+def test_output_which_fits_is_written_with_nothing_which_controls_the_terminal(
+    toolbar_app, monkeypatch, text, written, legacy
+) -> None:
+    """Output which is paged is drawn, which no sequence in it has a part in. Output which fits was written as it was."""
+    app, _, _ = toolbar_app
+    monkeypatch.setattr(command_toolbar, "is_legacy_console", lambda _output: legacy)
+    with app._command_toolbar_context():
+        proxy = mock.Mock(wraps=app.stdout)
+        with mock.patch.object(app, "stdout", proxy):
+            app._command_toolbar.page(f"{text}\nlast\n", chop=False)
+    if legacy:
+        written = su.strip_style(written.replace(LINK, "link"))
+        assert "\x1b" not in written
+    proxy.write.assert_called_once_with(f"{written}\nlast\n")
+
+
 class WindowsSys:
     """The sys module, except that it says the platform is Windows."""
 

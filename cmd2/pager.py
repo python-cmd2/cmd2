@@ -5,7 +5,7 @@ import threading
 from array import array
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import lru_cache, partial
 from itertools import accumulate
 from typing import TYPE_CHECKING
@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     from prompt_toolkit.key_binding.key_bindings import NotImplementedOrNone
 
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+# A sequence which begins a hyperlink, or ends one. Nothing in it can be taken for another by a terminal.
+_LINK_RE = re.compile(r"(\x1b\]8;[^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\))")
 # A sequence which sets the style of the text after it. It begins with characters which can
 # be searched for quickly, which matters in a text with one or more of these on every line.
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -64,6 +66,8 @@ _PARSED_SIZE = 1 << 24
 _FRAGMENT_SIZE = 128
 # How many lines keep the rows they wrap onto.
 _MEASURED_LINES = 1024
+# How many characters apart the ones are which a line of them of any width keeps the columns before.
+_WIDTH_STRIDE = 1 << 10
 # How many lines keep where their matches are. A line can have as many as it has characters.
 _SEARCHED_LINES = 256
 # How many characters apart, at least, the lines are which the style they start in is kept for. The style
@@ -75,6 +79,11 @@ _STYLE_LIMIT = 1 << 12
 
 # What a window draws for each character which it does not draw as itself.
 _DRAWN_AS = str.maketrans(Char.display_mappings)
+# The same for the ones which do something to a terminal, but for the ones which lay out lines and the one which
+# begins the sequences which set a style.
+_WRITTEN_AS = {
+    ord(char): drawn for char, drawn in Char.display_mappings.items() if not char.isprintable() and char not in "\t\n\x1b\xa0"
+}
 # What the terminal reports and what the mouse does, which come as keys and are prompt-toolkit's to handle.
 _NOT_TYPED = frozenset({Keys.CPRResponse, Keys.Vt100MouseEvent, Keys.WindowsMouseEvent, Keys.ScrollUp, Keys.ScrollDown})
 
@@ -91,6 +100,25 @@ def _other_escape(match: re.Match[str]) -> str:
     return ""
 
 
+def writable(text: str, *, styled: bool) -> str:
+    """Return captured output which can be written to a terminal, and has no other effect there than to be shown.
+
+    It is what a Pager shows, as text which keeps its styles and its hyperlinks. Any other sequence can clear
+    the screen or move the cursor, as can some characters, which are written as a window draws them.
+
+    :param text: the output
+    :param styled: whether to keep styles and hyperlinks, which a console can be too old to know
+    """
+    # Every second part is a sequence for a hyperlink.
+    parts = _LINK_RE.split(text)
+    if not styled:
+        parts[1::2] = [""] * (len(parts) // 2)
+    for at in range(0, len(parts), 2):
+        with_styles, plain = _parsed_escapes(_OSC_RE.sub("", parts[at]))
+        parts[at] = (with_styles if styled else plain).translate(_WRITTEN_AS)
+    return "".join(parts)
+
+
 def _styled_and_plain(text: str) -> tuple[str, str]:
     """Return captured output with no escapes but those which set styles, and with none at all.
 
@@ -98,13 +126,17 @@ def _styled_and_plain(text: str) -> tuple[str, str]:
     """
     # prompt-toolkit's ANSI parser does not handle OSC sequences, including Rich
     # hyperlinks. Remove their metadata while retaining visible text and SGR styles.
-    styled = _OSC_RE.sub("", text).removesuffix("\n")
-    plain = _SGR_RE.sub("", styled)
+    return _parsed_escapes(_OSC_RE.sub("", text).removesuffix("\n"))
+
+
+def _parsed_escapes(text: str) -> tuple[str, str]:
+    """Return text with what prompt-toolkit's parser leaves of its escapes which set no style, and with no escapes."""
+    plain = _SGR_RE.sub("", text)
     if "\x1b" in plain or "\x9b" in plain or "\x01" in plain:
         # Rare, and slow to look for, so not looked for until there is one.
-        styled = _OTHER_ESCAPE_RE.sub(_other_escape, styled)
-        plain = _SGR_RE.sub("", styled)
-    return styled, plain
+        text = _OTHER_ESCAPE_RE.sub(_other_escape, text)
+        plain = _SGR_RE.sub("", text)
+    return text, plain
 
 
 def _keys_begun_by_escape(data: str, after: Sequence[KeyPress]) -> tuple[int, bool]:
@@ -147,6 +179,55 @@ def _keys_begun_by_escape(data: str, after: Sequence[KeyPress]) -> tuple[int, bo
         return min(2, len(after)), False
     # A key pressed with Alt.
     return 1, False
+
+
+class _Character(str):
+    """A character and the marks on it, which a window takes for one and draws in one place.
+
+    A window draws a character which takes no column by adding it to the one before. It does that for none which
+    comes after the last column of a row, and so leaves out the marks on the character there.
+    """
+
+    __slots__ = ()
+
+    def __iter__(self) -> Iterator[str]:
+        """Return all of it, and then nothing for each mark, since a window counts what it is given to place a click."""
+        yield str(self)
+        for _ in range(len(self) - 1):
+            yield ""
+
+
+def _draw_marks(fragments: StyleAndTextTuples, line: str, start: int, ends: Iterable[int]) -> StyleAndTextTuples:
+    """Return fragments with the marks drawn which are on the last character of a row.
+
+    :param fragments: some of a line
+    :param line: the line
+    :param start: the first character of it in the fragments
+    :param ends: the character after the last one of each row, in order
+    """
+    for end in ends:
+        first = end - 1
+        while first > start and _char_width(line[first]) == 0:
+            first -= 1
+        # A window draws some characters as several others, which is only done for one on its own.
+        if first == end - 1 or line[first] in Char.display_mappings:
+            continue
+        drawn: StyleAndTextTuples = []
+        at = start
+        for style, text, *_ in fragments:
+            before, after = text[: max(0, first - at)], text[max(0, end - at) :]
+            if before == text or after == text:
+                drawn.append((style, text))
+            else:
+                if before:
+                    drawn.append((style, before))
+                if at <= first:
+                    drawn.append((style, _Character(line[first:end])))
+                if after:
+                    drawn.append((style, after))
+            at += len(text)
+        fragments = drawn
+    return fragments
 
 
 def _mark(fragments: StyleAndTextTuples, marks: Iterable[tuple[int, int, str]]) -> StyleAndTextTuples:
@@ -207,16 +288,52 @@ def _width(text: str) -> int:
     return len(text) if text.isascii() and text.isprintable() else get_cwidth(text.translate(_DRAWN_AS))
 
 
-def _column_at_width(line: str, width: int) -> int:
-    """Return the first column of a line which has a width of columns, or more, before it."""
-    if line.isascii() and line.isprintable():
-        return min(width, len(line))
-    used = 0
-    for column, char in enumerate(line):
-        if used >= width:
+class _Columns:
+    """Where the characters of a line are, by the columns a window draws them on.
+
+    The widths of all the characters before a place have to be added up to tell. A line can have a great many,
+    and is asked about for every key which scrolls it sideways. So the sum is kept for a character every so often,
+    down to the furthest one asked about, and only the ones between two of those are added up again.
+    """
+
+    def __init__(self, line: str) -> None:
+        """Measure a line, as far as it is asked about."""
+        self._line = line
+        # Every character of most lines takes a column, which is much quicker to find out than to add them all up.
+        self.simple = line.isascii() and line.isprintable()
+        # How many columns are before each character which that is kept for.
+        self._before = array("Q", [0])
+
+    def _measure_next(self) -> bool:
+        """Add up the widths down to the next character to keep the sum for, and return whether there is one."""
+        start = (len(self._before) - 1) * _WIDTH_STRIDE
+        if start + _WIDTH_STRIDE > len(self._line):
+            return False
+        self._before.append(self._before[-1] + _width(self._line[start : start + _WIDTH_STRIDE]))
+        return True
+
+    def before(self, column: int) -> int:
+        """Return how many columns of a window are before a character of the line, or before its end."""
+        if self.simple:
             return column
-        used += _char_width(char)
-    return len(line)
+        kept = column // _WIDTH_STRIDE
+        while len(self._before) <= kept:
+            self._measure_next()
+        return self._before[kept] + _width(self._line[kept * _WIDTH_STRIDE : column])
+
+    def at(self, width: int) -> int:
+        """Return the first character which has that many columns of a window before it, or more, or the line's end."""
+        if self.simple:
+            return min(width, len(self._line))
+        while self._before[-1] < width and self._measure_next():
+            pass
+        kept = max(0, bisect_left(self._before, width) - 1)
+        used = self._before[kept]
+        for column in range(kept * _WIDTH_STRIDE, len(self._line)):
+            if used >= width:
+                return column
+            used += _char_width(self._line[column])
+        return len(self._line)
 
 
 def _row_starts(text: str, width: int) -> Sequence[int]:
@@ -422,7 +539,11 @@ class _WrappedContent(UIContent):
             above = first_row if number == cursor.y else 0
             under = above + height
             # The space which ends a line, as a place for the cursor after it, is one more character.
-            return control.line(number, starts[above], starts[under] if under < len(starts) else len(lines[number]) + 1)
+            shown = control.line(number, starts[above], starts[under] if under < len(starts) else len(lines[number]) + 1)
+            if isinstance(starts, range):
+                # Every character takes a column, so none is a mark on another.
+                return shown
+            return _draw_marks(shown, lines[number], starts[above], starts[above + 1 : under + 1])
 
         # The lines are got by a function which does not refer to this object, as those of _ChoppedContent are.
         super().__init__(
@@ -483,6 +604,9 @@ class _ChoppedContent(UIContent):
                     cut[number] = [("", " ")]
                 else:
                     shown = control.line(number, start, stop)
+                    line = control.buffer.document.lines[number]
+                    if stop <= len(line) and not control.columns(number).simple:
+                        shown = _draw_marks(shown, line, start, [stop])
                     cut[number] = [("", " " * empty), *shown] if empty else shown
             return cut[number]
 
@@ -548,7 +672,7 @@ class _PagerControl(BufferControl):
         self._width = 0
         self.row_starts = lru_cache(maxsize=_MEASURED_LINES)(self._measure)
         self.cut = lru_cache(maxsize=_MEASURED_LINES)(self._cut)
-        self._width_before = lru_cache(maxsize=_MEASURED_LINES)(self._measure_before)
+        self.columns = lru_cache(maxsize=_MEASURED_LINES)(self._measure_columns)
         self._matches = lru_cache(maxsize=_SEARCHED_LINES)(self._search_line)
         # The match for what is typed is looked for again for every frame, and can be a long way off.
         self.find = lru_cache(maxsize=1)(self._find)
@@ -558,9 +682,9 @@ class _PagerControl(BufferControl):
         # The space is the one prompt-toolkit ends each line of a buffer with, as a place for the cursor after it.
         return _row_starts(self.buffer.document.lines[number] + " ", width)
 
-    def _measure_before(self, number: int, column: int) -> int:
-        """Return how many columns of a line are before one of its characters."""
-        return _width(self.buffer.document.lines[number][:column])
+    def _measure_columns(self, number: int) -> _Columns:
+        """Return where the characters of a line are by the columns they are drawn on."""
+        return _Columns(self.buffer.document.lines[number])
 
     def _cut(self, number: int, first_column: int, width: int) -> tuple[int, int, int]:
         """Return what a window shows of a chopped line, as a window given the whole line draws it.
@@ -576,17 +700,19 @@ class _PagerControl(BufferControl):
                  as a character of it.
         """
         line = self.buffer.document.lines[number]
-        start = _column_at_width(line, first_column)
-        before = self._width_before(number, start)
+        columns = self.columns(number)
+        start = columns.at(first_column)
+        before = columns.before(start)
         if before < first_column:
             # The line ends left of the window, and so does the space which ends it.
             return start, 0, start
         empty = before - first_column
         room = width - empty
-        if line.isascii() and line.isprintable():
+        if columns.simple:
             return start, empty, min(start + room, len(line) + 1)
         stop = start
-        while room > 0 and stop < len(line):
+        # The marks on the last character shown take no columns, and are shown with it.
+        while stop < len(line) and (room > 0 or _char_width(line[stop]) == 0):
             room -= _char_width(line[stop])
             stop += 1
         return start, empty, stop + 1 if room > 0 else stop
@@ -621,8 +747,8 @@ class _PagerControl(BufferControl):
             # is at the start of a match, which is shown to its end if the window has room for it. The end of the
             # text is where a jump to it puts the cursor, to look for a match from, and is the end of nothing
             # which the reader asked to see more of.
-            before = self._width_before(cursor.y, cursor.x)
-            end = self._width_before(cursor.y, cursor.x + length)
+            columns = self.columns(cursor.y)
+            before, end = columns.before(cursor.x), columns.before(cursor.x + length)
             self.first_column = max(min(self.first_column, before), before + 1 - max(1, width), min(before, end - width))
         self._width = width
         return _ChoppedContent(content, self, width)
@@ -806,8 +932,8 @@ class _SearchField(Buffer):
         super().insert_text(data.partition("\n")[0], overwrite, move_cursor, fire_event)
 
     def paste_clipboard_data(self, data: ClipboardData, paste_mode: PasteMode = PasteMode.EMACS, count: int = 1) -> None:
-        """Insert the first line of what was cut."""
-        super().paste_clipboard_data(ClipboardData(data.text.partition("\n")[0], data.type), paste_mode, count)
+        """Insert the first line of what was cut, where the cursor is, however it was selected."""
+        super().paste_clipboard_data(ClipboardData(data.text.partition("\n")[0]), paste_mode, count)
 
 
 class Pager:
@@ -946,8 +1072,10 @@ class Pager:
             if self.chop and info is not None:
                 # Chopped lines stay where they are scrolled to sideways, if any line of the last screen reaches
                 # that far. The end of the widest of them is as far as there is anything to scroll to.
-                shown = buffer.document.lines[-info.window_height :]
-                self._control.first_column = min(self._control.first_column, max(map(_width, shown)))
+                lines = buffer.document.lines
+                shown = range(max(0, len(lines) - info.window_height), len(lines))
+                reach = max(self._control.columns(number).before(len(lines[number])) for number in shown)
+                self._control.first_column = min(self._control.first_column, reach)
 
         @bindings.add("/", filter=focused)
         def find(event: KeyPressEvent) -> None:  # noqa: ARG001
@@ -1140,13 +1268,13 @@ class Pager:
         :return: the first column shown, if the column is before it; the one after the last column shown, if
                  the column is that one or after it
         """
-        line = self.text.document.lines[number]
+        columns = self._control.columns(number)
         left = self._control.first_column
         right = left + info.window_width
-        offset = _width(line[:column])
+        offset = columns.before(column)
         if left <= offset < right:
             return None
-        return _column_at_width(line, left if offset < left else right)
+        return columns.at(left if offset < left else right)
 
     def _scroll_page(self, event: KeyPressEvent, *, pages: float) -> None:
         info = self.text.window.render_info
@@ -1309,12 +1437,12 @@ class Pager:
         top = max(0, min(top, len(lines) - info.window_height))
         widest, reach = top, -1
         for number in range(top, min(top + info.window_height, len(lines))):
-            width = _width(lines[number])
+            width = self._control.columns(number).before(len(lines[number]))
             if width > reach:
                 widest, reach = number, width
                 if width >= offset:
                     break
-        column = _column_at_width(lines[widest], offset)
+        column = self._control.columns(widest).at(offset)
         buffer.cursor_position = buffer.document.translate_row_col_to_index(widest, column)
         self.text.window.vertical_scroll = top
         self._control.first_column = min(offset, reach)

@@ -30,8 +30,7 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import StdoutProxy
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 
-from . import string_utils as su
-from .pager import Pager, output_fits, text_columns
+from .pager import Pager, output_fits, text_columns, writable
 
 if TYPE_CHECKING:
     from .cmd2 import Cmd
@@ -703,8 +702,8 @@ class CommandToolbar:
         toolbar_height = self._call_in_ui(measure_toolbar)
         if output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
             # The pager draws styles without writing their escape sequences, which a legacy console shows
-            # as text. This is not drawn by the pager.
-            self.cmd.stdout.write(su.strip_style(text) if is_legacy_console(self.app.output) else text)
+            # as text. This is not drawn by the pager. Nor does it leave out any other sequence, as the pager does.
+            self.cmd.stdout.write(writable(text, styled=not is_legacy_console(self.app.output)))
             self.cmd.stdout.flush()
             return
 

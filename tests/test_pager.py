@@ -31,7 +31,9 @@ from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.selection import SelectionType
 from prompt_toolkit.styles import default_ui_style, merge_styles
+from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
 from cmd2 import pager as pager_module
@@ -1327,10 +1329,10 @@ def test_pager_gives_a_window_no_more_of_a_chopped_line_than_it_shows(toolbar_ap
     wide = "\u754c"
     # Ten columns to a number, so that what is shown says which columns it is.
     numbered = "".join(f"{number:09d} " for number in range(3000))
-    # A window draws an accent with the letter before it, and not the one whose letter is in its last column.
+    # An accent is drawn with the letter before it, in the last column of a window as in any other.
     accented = "e\u0301"
     lines = [numbered, wide * 15000, "short", accented * 200]
-    row_of_accents = accented * 79 + "e"
+    row_of_accents = accented * 80
 
     def script(keys) -> None:
         window = keys.pager.text.window
@@ -1560,14 +1562,18 @@ def test_pager_next_match_is_looked_for_from_the_start_of_the_text(toolbar_app) 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
-@pytest.mark.parametrize("how", ["pasted", "yanked"])
+@pytest.mark.parametrize("how", ["pasted", *SelectionType])
 def test_pager_keeps_what_is_typed_on_both_sides_of_lines_put_in_a_search(toolbar_app, how) -> None:
     """Only the first of the lines is kept, and all of what was typed. What came after the cursor went with the rest."""
     app, pipe, _ = toolbar_app
     lines = [f"row {index:03d}" for index in range(100)]
     lines[50] = "fooabar"
-    app.main_session.app.clipboard.set_data(ClipboardData("a\nb"))
-    put = {"pasted": "\x1b[200~a\nb\x1b[201~", "yanked": "\x19"}[how]
+    if how == "pasted":
+        put = "\x1b[200~a\nb\x1b[201~"
+    else:
+        # Lines which were copied as such go on lines of their own in a prompt, and a block next to the cursor.
+        app.main_session.app.clipboard.set_data(ClipboardData("a\nb", how))
+        put = "\x19"
 
     def script(keys) -> None:
         field = keys.pager.search.control.buffer
@@ -2032,6 +2038,87 @@ def test_pager_frame_of_chopped_lines_is_freed_when_the_next_one_is_drawn() -> N
     finally:
         if collecting:
             gc.enable()
+
+
+def test_pager_measures_a_long_line_once_to_scroll_sideways(toolbar_app, monkeypatch) -> None:
+    """Where a column is in a line of wide characters takes adding up all before it, which is not to be done for each key.
+
+    It took a second for each with a screen of lines of 500,000 of them, scrolled to near their end.
+    """
+    app, pipe, _ = toolbar_app
+    length = 40_000
+    lines = ["界" * length + "needle" + "界" * 200] * 30
+    measured = []
+
+    def counting(text: str) -> int:
+        measured.append(len(text))
+        return get_cwidth(text)
+
+    monkeypatch.setattr(pager_module, "get_cwidth", counting)
+
+    def script(keys) -> None:
+        far = 2 * length + len("needle") - 80
+        keys.press("/needle\n", row=0, column=far)
+        keys.press("h", column=far - 40)
+        measured.clear()
+        for presses in range(2, 6):
+            keys.press("h", column=far - 40 * presses)
+        # A screen of text for each key, and what it takes to find where that begins in each line.
+        assert sum(measured) < 4 * 22 * 3 * pager_module._WIDTH_STRIDE
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+def test_pager_finds_columns_in_a_line_as_if_it_added_up_all_before_them(monkeypatch) -> None:
+    monkeypatch.setattr(pager_module, "_WIDTH_STRIDE", 4)
+    randomizer = random.Random(8)
+    for _ in range(300):
+        line = "".join(randomizer.choices(["a", "b", "界", "\u0301", "\x00", "\x9c"], k=randomizer.randrange(30)))
+        widths = [sum(pager_module._char_width(char) for char in line[:column]) for column in range(len(line) + 1)]
+        columns = pager_module._Columns(line)
+        for column in randomizer.choices(range(len(line) + 1), k=5):
+            assert columns.before(column) == widths[column], (line, column)
+        for width in randomizer.choices(range(widths[-1] + 3), k=5):
+            first = next((column for column, before in enumerate(widths) if before >= width), len(line))
+            assert columns.at(width) == first, (line, width)
+
+
+@pytest.mark.parametrize("chop", [False, True])
+def test_pager_draws_the_marks_on_a_character_in_the_last_column(toolbar_app, chop) -> None:
+    """A window drops what takes no column once the row is full, which an accent on its last character is after."""
+    app, pipe, _ = toolbar_app
+    app.main_session.output.size = Size(rows=10, columns=10)
+    accented = "e\u0301"
+    lines = [
+        f"123456789{accented}abc",
+        # Two marks on a wide character, and one on a character which a window draws as two others.
+        "12345678界\u0301\u0323abc",
+        "12345678\x03\u0301abc",
+        # At the end of a line, and for every character.
+        f"123456789{accented}",
+        accented * 13,
+        *["row"] * 20,
+    ]
+
+    def script(keys) -> None:
+        rows = keys.shown()
+        whole = [f"123456789{accented}", "12345678界\u0301\u0323", "12345678^C", f"123456789{accented}", accented * 10]
+        if chop:
+            assert rows[:5] == whole
+        else:
+            assert rows[:8] == [whole[0], "abc", whole[1], "abc", whole[2], "abc", whole[3], ""]
+        # A click on a row under that one, or on the column itself, is on the character shown there.
+        column, row = (9, 5) if chop else (2, 2)
+        keys.press(f"\x1b[<0;{column + 1};{row}M", row=4 if chop else 0)
+        assert keys.pager.text.buffer.document.cursor_position_col == (2 * 9 if chop else 9 + len(accented) + 2)
+        # It is marked with its character when that is searched for.
+        keys.press("g", row=0)
+        keys.press(f"/{accented}\n", row=0)
+        assert keys.shown()[0] == whole[0]
+        cell = app.main_session.app.renderer._last_screen.data_buffer[0][9]
+        assert "class:search" in cell.style
+
+    drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
 
 
 def test_pager_click_on_a_row_which_shows_nothing_of_its_chopped_line_moves_nothing(toolbar_app) -> None:
