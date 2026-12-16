@@ -33,6 +33,9 @@
       alone. The quotes must have no whitespace between them, and they remain part of the argument,
       so use `--sep ";"` to pass `;` by itself. A pair of apostrophes in one argument counts as
       quotes too, so `say don't>can't` no longer redirects to a file named `can't`.
+    - `@with_annotated` commands now receive a fresh empty list each time an `append`, `extend`, or
+      `append_const` option without a default is omitted. Previously, a command which modified that
+      list changed what later calls received.
 - Enhancements
     - `enable_bottom_toolbar=True` now keeps the toolbar visible and refreshing during command
       execution. Command output appears above it. A line of output left unfinished when a command
