@@ -30,6 +30,10 @@
     - `@with_annotated` commands now receive a fresh empty list each time an `append`, `extend`, or
       `append_const` option without a default is omitted. Previously, a command which modified that
       list changed what later calls received.
+    - On Windows, an emoji or another character outside the Basic Multilingual Plane can now be
+      typed at a prompt, and in Windows Terminal it can also be pasted. `prompt-toolkit` reads it as
+      two halves, so a command which printed it failed with `surrogates not allowed` or printed `??`
+      instead. Pasting such a character in the classic console (`conhost.exe`) still loses it.
 - Enhancements
     - `enable_bottom_toolbar=True` now keeps the toolbar visible and refreshing during command
       execution. Command output appears above it. A line of output left unfinished when a command

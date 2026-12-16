@@ -213,6 +213,7 @@ from .pt_utils import (
     Cmd2History,
     Cmd2Lexer,
     _CompletionKeyEvent,
+    join_surrogate_pairs,
     pt_filter_style,
     pt_resolve_color_depth,
 )
@@ -900,13 +901,16 @@ class Cmd:
                     kwargs["input"] = create_input(stdin=self.stdin)
                 if self.stdout != sys.stdout:
                     kwargs["output"] = create_output(stdout=self.stdout)
-                return PromptSession(**kwargs)
-
+                session: PromptSession[str] = PromptSession(**kwargs)
             except _TERMINAL_INIT_ERRORS:
                 # Fallback to dummy input/output if PromptSession initialization fails.
                 # This can happen in some CI environments (like GitHub Actions on Windows)
                 # where isatty() is True but there is no real console.
                 pass
+            else:
+                if sys.platform.startswith("win"):
+                    join_surrogate_pairs(session.input)
+                return session
 
         # Fallback to dummy drivers for non-interactive environments.
         kwargs.update(
