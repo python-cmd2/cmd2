@@ -282,6 +282,29 @@ def test_pager_reads_the_text_before_a_line_once_to_find_the_style_it_starts_in(
     assert sum(read) < 3 * (len(styled) + 3 * 22 * stride)
 
 
+@pytest.mark.parametrize("limit", [pager_module._STYLE_LIMIT, 1], ids=["sequences kept", "long ones made one"])
+def test_pager_leaves_out_a_color_which_there_is_none_of(monkeypatch, limit) -> None:
+    """A part of a color goes up to 255. prompt-toolkit's parser makes a color of any which a window cannot draw."""
+    monkeypatch.setattr(pager_module, "_STYLE_LIMIT", limit)
+    text = "\x1b[1;38;2;300;0;0;48;2;1;2;3ma\nb\x1b[0m\n\x1b[4;38;2;1;2;3;48;2;0;9999;256mc\nd"
+    assert shown_by_pager(text)[1] == [
+        [("bg:#010203 bold", "a")],
+        [("bg:#010203 bold", "b")],
+        [("#010203 underline", "c")],
+        [("#010203 underline", "d")],
+    ]
+
+
+def test_pager_draws_text_in_a_color_which_there_is_none_of(toolbar_app) -> None:
+    app, pipe, _ = toolbar_app
+
+    def script(keys) -> None:
+        keys.press("G")
+        assert keys.shown()[-1] == "row"
+
+    drive_pager(app, pipe, "\n".join(["\x1b[38;2;300;0;0mrow\x1b[0m"] * 60), chop=False, script=script)
+
+
 @pytest.mark.parametrize("reset", ["\x1b[0m", ""], ids=["styles reset", "styles never reset"])
 def test_pager_reads_the_styles_before_a_part_of_a_line_once(monkeypatch, reset) -> None:
     """A line with a style for every few characters was read from its start for each part of it which is shown.

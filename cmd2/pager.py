@@ -66,6 +66,8 @@ _OTHER_ESCAPE_RE = re.compile(
     r"|\x01[^\x02]*(?:\x02|\Z)"
 )
 _RESETS = ("\x1b[0m", "\x1b[m")
+# A color, in a style which prompt-toolkit's parser makes, with more digits than the six of any there is.
+_WRONG_COLOR_RE = re.compile(r"(?:bg:)?#[0-9a-f]{7,} ?")
 # What sets each style which is not a color, by the name prompt-toolkit's parser gives it.
 _STYLE_CODES = {"bold": 1, "dim": 2, "italic": 3, "underline": 4, "blink": 5, "reverse": 7, "hidden": 8, "strike": 9}
 # How many bytes, about, the fragments take which are kept of lines already shown, and how many each one takes
@@ -533,8 +535,7 @@ class _StyledText:
                 parsed.clear()
             parsed.append(sequence.group())
             read = sequence.end()
-        styles = to_formatted_text(ANSI("".join(parsed)))
-        return [(style, run) for (style, *_), run in zip(styles, runs, strict=True)]
+        return list(zip(_parsed_styles("".join(parsed)), runs, strict=True))
 
     def _first_place(self, number: int) -> list[tuple[int, int, str]]:
         """Return the places in a line which the style in effect there is known for, of which there is only its start."""
@@ -607,11 +608,20 @@ class _StyledText:
         return _as_one_sequence(styles) if len(styles) > _STYLE_LIMIT else styles
 
 
+def _parsed_styles(text: str) -> list[str]:
+    """Return the style of each character of a text, by the sequences in it.
+
+    A part of a color can be given as more than 255. prompt-toolkit's parser writes a color with more digits than
+    any has for that, and a window which is given one fails to draw. It is left out, for the color there is without.
+    """
+    styles = [style for style, *_ in to_formatted_text(ANSI(text))]
+    return [_WRONG_COLOR_RE.sub("", style).strip() if "#" in style else style for style in styles]
+
+
 def _as_one_sequence(styles: str) -> str:
     """Return one sequence which sets the style that several set together, or none if they set no style."""
-    style, *_ = to_formatted_text(ANSI(styles + "x"))[0]
     codes: list[int] = []
-    for part in style.split():
+    for part in _parsed_styles(styles + "x")[0].split():
         color = part.removeprefix("bg:")
         named, other = (FG_ANSI_COLORS, 38) if color == part else (BG_ANSI_COLORS, 48)
         if color in named:
