@@ -394,24 +394,44 @@ class _StyledText:
 
 
 class _WrappedContent(UIContent):
-    """What a window shows of a text, with each wrapped line as tall as the rows it is drawn on."""
+    """What a window shows of a text, with each wrapped line as tall as the rows it is drawn on.
 
-    def __init__(self, content: UIContent, control: "_PagerControl") -> None:
+    Only the rows in the window have their styles and marks. A line can have thousands of others, and
+    each of those a match for every column.
+    """
+
+    def __init__(self, content: UIContent, control: "_PagerControl", width: int, height: int, length: int) -> None:
         """Take the place of the content a control made.
 
         :param content: what the control made
         :param control: the control, which makes the lines and measures them
+        :param width: how many columns the window has
+        :param height: how many rows it has
+        :param length: how many characters there are to show of the match at the cursor, or 0 if it is at none
         """
         lines = control.buffer.document.lines
-        super().__init__(
+        window = control.window
+
+        def get_line(number: int) -> StyleAndTextTuples:
+            """Return a line down to the last row the window has for it, which has scrolled by the time it asks."""
+            starts = control.row_starts(number, width)
+            above = min(window.vertical_scroll_2, len(starts) - 1) if number == window.vertical_scroll else 0
+            start, under = starts[above], above + height
             # The space which ends a line, as a place for the cursor after it, is one more character.
-            get_line=lambda number: control.line(number, 0, len(lines[number]) + 1),
+            shown = control.line(number, start, starts[under] if under < len(starts) else len(lines[number]) + 1)
+            # A window counts the rows above it by the characters on them, and draws none of those.
+            return [("", lines[number][:start]), *shown] if start else shown
+
+        super().__init__(
+            get_line=get_line,
             line_count=content.line_count,
             cursor_position=content.cursor_position,
             menu_position=content.menu_position,
             show_cursor=content.show_cursor,
         )
         self._control = control
+        self._height = height
+        self._length = length
 
     def get_height_for_line(
         self,
@@ -428,6 +448,10 @@ class _WrappedContent(UIContent):
         there just under the window. So the row that character is on is counted. The place after
         the end of a line is no character: there the text before it is what there is to show.
 
+        A match at the cursor can end on a row further down, and is to be shown to its end. So the rows
+        down to that one are counted if the last of them is under the window. They are no more than leave
+        the row it begins on in the window. A match which ends above that is scrolled up to by the cursor.
+
         :param lineno: the line
         :param width: how many columns the window has
         :param get_line_prefix: not used, since a pager's window gives its lines no prefix
@@ -438,7 +462,12 @@ class _WrappedContent(UIContent):
             return len(starts)
         if slice_stop >= len(self._control.buffer.document.lines[lineno]):
             return max(1, bisect_left(starts, slice_stop))
-        return bisect_right(starts, slice_stop)
+        rows = bisect_right(starts, slice_stop)
+        if self._length:
+            to_its_end = min(bisect_right(starts, slice_stop + self._length - 1), rows + self._height - 1)
+            if to_its_end - self._height > self._control.window.vertical_scroll_2:
+                return to_its_end
+        return rows
 
 
 class _ChoppedContent(UIContent):
@@ -500,12 +529,15 @@ class _PagerControl(BufferControl):
     Those are given a whole line to work on, and prompt-toolkit's make a fragment of each of its characters.
     """
 
-    def __init__(self, buffer: Buffer, styled: _StyledText, search_buffer_control: SearchBufferControl, *, chop: bool) -> None:
+    def __init__(
+        self, buffer: Buffer, styled: _StyledText, search_buffer_control: SearchBufferControl, window: Window, *, chop: bool
+    ) -> None:
         """Draw a buffer as a TextArea's own control does.
 
         :param buffer: the text
         :param styled: the same text with its styles
         :param search_buffer_control: where what to search for is typed
+        :param window: what the text is shown in, which says how much of a wrapped line is above it
         :param chop: whether lines are cut off at the sides of the window, and not wrapped
         """
         super().__init__(
@@ -517,6 +549,7 @@ class _PagerControl(BufferControl):
         )
         self.chop = chop
         self.styled = styled
+        self.window = window
         self._search_field = search_buffer_control
         # Where the match begins which a search last went to, or None if the last search found nothing.
         self.found: int | None = None
@@ -594,7 +627,7 @@ class _PagerControl(BufferControl):
             content.cursor_position = Point(x=column, y=row)
             length = len(self._typed)
         if not self.chop:
-            return _WrappedContent(content, self)
+            return _WrappedContent(content, self, width, height, length)
         cursor = content.cursor_position
         lines = document.lines
         if (cursor.y, cursor.x) != (len(lines) - 1, len(lines[-1])):
@@ -684,31 +717,33 @@ class _PagerControl(BufferControl):
         document = self.buffer.document
         whole, lines = document.text, document.lines
 
-        def marked(number: int) -> list[tuple[int, int]]:
-            return [match.span() for match in pattern.finditer(lines[number])]
+        # A line can have as many matches as it has characters, so they are gone through and not kept.
+        def last_marked(number: int, stop: int) -> int | None:
+            """Return where the last match begins which ends no further on in a line than a column."""
+            last = None
+            for match in pattern.finditer(lines[number], 0, stop):
+                last = match
+            return None if last is None else document.translate_row_col_to_index(number, last.start())
 
         row, column = document.translate_index_to_position(position)
         line_start = position - column
         if backward:
-            before = [start for start, end in marked(row) if end <= column]
-            if before:
-                return line_start + before[-1]
+            found = last_marked(row, column)
+            if found is not None:
+                return found
             # In a line before this one, or else the last one there is.
             for limit in (line_start, len(whole)):
                 offset = Document(whole, limit).find_backwards(text, ignore_case=self.search_state.ignore_case())
                 if offset is not None:
                     row = document.translate_index_to_position(limit + offset)[0]
-                    return document.translate_row_col_to_index(row, marked(row)[-1][0])
+                    return last_marked(row, len(lines[row]))
             return None
-        after = [start for start, _ in marked(row) if start > column - at]
-        if after:
-            return line_start + after[0]
-        # In a line after this one, or else the first one there is.
-        match = pattern.search(whole, line_start + len(lines[row])) or pattern.search(whole)
-        if match is None:
-            return None
-        row = document.translate_index_to_position(match.start())[0]
-        return document.translate_row_col_to_index(row, marked(row)[0][0])
+        for match in pattern.finditer(lines[row]):
+            if match.start() > column - at:
+                return line_start + match.start()
+        # In a line after this one, or else the first one there is. It is the first one in its line either way.
+        first = pattern.search(whole, line_start + len(lines[row])) or pattern.search(whole)
+        return None if first is None else first.start()
 
     def mouse_handler(self, mouse_event: MouseEvent) -> "NotImplementedOrNone":
         """Handle a click, which a window reports by the character it was on of the line it was given."""
@@ -748,7 +783,7 @@ class Pager:
         )
         # A TextArea makes its own control, which takes a wrapped line for as tall as prompt-toolkit does
         # and gives a window the whole of a chopped one.
-        self._control = _PagerControl(self.text.buffer, _StyledText(styled), self.search.control, chop=chop)
+        self._control = _PagerControl(self.text.buffer, _StyledText(styled), self.search.control, self.text.window, chop=chop)
         self.text.control = self.text.window.content = self._control
         self.text.window.always_hide_cursor = to_filter(True)
         # The frame after which a key which scrolls last set the window's offsets, and where it put the cursor.
@@ -1110,9 +1145,15 @@ class Pager:
             """Return the last row of a line which scrolling can stop at.
 
             A line taller than the window is the only one shown, down to the row which puts its end
-            at the bottom of the window.
+            at the bottom of the window. A line which fills its last row has one more for the space
+            which ends it. In a window of one row there would be nothing to see with that one shown,
+            and a window shows no row for a cursor which is after the end of a line.
             """
-            return height(number) - (info.window_height if is_tall(number) else 1)
+            if not is_tall(number):
+                return height(number) - 1
+            last = height(number) - info.window_height
+            starts = self._control.row_starts(number, info.window_width)
+            return last - 1 if starts[last] == len(document.lines[number]) else last
 
         shown = self._window_shows_cursor(buffer, info)
         self._leave(buffer)

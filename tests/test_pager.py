@@ -1860,6 +1860,48 @@ def test_pager_takes_little_memory_to_show_a_screen_of_long_lines(chop, line) ->
     assert max(opened, searched) < 8_000_000, (opened, searched)
 
 
+@contextmanager
+def allocating_less_than(size: int):
+    """Check how much memory was in use at once, besides what was before."""
+    tracemalloc.start()
+    try:
+        yield
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < size, peak
+
+
+@pytest.mark.parametrize("above", [0, 3000], ids=["its start", "its middle"])
+def test_pager_marks_only_the_rows_it_shows_of_a_long_wrapped_line(above) -> None:
+    """Every match of a line was marked for every frame, though nearly all were on rows above or under the window."""
+    pager = Pager("x" * 500_000 + "\nxx", chop=False)
+    control, window = pager._control, pager.text.window
+    control.search_state.text = "x"
+    with drawing(pager):
+        # The second line is measured and found to have matches as any other, and is under the window.
+        control.create_content(80, 22).get_line(1)
+        window.vertical_scroll_2 = above
+        with allocating_less_than(2_000_000):
+            fragments = control.create_content(80, 22).get_line(0)
+    # What is above the window is there to be counted as rows, and is drawn nowhere.
+    before = "".join(text for style, text in fragments if not style)
+    assert before == "x" * 80 * above
+    assert [text for style, text in fragments if style] == ["x"] * 80 * 22
+
+
+@pytest.mark.parametrize(
+    ("position", "backward", "found"),
+    [(250_000, False, 250_001), (250_000, True, 249_999), (500_001, True, 499_999), (500_002, False, 0), (0, True, 500_002)],
+    ids=["after", "before", "in the line before", "around to the first", "around to the last"],
+)
+def test_pager_keeps_no_match_but_the_one_it_looks_for(position, backward, found) -> None:
+    """A list of all the matches in a line of 500,000 of them took 70 megabytes to pick one from."""
+    pager = Pager("x" * 500_000 + "\nyx", chop=True)
+    with drawing(pager), allocating_less_than(4_000_000):
+        assert pager._control.find("x", position, backward=backward) == found
+
+
 def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for() -> None:
     """The lines a reader has been past are kept for the next frame, and were counted whatever their length."""
     line = "\x1b[31ma\x1b[0mb" * 2000
@@ -2074,6 +2116,78 @@ def test_pager_search_abort_keys(toolbar_app, key) -> None:
         keys.press(key, row=1)
         # Focus is back on the pager, so ordinary navigation works again.
         keys.press("j", row=2)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_shows_all_the_rows_a_match_in_a_tall_line_is_on(toolbar_app) -> None:
+    """A window scrolls a line taller than it is no further than shows the cursor, which is where a match begins."""
+    app, pipe, _ = toolbar_app
+    size = app.main_session.output.get_size()
+    # It begins at the end of a row, and the rest of it is on the next one.
+    line = "x" * (50 * size.columns - 1) + "needle" + "x" * 40 * size.columns
+    long = "y" * 30 * size.columns
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+
+        def shows_needle() -> bool:
+            return "needle" in "".join(keys.shown())
+
+        # Down to it, it ends on the last row of the window. It is shown while it is typed, and once it is accepted.
+        under = 50 - height + 1
+        keys.press("/needle", top=(0, under))
+        assert shows_needle()
+        keys.press("\n", row=0, top=(0, under))
+        assert shows_needle()
+        # A match which is shown already moves nothing.
+        keys.press("jj", top=(0, under + 2))
+        keys.press("n", top=(0, under + 2))
+        assert shows_needle()
+        # Up to it, it begins on the first one.
+        keys.press(" ", top=(0, under + 2 + height - 1))
+        keys.press("N", row=0, top=(0, 49))
+        assert shows_needle()
+        # It is shown from another line as well.
+        keys.press("G", row=2)
+        keys.press("?needle\n", row=0)
+        assert shows_needle()
+        # One with more rows than the window is shown from its start.
+        keys.press("g", row=0, top=0)
+        keys.press(f"/{long}\n", row=2, top=(2, 1))
+        # It stays there for every frame after that one.
+        drawn = len(keys.states)
+        for _ in range(3):
+            keys.press("z", row=2)
+        assert {top for *_, top in keys.states[drawn:]} == {(2, 1)}
+
+    drive_pager(app, pipe, f"{line}\nrow\n{'x' * size.columns}{long}", chop=False, script=script)
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_pager_scrolls_past_a_line_as_wide_as_a_window_of_a_few_rows(toolbar_app, rows) -> None:
+    """Such a line has a row with nothing on it but the space which ends it, a place for the cursor.
+
+    In a window of one row that row was one to scroll to, and a window shows no cursor there, so it went back.
+    """
+    app, pipe, _ = toolbar_app
+    app.main_session.output.size = Size(rows=rows + 2, columns=20)
+    lines = ["x" * 20, "second", "y" * 40, "", "fifth", "sixth"]
+
+    def script(keys) -> None:
+        assert keys.pager.text.window.render_info.window_height == rows
+        seen = [keys.shown()[0]]
+        for _ in range(12):
+            keys.press("j", column=None)
+            if keys.shown()[0] != seen[-1]:
+                seen.append(keys.shown()[0])
+        assert keys.shown()[-1] == "sixth"
+        if rows == 1:
+            # Every row with text on it, once. Both rows of the third line look the same.
+            assert seen == ["x" * 20, "second", "y" * 20, "", "fifth", "sixth"]
+            for expected in ("fifth", "", "y" * 20, "y" * 20, "second", "x" * 20, "x" * 20):
+                keys.press("k")
+                assert keys.shown() == [expected]
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
