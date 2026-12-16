@@ -1211,7 +1211,14 @@ def test_pipeline_continued_in_the_background_leaves_the_terminal_to_the_shell(t
         drain.touch()
         wait_until(received.exists)
         wait_until(lambda: received.read_text() == "1000000")
-        # Back at its prompt in the background, cmd2 stops to read the terminal until fg.
+        # Done with the command, cmd2 stops as it sets the terminal's modes from the background, until fg. Wait for the shell
+        # to know. Its fg continues only a job it finds stopped, so one that stops while fg gives it the terminal stays so.
+        start = len(transcript)
+        deadline = time.monotonic() + 10
+        while "Stopped" not in transcript[start:] and time.monotonic() < deadline:
+            os.write(master, b"jobs\n")
+            pause(0.1)
+        assert "Stopped" in transcript[start:], describe_processes(process.pid, master)
         start = len(transcript)
         os.write(master, b"fg\n")
         wait_until(lambda: "TEST>" in transcript[start:])
