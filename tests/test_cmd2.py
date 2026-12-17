@@ -1696,17 +1696,24 @@ def test_edit_blank(base_app, monkeypatch) -> None:
     m.assert_called_once()
 
 
+@pytest.fixture(scope="module")
+def recording_editor_program(tmp_path_factory):
+    """Return a program that records its argument. The tests share it, since macOS checks a new program as it first runs."""
+    editor = tmp_path_factory.mktemp("editor") / "fake editor"
+    editor.write_text('#!/bin/sh\nprintf \'%s\' "$1" > "$RECEIVED"\n')
+    editor.chmod(0o755)
+    return editor
+
+
 @pytest.fixture
-def recording_editor(base_app, tmp_path, monkeypatch):
+def recording_editor(base_app, recording_editor_program, tmp_path, monkeypatch):
     """Make the editor a real program that records the file name it is given, and run from an empty directory."""
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     monkeypatch.chdir(work_dir)
     received = tmp_path / "received.txt"
-    editor = tmp_path / "fake editor"
-    editor.write_text(f"#!/bin/sh\nprintf '%s' \"$1\" > '{received}'\n")
-    editor.chmod(0o755)
-    base_app.editor = str(editor)
+    monkeypatch.setenv("RECEIVED", str(received))
+    base_app.editor = str(recording_editor_program)
     return received, work_dir
 
 

@@ -1127,12 +1127,17 @@ def test_history_index_zero_has_clean_error(debug_history_app, debug, selector) 
     assert debug_history_app.last_result is False
 
 
-@pytest.mark.parametrize("selector", ["1", "1:"])
-@pytest.mark.parametrize("debug", [False, True])
+# One selector is enough with debug on: that only adds the traceback, which takes longer to print than all the rest.
+@pytest.mark.parametrize(("selector", "debug"), [("1", False), ("1:", False), ("1", True)])
 def test_history_does_not_hide_unexpected_index_errors(base_app, hist, monkeypatch, selector, debug) -> None:
+    def fail(*_args: object) -> None:
+        raise IndexError("unexpected lookup failure")
+
     base_app.history = hist
     base_app.debug = debug
-    monkeypatch.setattr(type(hist), "__getitem__", mock.Mock(side_effect=IndexError("unexpected lookup failure")))
+    # Rich highlights the whole source file of each frame it shows the source of. Leave it to name cmd2's frames without it.
+    base_app.traceback_kwargs["suppress"] = [cmd2]
+    monkeypatch.setattr(type(hist), "__getitem__", fail)
 
     with pytest.raises(IndexError, match="unexpected lookup failure"):
         base_app.onecmd(f"history {selector}")
