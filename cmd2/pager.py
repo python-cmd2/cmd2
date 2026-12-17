@@ -108,6 +108,9 @@ _NARROW = " -~\xa0-\xac\xae-\u02ff\u0370-\u0377\u0391-\u03a1\u03a3-\u0482\u048a-
 _WIDE = "\u3001-\u3029\u3041-\u3096\u30a0-\u30ff\u4e00-\u9fff\uac00-\ud7a3\uff01-\uff60"
 _EVEN_RE = re.compile(f"[{_NARROW}{_WIDE}]*")
 _WIDE_RE = re.compile(f"[{_WIDE}]+")
+# A character and the one after it which asks for it to be drawn as an emoji. Some terminals then draw one which takes
+# a column on two, and others do not, as prompt-toolkit does not.
+_AS_EMOJI_RE = re.compile(".\ufe0f")
 # The same for the ones which do something to a terminal, but for the ones which lay out lines and the one which
 # begins the sequences which set a style.
 _WRITTEN_AS = {
@@ -451,7 +454,8 @@ def _row_starts(text: str, width: int) -> Sequence[int]:
     if text.isascii() and text.isprintable():
         # Every character takes a column.
         return range(0, max(1, len(text)), width)
-    starts = [0]
+    # A list takes several times as much memory, and a long line has a great many rows.
+    starts = array("Q", [0])
     used = 0
     for column, char in enumerate(text):
         size = _char_width(char)
@@ -462,8 +466,17 @@ def _row_starts(text: str, width: int) -> Sequence[int]:
     return starts
 
 
+def _widest_emoji(match: re.Match[str]) -> str:
+    """Return a character as wide as any terminal draws one which is asked for as an emoji."""
+    char = match.group()[0]
+    return "\u3000" if _char_width(char) == 1 else char
+
+
 def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
     """Check rendered line heights, including wrapping and wide Unicode characters.
+
+    What fits is written to the terminal, which can draw an emoji made of several characters on more columns
+    than they take one by one, or on fewer. It is measured by the most that any terminal draws it on.
 
     Measuring the text itself keeps output that needs no scrolling from paying for a
     Pager's widgets and key bindings, which would only be built to be thrown away.
@@ -472,6 +485,8 @@ def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
     if plain.count("\n") >= rows:
         # Every line takes a row at least, so no line needs to be measured.
         return False
+    if "\ufe0f" in plain:
+        plain = _AS_EMOJI_RE.sub(_widest_emoji, plain)
     lines = plain.split("\n")
     if chop:
         # Even one wide line needs a pager so its hidden columns remain
@@ -836,17 +851,30 @@ class _PagerControl(BufferControl):
         self._first_character = 0
         # How many columns the window had when it was last drawn.
         self._width = 0
-        self.row_starts = lru_cache(maxsize=_MEASURED_LINES)(self._measure)
+        # The rows of lines, for the one width they were last asked about for.
+        self._measured_width = 0
+        self._measured = lru_cache(maxsize=_MEASURED_LINES)(self._measure)
         self.cut = lru_cache(maxsize=_MEASURED_LINES)(self._cut)
         self.columns = lru_cache(maxsize=_MEASURED_LINES)(self._measure_columns)
         self.matches = lru_cache(maxsize=_SEARCHED_LINES)(self._search_line)
         # The match for what is typed is looked for again for every frame, and can be a long way off.
         self.find = lru_cache(maxsize=1)(self._find)
 
-    def _measure(self, number: int, width: int) -> Sequence[int]:
-        """Return the column each row of a line starts at in a window of a width."""
+    def row_starts(self, number: int, width: int) -> Sequence[int]:
+        """Return the column each row of a line starts at in a window of a width.
+
+        A window which is resized by dragging it has many widths, one after another, and does not need the rows
+        for any but the last.
+        """
+        if width != self._measured_width:
+            self._measured.cache_clear()
+            self._measured_width = width
+        return self._measured(number)
+
+    def _measure(self, number: int) -> Sequence[int]:
+        """Return the column each row of a line starts at, for the width they were last asked about for."""
         # The space is the one prompt-toolkit ends each line of a buffer with, as a place for the cursor after it.
-        return _row_starts(self.buffer.document.lines[number] + " ", width)
+        return _row_starts(self.buffer.document.lines[number] + " ", self._measured_width)
 
     def _measure_columns(self, number: int) -> _Columns:
         """Return where the characters of a line are by the columns they are drawn on."""
@@ -1336,8 +1364,10 @@ class Pager:
         # While a search is typed, prompt-toolkit goes to the next match with these keys, or to the one before.
         # That moves the cursor and says which way the search goes, and neither is undone by giving the search up.
         # Ctrl-L clears the screen, for which prompt-toolkit first goes back to the one which is to be as it was once
-        # the pager is closed. Ctrl-O submits what is typed as a prompt's line.
-        for key in ("up", "down", "c-r", "c-s", "c-l", "c-o"):
+        # the pager is closed. Ctrl-O submits what is typed as a prompt's line. Ctrl-Q inserts the key after it as a
+        # character, whatever the key is for. The application goes on waiting for that key once the search is left,
+        # and would take the pager's next one for it, or the next prompt's.
+        for key in ("up", "down", "c-r", "c-s", "c-l", "c-o", "c-q"):
             bindings.add(key, filter=is_searching)(ignore)
 
     def _start_search(self, direction: SearchDirection) -> None:

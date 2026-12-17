@@ -132,6 +132,11 @@ These come from the pager itself, or from `prompt-toolkit`, which it is built on
   jumped to has to be read once. With a screen full of lines of 500,000 characters each, that takes
   about a tenth of a second for most text, and up to 0.7 seconds in the worst case measured.
   Scrolling from there is fast.
+- **Emoji made of several characters can be misplaced.** Examples are a red heart (❤️), a flag, and
+  an emoji with a skin tone or for a family. Terminals differ in how many columns they draw one on,
+  and `prompt-toolkit` adds up the columns of its characters. Where the two disagree, the rest of
+  the row is shifted, and scrolling can leave stray characters in it. Such an emoji can also be cut
+  in two at the right edge. An emoji which is a single character, such as 😀, is not affected.
 
 These are faults of particular terminals, which the pager cannot avoid:
 

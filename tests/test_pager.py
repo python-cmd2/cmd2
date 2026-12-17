@@ -455,6 +455,30 @@ def test_output_fits_counts_the_rows_wide_characters_wrap_onto() -> None:
     assert output_fits("x" + "\u754c" * 2 + "\n", 5, 1, chop=False)
 
 
+@pytest.mark.parametrize("chop", [False, True])
+@pytest.mark.parametrize("emoji", ["\u2764\ufe0f", "1\ufe0f\u20e3"], ids=["heart", "keycap"])
+def test_output_fits_leaves_room_for_an_emoji_which_a_terminal_can_draw_wider(chop, emoji) -> None:
+    """Some terminals draw a character on two columns if the one which asks for an emoji follows it, others on one.
+
+    What fits is wrapped by the terminal and not by a pager, so it has to fit in either.
+    """
+    text = "x" * 78 + emoji + "z\n"
+    assert pager_module._width(text.rstrip("\n")) == 80
+    assert not output_fits(text, 80, 1, chop=chop)
+    assert output_fits(text, 81, 1, chop=chop)
+    # One which takes two columns by itself takes no more for being asked for.
+    assert output_fits("x" * 78 + "\u231a\ufe0f\n", 80, 1, chop=chop)
+
+
+def test_output_fits_counts_the_rows_emoji_can_wrap_onto() -> None:
+    """Nor does a row end in the middle of an emoji which a terminal draws on two columns."""
+    text = "\u2764\ufe0f" * 4 + "\n"
+    assert not output_fits(text, 5, 1, chop=False)
+    assert output_fits(text, 5, 2, chop=False)
+    assert not output_fits(text, 3, 3, chop=False)
+    assert output_fits(text, 3, 4, chop=False)
+
+
 @pytest.mark.parametrize(
     ("text", "width", "starts"),
     [
@@ -2184,6 +2208,25 @@ def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for() 
     assert get_line(199) is get_line(199)
 
 
+def test_pager_keeps_the_rows_of_wrapped_lines_for_no_width_but_the_last() -> None:
+    """A window which is resized by dragging it has many widths, and the rows for each were kept until the pager closed."""
+    pager = Pager("\u754c" * 500_000, chop=False)
+    control = pager._control
+    tracemalloc.start()
+    try:
+        for width in range(80, 19, -1):
+            rows = control.row_starts(0, width)
+        kept = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    # The space which ends the line is on a row of its own.
+    assert len(rows) == 50_001
+    # The text takes one megabyte. The rows for every width took 55, and for the last one alone nearly two.
+    assert kept < 600_000, kept
+    # They are still there for the next frame.
+    assert control.row_starts(0, 20) is rows
+
+
 def test_pager_styles_the_part_of_a_chopped_line_it_shows_as_it_would_the_whole_line() -> None:
     """Only the part in the window is parsed and marked, and the styles and matches before it can reach into it."""
     sequences = ["\x1b[31m", "\x1b[1m", "\x1b[4;32m", "\x1b[22m", "\x1b[0m", "\x1b[m"]
@@ -2820,6 +2863,40 @@ def test_pager_search_ignores_keys_which_are_not_about_what_is_typed(toolbar_app
             keys.press("50\n", row=50)
             left.assert_not_called()
             erased.assert_not_called()
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize("key", ["\x1b", "\x03", "\x07"], ids=["escape", "ctrl-c", "ctrl-g"])
+@pytest.mark.parametrize("editing_mode", [EditingMode.EMACS, EditingMode.VI], ids=["emacs", "vi"])
+def test_pager_search_does_not_wait_for_a_key_to_insert_as_it_is(toolbar_app, editing_mode, key) -> None:
+    """prompt-toolkit inserts the key after Ctrl-Q as a character, and goes on waiting for one when the search is left.
+
+    The pager then took each of its keys but Escape for one to insert, and the next prompt did with its first key.
+    """
+    app, pipe, _ = toolbar_app
+    ui = app.main_session.app
+    ui.editing_mode = editing_mode
+    lines = [f"row {index:03d}" for index in range(100)]
+
+    def script(keys) -> None:
+        try:
+            search_and_leave(keys)
+        finally:
+            # A pager which still waited for a key to insert would not be closed by the one which closes it.
+            waiting, ui.quoted_insert = ui.quoted_insert, False
+        assert not waiting
+
+    def search_and_leave(keys) -> None:
+        for quote in ("\x11", "\x16"):  # Ctrl-Q, and Ctrl-V, which does the same at a prompt in Vi mode.
+            keys.press("/row 05", row=0)
+            keys.press(quote, row=0)
+            assert not ui.quoted_insert, repr(quote)
+            assert keys.pager.search.control.buffer.text == "row 05", repr(quote)
+            keys.press(key, row=0, top=0)
+            assert ui.layout.current_buffer is keys.pager.text.buffer, repr(quote)
+        # The pager takes its own keys.
+        keys.press("j", row=1)
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
