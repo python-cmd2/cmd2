@@ -18,7 +18,9 @@ from prompt_toolkit.input.typeahead import get_typeahead
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.output.vt100 import Vt100_Output
+from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.shortcuts import PromptSession
+from prompt_toolkit.styles import Style
 from rich.table import Table
 
 import cmd2.cmd2
@@ -1983,13 +1985,10 @@ def test_external_pager_suspends_shared_application(toolbar_app, monkeypatch) ->
         assert app._command_toolbar.is_active
 
 
-def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> None:
-    """iTerm2 keeps a screen which is erased from its top-left corner, and so each page so erased.
-
-    A renderer erases its screen that way when it is reset, which it is when the pager closes
-    and each time the terminal is resized.
-    """
+def written_by_resized_pager(monkeypatch) -> tuple[str, str, Vt100_Output]:
+    """Return what a pager 24 rows high writes to its own screen, before and after one resize, and the output it writes to."""
     stream = Terminal()
+    before_resize: list[str] = []
     entered, resized = threading.Event(), threading.Event()
     with create_pipe_input() as pipe:
         terminal = Vt100_Output(stream, lambda: Size(rows=24, columns=80), enable_cpr=False)
@@ -2003,6 +2002,7 @@ def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> N
             ui = app.main_session.app
 
             def resize() -> None:
+                before_resize.append(stream.getvalue())
                 ui._on_resize()
                 resized.set()
 
@@ -2022,12 +2022,75 @@ def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> N
                     interaction.result(timeout=2)
 
     written = stream.getvalue()
-    paged = written[written.index("\x1b[?1049h") : written.rindex("\x1b[?1049l")]
+    begin, resize_at = written.index("\x1b[?1049h"), len(before_resize[0])
+    return written[begin:resize_at], written[resize_at : written.rindex("\x1b[?1049l")], terminal
+
+
+def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> None:
+    """iTerm2 keeps a screen which is erased from its top-left corner, and so each page so erased.
+
+    A renderer erases its screen that way when it is reset, which it is when the pager closes
+    and each time the terminal is resized.
+    """
+    before, after, terminal = written_by_resized_pager(monkeypatch)
+    paged = before + after
     # Once for the pager's first frame, once for the resize, once for the frame after it, once to close.
     assert paged.count("\x1b[J") >= 4
     assert paged.count("\x1b[J") == paged.count(command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN)
     # The terminal's own way of erasing is back once the pager has closed.
     assert "erase_down" not in vars(terminal)
+
+
+def test_builtin_pager_scrolls_nothing_off_a_terminal_which_became_shorter(monkeypatch) -> None:
+    """iTerm2 keeps what scrolls off the top of the alternate screen, and so the top of a page drawn as it shrinks.
+
+    The size is read before a frame is drawn, so while a window is dragged smaller a frame can have more
+    rows than the terminal has by then.
+    """
+    import pyte
+
+    before, after, terminal = written_by_resized_pager(monkeypatch)
+    screen = pyte.HistoryScreen(80, 15)
+    pyte.Stream(screen).feed(before + after)
+    assert list(screen.history.top) == []
+    # The terminal's own way of writing is back once the pager has closed.
+    assert "write" not in vars(terminal)
+
+
+def test_builtin_pager_begins_at_the_top_of_a_terminal_which_put_rows_there(monkeypatch) -> None:
+    """xterm brings rows back from its scrollback when it becomes taller, which moves the page and the cursor down."""
+    import pyte
+
+    before, after, _ = written_by_resized_pager(monkeypatch)
+    # What the pager writes as it closes erases the page.
+    page = after[: after.rindex(command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN)]
+    screen = pyte.Screen(80, 27)
+    stream = pyte.Stream(screen)
+    stream.feed(before)
+    top, column = screen.cursor.y, screen.cursor.x
+    stream.feed(f"\x1b[H\x1b[3L\x1b[{top + 4};{column + 1}H{page}")
+    assert [row.rstrip() for row in screen.display[:22]] == [f"row {number:03d}" for number in range(22)]
+    assert "STATUS" in screen.display[23]
+    assert [row.strip() for row in screen.display[24:]] == [""] * 3
+
+
+def test_lent_terminal_is_erased_and_written_to_where_the_cursor_is() -> None:
+    """What a suspended pager's renderer does goes to the shell's screen, whose rows above the cursor are not the pager's."""
+    import pyte
+
+    stream = Terminal()
+    output = Vt100_Output(stream, lambda: Size(rows=5, columns=20), enable_cpr=False)
+    renderer = Renderer(Style([]), output, full_screen=True)
+    with (
+        command_toolbar.erasing_from_the_second_column(renderer),
+        command_toolbar.moving_down_without_line_breaks(renderer),
+    ):
+        output.write("\r\n")
+        # As a renderer does when the terminal is resized.
+        renderer.erase(leave_alternate_screen=False)
+    screen = pyte.Screen(20, 5)
+    pyte.Stream(screen).feed("one\r\ntwo\r\nthree\r\nfour\r\nfive" + stream.getvalue())
+    assert [row.rstrip() for row in screen.display] == ["two", "three", "four", "five", ""]
 
 
 @pytest.mark.parametrize("row", [0, 1, 11, 23])

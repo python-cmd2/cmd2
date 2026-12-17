@@ -28,6 +28,7 @@ from prompt_toolkit.layout.containers import ConditionalContainer
 from prompt_toolkit.output import Output
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import StdoutProxy
+from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 
 from .pager import Pager, output_fits, text_columns, writable
@@ -86,8 +87,13 @@ def suspend_toolbar(func: _F) -> _F:
     return cast(_F, wrapped)
 
 
+def _on_own_screen(renderer: Renderer) -> bool:
+    """Return whether a renderer has the terminal's alternate screen, which it gives up while it lends the terminal."""
+    return bool(getattr(renderer, "_in_alternate_screen", False))
+
+
 @contextlib.contextmanager
-def erasing_from_the_second_column(output: Any) -> Generator[None]:
+def erasing_from_the_second_column(renderer: Renderer) -> Generator[None]:
     """Have a terminal erase its screen without iTerm2 keeping what was on it.
 
     iTerm2 saves a screen which is erased from its top-left corner to its scrollback, as a
@@ -97,19 +103,64 @@ def erasing_from_the_second_column(output: Any) -> Generator[None]:
     scrollback of the screen the pager was started from.
 
     The renderer always erases from the first column of a row, which is what lets the same
-    cells be erased starting from the second. Only an output which writes escape sequences
-    itself is changed, and it is put back afterwards.
+    cells be erased starting from the second. It goes up to the first row by as many rows as it
+    put the cursor below it. That is too few in xterm, which moves everything down to bring rows
+    back from its scrollback when it becomes taller. So on a screen of its own it is sent to the
+    corner, where it means to be.
 
-    :param output: the output the pager is drawn on
+    Only an output which writes escape sequences itself is changed, and it is put back afterwards.
+
+    :param renderer: what draws the pager
     """
+    output = renderer.output
     if not isinstance(output, Vt100_Output):
         yield
         return
-    vars(output)["erase_down"] = functools.partial(output.write_raw, ERASE_DOWN_FROM_FIRST_COLUMN)
+
+    def erase_down() -> None:
+        corner = "\x1b[H" if _on_own_screen(renderer) else ""
+        output.write_raw(corner + ERASE_DOWN_FROM_FIRST_COLUMN)
+
+    vars(output)["erase_down"] = erase_down
     try:
         yield
     finally:
         vars(output).pop("erase_down", None)
+
+
+@contextlib.contextmanager
+def moving_down_without_line_breaks(renderer: Renderer) -> Generator[None]:
+    """Have a renderer move down a screen of its own without ever scrolling it.
+
+    A renderer moves down by writing line breaks, which scroll the screen if it is on the last
+    row. A full-screen one only does that if the terminal has become shorter since the frame was
+    begun, as it does over and over while a window is dragged smaller. iTerm2 then saves what
+    scrolls off the top to its scrollback, so each such frame would leave the top of a page
+    there. Moving the cursor down stops at the last row, and the frame drawn for the new size
+    replaces this one.
+
+    Only an output which writes escape sequences itself is changed, and it is put back afterwards.
+
+    :param renderer: what draws the pager
+    """
+    output = renderer.output
+    if not isinstance(output, Vt100_Output):
+        yield
+        return
+    write = output.write
+
+    def write_or_move_down(data: str) -> None:
+        rows = data.count("\r\n")
+        if rows and len(data) == 2 * rows and _on_own_screen(renderer):
+            output.write_raw(f"\r\x1b[{rows}B")
+        else:
+            write(data)
+
+    vars(output)["write"] = write_or_move_down
+    try:
+        yield
+    finally:
+        vars(output).pop("write", None)
 
 
 def is_legacy_console(output: Output) -> bool:
@@ -718,14 +769,15 @@ class CommandToolbar:
         layout = Layout(HSplit([pager.container, self.toolbar]), focused_element=pager.text)
         previous = (self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen)
         entered = False
-        # Open for as long as the pager has a screen of its own to erase.
+        # Open for as long as the pager has a screen of its own to draw on and erase.
         own_screen = contextlib.ExitStack()
 
         def enter() -> None:
             nonlocal entered
             entered = True
             self.app.renderer.erase()
-            own_screen.enter_context(erasing_from_the_second_column(self.app.output))
+            own_screen.enter_context(erasing_from_the_second_column(self.app.renderer))
+            own_screen.enter_context(moving_down_without_line_breaks(self.app.renderer))
             self.app.layout = layout
             self.app.key_bindings = pager.bindings
             self.app.editing_mode = EditingMode.EMACS
