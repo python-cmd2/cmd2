@@ -319,6 +319,15 @@ class RecordingOutput(DummyOutput):
 
 
 @pytest.fixture
+def short_pipe_start_wait(monkeypatch) -> None:
+    """Wait less than the 0.2 seconds cmd2 does to see whether the process output is piped to ends as soon as it starts."""
+    wait = subprocess.Popen.wait
+    monkeypatch.setattr(
+        subprocess.Popen, "wait", lambda proc, timeout=None: wait(proc, None if timeout is None else min(timeout, 0.02))
+    )
+
+
+@pytest.fixture
 def toolbar_app():
     app = cmd2.Cmd(allow_cli_args=False)
     output = Terminal()
@@ -337,5 +346,5 @@ def toolbar_app():
             )
             # How long an Escape is held to see whether it begins another key, which is half a second otherwise. All of
             # a key is written to the pipe at once here.
-            app.main_session.app.ttimeoutlen = 0.05
+            app.main_session.app.ttimeoutlen = 0.01
             yield app, pipe, output

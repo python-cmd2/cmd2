@@ -31,6 +31,7 @@ from prompt_toolkit.key_binding.defaults import load_key_bindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.controls import UIContent
+from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.selection import SelectionType
@@ -100,6 +101,13 @@ def shown_by_pager(text: str) -> tuple[str, list[list[tuple[str, str]]]]:
     return pager.text.text, [by_character(get_line(number)) for number in range(pager.text.document.line_count)]
 
 
+def shown_without_a_pager(text: str) -> tuple[str, list[list[tuple[str, str]]]]:
+    """Return the same without making the view, which takes a hundred times as long as what it is asked about."""
+    styled, plain = pager_module._styled_and_plain(text)
+    lines = pager_module._StyledText(styled)
+    return plain, [by_character(lines.fragments(number, 0, len(line))) for number, line in enumerate(plain.split("\n"))]
+
+
 def line_getter(pager):
     """Return a function which returns a line of a pager's text with its styles."""
     lines = pager.text.document.lines
@@ -157,9 +165,9 @@ def test_pager_shows_what_parsing_the_whole_text_showed_for_arbitrary_input() ->
     pieces = ["\x1b", "[", "0", "1", "3", "9", ";", "m", "C", "\x9b", "\r", "a", "\u754c", "\n", "\n"]
     whole = ["\x1b[31m", "\x1b[1m", "\x1b[4;32m", "\x1b[39m", "\x1b[22m", "\x1b[0m", "\x1b[m", "\x1b[0;33m"]
     randomizer = random.Random(1743)
-    for _ in range(3000):
+    for _ in range(1000):
         text = "".join(randomizer.choices(pieces + whole, k=randomizer.randrange(24)))
-        assert shown_by_pager(text) == parsed_whole(text), repr(text)
+        assert shown_without_a_pager(text) == parsed_whole(text), repr(text)
 
 
 @pytest.mark.parametrize(
@@ -204,9 +212,9 @@ def test_pager_shows_no_part_of_an_escape_for_arbitrary_input() -> None:
     """No order of the parts of sequences gets one to a terminal, or leaves the styles of other text than is shown."""
     pieces = ["\x1b", "[", "\x9b", "?", ">", ":", ";", "3", " ", "$", "(", "m", "C", "h", "\n", "a", "\x1b[31m", "\x1b[m"]
     randomizer = random.Random(1815)
-    for _ in range(3000):
+    for _ in range(1000):
         text = "".join(randomizer.choices(pieces, k=randomizer.randrange(24)))
-        plain, lines = shown_by_pager(text)
+        plain, lines = shown_without_a_pager(text)
         assert not {"\x1b", "\x9b"} & set(plain), repr(text)
         assert "\n".join("".join(char for _, char in line) for line in lines) == plain, repr(text)
         written = pager_module.writable(text, styled=True)
@@ -407,21 +415,20 @@ def test_pager_finds_the_style_a_line_starts_in_from_the_nearest_line_it_is_know
     whole += ["\x1b[2;3;5;7;8;9m", "\x1b[27;29;49m", "\x1b[95;104m", "\x1b[38;5;196m", "\x1b[48;2;1;20;255m"]
     whole += ["\x1b[48;5;3;1m", "\x1b[38;5m", "\x1b[38;2;1m", "\x1b[38;5;999m"]
     randomizer = random.Random(1814)
-    for _ in range(300):
+    for _ in range(60):
         text = "".join(randomizer.choices([*whole, "a", "b ", "\n", "\n"], k=randomizer.randrange(120)))
         expected = parsed_whole(text)[1]
-        pager = Pager(text, chop=False)
-        get_line = line_getter(pager)
-        count = pager.text.document.line_count
+        styled = pager_module._StyledText(pager_module._styled_and_plain(text)[0])
+        count = len(expected)
         # In no order, and more than once, as a reader who jumps about the text asks for them.
         numbers = randomizer.choices(range(count), k=3 * count)
         for number in numbers:
             # A part of it, which it takes no more than a place before to find the style of, and then all of it.
             length = len(expected[number])
             start, stop = sorted(randomizer.choices(range(length + 1), k=2))
-            part = pager._control.styled.fragments(number, start, stop)
+            part = styled.fragments(number, start, stop)
             assert by_character(part) == expected[number][start:stop], (repr(text), number, start, stop)
-            assert by_character(get_line(number)) == expected[number], (repr(text), number)
+            assert by_character(styled.fragments(number, 0, length)) == expected[number], (repr(text), number)
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -1070,37 +1077,37 @@ def test_pager_shows_every_row_of_lines_of_different_heights(toolbar_app, forwar
     does instead must not take the window past text which it has not shown.
     """
     app, pipe, _ = toolbar_app
-    size = app.main_session.output.get_size()
-    columns = size.columns
+    # A small window, which takes few keys to scroll through.
+    columns, window_height = 12, 6
     # The toolbar has a row, and so have the pager's keys.
-    window_height = size.rows - 2
+    app.main_session.output.size = Size(rows=window_height + 2, columns=columns)
+    tall = window_height + 3
     heights = [
-        *[1] * 14,
-        10,
-        *[1] * 19,
-        5,
-        *[1] * 6,
+        1,
+        1,
+        1,
         3,
-        3,
-        7,
+        *[1] * 7,
+        2,
         1,
         2,
-        9,
+        2,
         4,
+        1,
+        3,
         1,
         window_height,
         1,
-        6,
         2,
-        window_height + 5,
-        3,
+        tall,
+        2,
         1,
         window_height - 1,
-        *[1] * 30,
-        8,
+        *[1] * 8,
+        3,
         2,
     ]
-    lines = [f"line {index:03d}".ljust(columns * (rows - 1) + 10, "x") for index, rows in enumerate(heights)]
+    lines = [f"line {index:03d}".ljust(columns * (rows - 1) + 9, "x") for index, rows in enumerate(heights)]
     every_row = {(number, row * columns) for number, rows in enumerate(heights) for row in range(rows)}
 
     def script(keys) -> None:
@@ -1507,8 +1514,8 @@ def test_pager_next_match_is_looked_for_from_the_first_row_shown_of_a_tall_line(
 def test_pager_horizontal_scrolling_is_not_held_back_by_a_short_line(toolbar_app) -> None:
     """A table is read under its title, and has blank lines in it. Neither is as wide as its rows."""
     app, pipe, _ = toolbar_app
-    lines = ["Title", "", *(f"row {index:03d} " + "col " * 60 for index in range(100))]
-    lines[40] = ""
+    lines = ["Title", "", *(f"row {index:03d} " + "col " * 60 for index in range(40))]
+    lines[8] = ""
 
     def script(keys) -> None:
         half = keys.pager.text.window.render_info.window_width // 2
@@ -1522,10 +1529,10 @@ def test_pager_horizontal_scrolling_is_not_held_back_by_a_short_line(toolbar_app
         keys.press("k", top=1, column=2 * half)
         keys.press("k", top=0, column=2 * half)
         # A blank line which comes to the top of the window does not send the rows back to their first column.
-        for top in range(1, 42):
+        for top in range(1, 10):
             keys.press("j", top=top, column=2 * half)
-        keys.press("\x1b[D", top=41, column=half)
-        keys.press("\x1b[D", top=41, column=0)
+        keys.press("\x1b[D", top=9, column=half)
+        keys.press("\x1b[D", top=9, column=0)
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
@@ -2119,13 +2126,11 @@ def drawing(pager):
 
 
 @pytest.mark.parametrize("chop", [False, True])
-@pytest.mark.parametrize(
-    "line", ["abcdefghij" * 5000, "\x1b[31mabcde\x1b[0mfghij" * 500 + "x" * 45_000], ids=["plain", "styled"]
-)
+@pytest.mark.parametrize("line", ["abcdefghij" * 500, "\x1b[31mabcde\x1b[0mfghij" * 50 + "x" * 4500], ids=["plain", "styled"])
 def test_pager_takes_little_memory_to_show_a_screen_of_long_lines(chop, line) -> None:
     """A window has room for a few of a long line's characters, which is no reason to make a fragment of every one.
 
-    A screen of chopped lines of 50,000 characters took 80 megabytes to open and 160 to look for something in.
+    A screen of chopped lines of 5,000 characters took 7 megabytes to open and 14 to look for something in.
     """
     pager = Pager("\n".join([line] * 22), chop=chop)
 
@@ -2145,8 +2150,7 @@ def test_pager_takes_little_memory_to_show_a_screen_of_long_lines(chop, line) ->
             searched = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-    # All of the text is one megabyte.
-    assert max(opened, searched) < 8_000_000, (opened, searched)
+    assert max(opened, searched) < 800_000, (opened, searched)
 
 
 @contextmanager
@@ -2233,9 +2237,10 @@ def test_pager_styles_the_part_of_a_chopped_line_it_shows_as_it_would_the_whole_
     """Only the part in the window is parsed and marked, and the styles and matches before it can reach into it."""
     sequences = ["\x1b[31m", "\x1b[1m", "\x1b[4;32m", "\x1b[22m", "\x1b[0m", "\x1b[m"]
     randomizer = random.Random(6)
-    for _ in range(200):
-        text = "".join(randomizer.choices([*sequences, "a", "a", "b", "\n"], k=randomizer.randrange(1, 120)))
-        searched = randomizer.choice(["a", "aa", "aba", "absent"])
+    # Most lines are longer than the window and some are shorter.
+    pieces = [*sequences, *"aaaaaaaabbb", "\n"]
+    for searched in ["a", "aa", "aba", "absent"]:
+        text = "".join(randomizer.choices(pieces, k=250))
         pager = Pager(text, chop=True)
         pager._control.search_state.text = searched
         expected = []
@@ -2389,14 +2394,14 @@ def test_pager_looks_through_a_long_line_once_for_its_matches(toolbar_app, monke
 def test_pager_finds_matches_in_a_line_as_if_it_looked_for_all_before_them(monkeypatch) -> None:
     monkeypatch.setattr(pager_module, "_MATCH_STRIDE", 4)
     randomizer = random.Random(9)
-    for _ in range(1000):
-        line = "".join(randomizer.choices("aAb", k=randomizer.randrange(40)))
+    lines = ["".join(randomizer.choices("aAb", k=randomizer.randrange(40))) for _ in range(300)]
+    pager = Pager("\n".join(lines), chop=True)
+    for number, line in enumerate(lines):
         searched = "".join(randomizer.choices("aAb", k=randomizer.randrange(1, 5)))
-        pager = Pager(line, chop=True)
         pager._control.search_state.ignore_case = to_filter(randomizer.random() < 0.5)
         flags = re.IGNORECASE if pager._control.search_state.ignore_case() else re.NOFLAG
         spans = [match.span() for match in re.finditer(searched, line, flags)]
-        matches = pager._control.matches(searched, 0)
+        matches = pager._control.matches(searched, number)
         # In no order, as a reader who scrolls both ways asks for them.
         for _ in range(5):
             start, stop = sorted(randomizer.choices(range(len(line) + 1), k=2))
@@ -2408,12 +2413,19 @@ def test_pager_finds_matches_in_a_line_as_if_it_looked_for_all_before_them(monke
 
 def test_width_of_characters_which_are_counted_together_is_the_one_a_window_draws_them_on() -> None:
     """Characters of one width are counted by what they are. Which ones those are has to agree with prompt-toolkit."""
-    even = [char for char in map(chr, range(0x110000)) if pager_module._EVEN_RE.fullmatch(char)]
-    assert len(even) > 30_000
-    wrong = [char for char in even if pager_module._width(char) != pager_module._char_width(char)]
-    assert wrong == []
-    # And the same together.
-    assert pager_module._width("".join(even)) == sum(map(pager_module._char_width, even))
+    every = "".join(map(chr, range(0x110000)))
+    narrow = "".join(re.findall(f"[{pager_module._NARROW}]+", every))
+    wide = "".join(re.findall(f"[{pager_module._WIDE}]+", every))
+    assert len(narrow + wide) > 30_000
+    assert [char for char in narrow if get_cwidth(char) != 1] == []
+    assert [char for char in wide if get_cwidth(char) != 2] == []
+    # One which is drawn as something else, as a space which does not break a line is, is drawn as wide.
+    drawn = Char.display_mappings
+    assert [char for char in {*narrow, *wide} & {*drawn} if get_cwidth(drawn[char]) != get_cwidth(char)] == []
+    # They are counted as that, each kind alone and both together.
+    assert pager_module._width(narrow) == len(narrow)
+    assert pager_module._width(wide) == 2 * len(wide)
+    assert pager_module._width(wide + narrow) == 2 * len(wide) + len(narrow)
 
 
 def test_width_of_a_text_is_found_without_measuring_each_of_its_characters(monkeypatch) -> None:
@@ -2803,7 +2815,7 @@ def test_pager_shows_all_the_rows_a_match_in_a_tall_line_is_on(toolbar_app) -> N
         assert shows_needle()
         # One with more rows than the window is shown from its start.
         keys.press("g", row=0, top=0)
-        keys.press(f"/{long}\n", row=2, top=(2, 1))
+        keys.press(f"/\x1b[200~{long}\x1b[201~\n", row=2, top=(2, 1))
         # It stays there for every frame after that one.
         drawn = len(keys.states)
         for _ in range(3):

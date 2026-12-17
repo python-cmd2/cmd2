@@ -100,6 +100,7 @@ def test_command_toolbar_redirection_survives_suspension(toolbar_app, tmp_path) 
     assert app.stdout is output
 
 
+@pytest.mark.usefixtures("short_pipe_start_wait")
 def test_command_toolbar_pipe_output(toolbar_app) -> None:
     app, _, output = toolbar_app
     with app._command_toolbar_context():
@@ -120,6 +121,7 @@ class FileTerminal:
         return getattr(self.file, name)
 
 
+@pytest.mark.usefixtures("short_pipe_start_wait")
 @pytest.mark.parametrize("builtin_pager", [False, True])
 def test_command_toolbar_pipe_process_inherits_terminal(toolbar_app, tmp_path, builtin_pager) -> None:
     app, _, _ = toolbar_app
@@ -440,6 +442,7 @@ def test_command_toolbar_tells_the_proxy_how_many_rows_it_takes(toolbar_app) -> 
         assert app._command_toolbar._proxy._toolbar_rows() == 2
 
 
+@pytest.mark.usefixtures("short_cursor_report_wait")
 @pytest.mark.parametrize(
     ("toolbar_text", "drawn_rows", "room"),
     [
@@ -611,6 +614,14 @@ class CprOutput(RecordingOutput):
         return True
 
 
+@pytest.fixture
+def short_cursor_report_wait(monkeypatch) -> None:
+    """Wait less than the second prompt-toolkit does for a terminal which never reports where its cursor is."""
+    wait = Renderer.wait_for_cpr_responses
+    monkeypatch.setattr(Renderer, "wait_for_cpr_responses", lambda renderer: wait(renderer, timeout=0.05))
+
+
+@pytest.mark.usefixtures("short_cursor_report_wait")
 def test_command_toolbar_flushes_writes_waiting_on_cursor_reports() -> None:
     app = Cmd(allow_cli_args=False)
     output = Terminal()
@@ -631,6 +642,7 @@ def test_command_toolbar_flushes_writes_waiting_on_cursor_reports() -> None:
     assert "last words\n" in output.getvalue()
 
 
+@pytest.mark.usefixtures("short_cursor_report_wait")
 def test_command_toolbar_remembers_the_rows_its_toolbar_took_before_it_is_drawn_again() -> None:
     """A command's first output can arrive before the toolbar has been drawn for that command.
 
@@ -874,7 +886,7 @@ def test_command_toolbar_ui_call_propagates_failures(toolbar_app) -> None:
             toolbar._call_in_ui(lambda: fail(TimeoutError("slow ui call")))
 
         # A callback that outlives the poll interval keeps waiting instead of giving up.
-        assert toolbar._call_in_ui(lambda: time.sleep(0.2) or "finished") == "finished"
+        assert toolbar._call_in_ui(lambda: time.sleep(0.11) or "finished") == "finished"
 
 
 def test_command_toolbar_ui_call_returns_a_result_that_lands_during_the_poll(toolbar_app, monkeypatch) -> None:
@@ -1844,7 +1856,7 @@ def test_builtin_pager_says_whether_the_text_was_shown(toolbar_app) -> None:
         assert app._command_toolbar.page("line\n" * 100, chop=False) is True
 
 
-def test_builtin_pager_text_is_let_go_of_when_it_closes(toolbar_app) -> None:
+def test_builtin_pager_text_is_let_go_of_when_it_closes(request, toolbar_app) -> None:
     """A pager's text takes as much memory as the output, and is not kept after the pager closes.
 
     prompt-toolkit keeps the key bindings it merged for each of the last windows to have had the
@@ -1863,6 +1875,9 @@ def test_builtin_pager_text_is_let_go_of_when_it_closes(toolbar_app) -> None:
             send_keys(app, pipe, "q")
 
     app.main_session.app.after_render += close
+    # What was there before is not gone through for what can be let go of, which takes long after many other tests.
+    request.addfinalizer(gc.unfreeze)
+    gc.freeze()
     with mock.patch("cmd2.command_toolbar.Pager", Tracked):
         for number in range(3):
             with app._command_toolbar_context():
