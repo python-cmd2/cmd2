@@ -847,10 +847,11 @@ class _PagerControl(BufferControl):
         return _Columns(self.buffer.document.lines[number])
 
     def _cut(self, number: int, first_column: int, width: int) -> tuple[int, int, int]:
-        """Return what a window shows of a chopped line, as a window given the whole line draws it.
+        """Return what a window shows of a chopped line.
 
-        A character two columns wide which is half left of the window is not drawn, and the column for
-        its other half is left empty. A character which is half right of the window is drawn.
+        A character two columns wide which is half left or half right of the window is not drawn, and the
+        column for its other half is left empty. A window given the whole line draws one which is half right
+        of it. Terminals cannot: some draw it over the character before it, and others leave what was there.
 
         :param number: the line
         :param first_column: how many columns of it are left of the window
@@ -872,10 +873,10 @@ class _PagerControl(BufferControl):
             return start, empty, min(start + room, len(line) + 1)
         stop = start
         # The marks on the last character shown take no columns, and are shown with it.
-        while stop < len(line) and (room > 0 or _char_width(line[stop]) == 0):
-            room -= _char_width(line[stop])
+        while stop < len(line) and (size := _char_width(line[stop])) <= room:
+            room -= size
             stop += 1
-        return start, empty, stop + 1 if room > 0 else stop
+        return start, empty, stop + 1 if stop == len(line) and room > 0 else stop
 
     def create_content(self, width: int, height: int, preview_search: bool = False) -> UIContent:
         """Return what to show, as BufferControl makes it but for how tall wrapped lines are and how much of chopped ones."""

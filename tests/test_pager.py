@@ -734,6 +734,28 @@ def test_pager_vertical_scrolling_keeps_a_horizontal_position_inside_a_wide_char
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
+def test_pager_leaves_the_last_column_empty_if_half_of_a_wide_character_is_right_of_it(toolbar_app) -> None:
+    """Half a character cannot be drawn, and terminals differ in what they do with one sent to their last column.
+
+    iTerm2 draws it over the character before it, and xterm and tmux leave what an earlier frame drew there.
+    """
+    app, pipe, _ = toolbar_app
+    wide = "\u754c"
+    # The last one has a mark on the character which still fits.
+    lines = ["a" + wide * 60, wide * 60, "a" * 79 + wide, "a" * 78 + "e\u0301" + wide] * 20
+
+    def script(keys) -> None:
+        keys.press("j", top=1)
+        assert keys.shown()[:4] == [wide * 40, "a" * 79, "a" * 78 + "e\u0301", "a" + wide * 39]
+        keys.press("k", top=0)
+        assert keys.shown()[:4] == ["a" + wide * 39, wide * 40, "a" * 79, "a" * 78 + "e\u0301"]
+        # Both sides of the window are then inside a character of the first row, and neither half is drawn.
+        keys.press("\x1b[C", top=0, column=40)
+        assert keys.shown()[:2] == [" " + wide * 39, wide * 40]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
 @pytest.mark.parametrize("chop", [False, True])
 def test_pager_navigation_keys(toolbar_app, chop) -> None:
     app, pipe, _ = toolbar_app
@@ -1546,7 +1568,7 @@ def test_pager_gives_a_window_no_more_of_a_chopped_line_than_it_shows(toolbar_ap
         assert given() == [numbered[width + half :][:width], wide * (width // 2), " ", "\u0301" + row_of_accents]
 
         # A match near the end of the first line is shown by scrolling no further than puts it at the edge of
-        # the window. A wide character of the second line is half past that edge, which leaves a column empty.
+        # the window. A wide character of the second line is then half past each edge, which leaves a column empty.
         searched = "000002999"
         first = numbered.index(searched) + len(searched) - width
         assert first % 2 == 1
@@ -1556,8 +1578,8 @@ def test_pager_gives_a_window_no_more_of_a_chopped_line_than_it_shows(toolbar_ap
         assert ["search" in style for style in styles[width - len(searched) - 1 : width]] == [False] + [True] * len(searched)
         keys.press("\x1b[C", top=0, column=first + half)
         keys.press("\x1b[D", top=0, column=first)
-        assert shown()[:2] == [numbered[first:][:width].rstrip(), " " + wide * (width // 2)]
-        assert given()[:2] == [numbered[first:][:width], " " + wide * (width // 2)]
+        assert shown()[:2] == [numbered[first:][:width].rstrip(), " " + wide * (width // 2 - 1)]
+        assert given()[:2] == [numbered[first:][:width], " " + wide * (width // 2 - 1)]
         # The end of the widest line shown is as far as there is anything to scroll to.
         keys.press("\x1b[C", top=0, column=first + half)
         keys.press("\x1b[C", top=0, column=first + width)
