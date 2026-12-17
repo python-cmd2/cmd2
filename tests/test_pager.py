@@ -2210,19 +2210,20 @@ def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for() 
 
 def test_pager_keeps_the_rows_of_wrapped_lines_for_no_width_but_the_last() -> None:
     """A window which is resized by dragging it has many widths, and the rows for each were kept until the pager closed."""
-    pager = Pager("\u754c" * 500_000, chop=False)
+    # Measuring a line is slow while memory is traced, and much slower with coverage on Python 3.11, so it is no longer.
+    pager = Pager("\u754c" * 50_000, chop=False)
     control = pager._control
     tracemalloc.start()
     try:
-        for width in range(80, 19, -1):
+        for width in range(80, 19, -10):
             rows = control.row_starts(0, width)
         kept = tracemalloc.get_traced_memory()[0]
     finally:
         tracemalloc.stop()
     # The space which ends the line is on a row of its own.
-    assert len(rows) == 50_001
-    # The text takes one megabyte. The rows for every width took 55, and for the last one alone nearly two.
-    assert kept < 600_000, kept
+    assert len(rows) == 5001
+    # A list of them for every width took 600 kilobytes, and one for the last width alone takes 180.
+    assert kept < 100_000, kept
     # They are still there for the next frame.
     assert control.row_starts(0, 20) is rows
 
