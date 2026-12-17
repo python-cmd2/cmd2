@@ -102,6 +102,37 @@ line. So `ppaged()` renders for one column less than the pager's window has, and
 which Rich makes as wide as the terminal is a column or two narrower there than `poutput()` prints
 it. That holds for short output which is printed without paging too.
 
+#### Known limits
+
+These come from the pager itself, or from `prompt-toolkit`, which it is built on:
+
+- **A search looks for plain text only.** It has no regular expressions, and upper and lower case
+  are different.
+- **`Escape` takes about half a second to close the pager.** `prompt-toolkit` waits to see whether
+  it begins a longer sequence, such as the one an arrow key sends. `q` and `Ctrl-C` close the pager
+  at once.
+- **The first jump to the far end of a very long line can be slow.** Everything before the place
+  jumped to has to be read once. With a screen full of lines of 500,000 characters each, that takes
+  about a tenth of a second for most text, and up to 0.7 seconds in the worst case measured.
+  Scrolling from there is fast.
+
+These are faults of particular terminals, which the pager cannot avoid:
+
+- **iTerm2** can leave a gap one character wide near the right edge after scrolling past characters
+  two columns wide, such as Chinese characters and emoji. It affects wrapped and chopped output.
+- **tmux** puts an accent or another combining mark which is in the last column on the character
+  before it. So accented letters and Thai text can be wrong at the right edge.
+- **The classic Windows console** (`conhost.exe`) gives a combining mark a column of its own. So
+  accented letters written with combining marks and Thai text are misaligned at the right edge, and
+  scrolling leaves stray characters. It also loses an emoji which is pasted into a search, as it
+  does at any prompt. Typing one works. Windows Terminal has neither problem.
+- **A legacy Windows console**, which is one that
+  [cannot process escape sequences](./prompt.md#refreshing-the-toolbar), closes the pager at the
+  first `Escape` of a quick double `Escape`. The second one reaches the next prompt, where it can
+  spoil the first key typed within about a second.
+
+Applications whose users are affected can use an [external pager](#external-pagers) instead.
+
 ### External pagers
 
 Set `self.use_builtin_pager = False` to always use the external commands configured in `self.pager`
