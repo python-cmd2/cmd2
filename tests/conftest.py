@@ -335,4 +335,7 @@ def toolbar_app():
                 bottom_toolbar="STATUS",
                 refresh_interval=0.01,
             )
+            # How long an Escape is held to see whether it begins another key, which is half a second otherwise. All of
+            # a key is written to the pipe at once here.
+            app.main_session.app.ttimeoutlen = 0.05
             yield app, pipe, output

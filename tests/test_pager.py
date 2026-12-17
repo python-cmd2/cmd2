@@ -2191,27 +2191,28 @@ def test_pager_keeps_no_match_but_the_one_it_looks_for(position, backward, found
         assert pager._control.find("x", position, backward=backward) == found
 
 
-def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for() -> None:
+def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for(monkeypatch) -> None:
     """The lines a reader has been past are kept for the next frame, and were counted whatever their length."""
-    line = "\x1b[31ma\x1b[0mb" * 2000
-    pager = Pager("\n".join([line] * 200), chop=False)
+    # Little room is as good as much to tell, and is filled much sooner.
+    monkeypatch.setattr(pager_module, "_PARSED_SIZE", 1 << 16)
+    line = "\x1b[31ma\x1b[0mb" * 50
+    pager = Pager("\n".join([line] * 30), chop=False)
     get_line = line_getter(pager)
     tracemalloc.start()
     try:
-        for number in range(200):
+        for number in range(30):
             get_line(number)
         kept = tracemalloc.get_traced_memory()[0]
     finally:
         tracemalloc.stop()
-    assert kept < 20_000_000, kept
+    assert kept < 100_000, kept
     # The last one shown is still there for the next frame.
-    assert get_line(199) is get_line(199)
+    assert get_line(29) is get_line(29)
 
 
 def test_pager_keeps_the_rows_of_wrapped_lines_for_no_width_but_the_last() -> None:
     """A window which is resized by dragging it has many widths, and the rows for each were kept until the pager closed."""
-    # Measuring a line is slow while memory is traced, and much slower with coverage on Python 3.11, so it is no longer.
-    pager = Pager("\u754c" * 50_000, chop=False)
+    pager = Pager("\u754c" * 5000, chop=False)
     control = pager._control
     tracemalloc.start()
     try:
@@ -2221,9 +2222,9 @@ def test_pager_keeps_the_rows_of_wrapped_lines_for_no_width_but_the_last() -> No
     finally:
         tracemalloc.stop()
     # The space which ends the line is on a row of its own.
-    assert len(rows) == 5001
-    # A list of them for every width took 600 kilobytes, and one for the last width alone takes 180.
-    assert kept < 100_000, kept
+    assert len(rows) == 501
+    # A list of them for every width took 62 kilobytes, and one for the last width alone takes 19.
+    assert kept < 10_000, kept
     # They are still there for the next frame.
     assert control.row_starts(0, 20) is rows
 
