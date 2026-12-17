@@ -78,6 +78,8 @@ _RESETS = ("\x1b[0m", "\x1b[m")
 _WRONG_COLOR_RE = re.compile(r"(?:bg:)?#[0-9a-f]{7,} ?")
 # What sets each style which is not a color, by the name prompt-toolkit's parser gives it.
 _STYLE_CODES = {"bold": 1, "dim": 2, "italic": 3, "underline": 4, "blink": 5, "reverse": 7, "hidden": 8, "strike": 9}
+# What the last column shows of a chopped line which goes on right of the window, as less does.
+_LINE_CONTINUES = ">"
 # How many bytes, about, the fragments take which are kept of lines already shown, and how many each one takes
 # besides its text. A screen of chopped lines takes far fewer, and so do all but the longest wrapped ones.
 _PARSED_SIZE = 1 << 24
@@ -756,8 +758,12 @@ class _ChoppedContent(UIContent):
         def get_line(number: int) -> StyleAndTextTuples:
             """Return what the window shows of a line, which it asks for more than once to draw a frame."""
             if number not in cut:
-                start, empty, stop = control.cut(number, first_column, width)
-                if start == stop:
+                start, empty, stop, gap = control.cut(number, first_column, width)
+                if gap is not None:
+                    mark = (f"class:{Cmd2Style.PAGER_LINE_CONTINUES}", _LINE_CONTINUES)
+                    shown = control.line(number, start, stop) if stop > start else []
+                    cut[number] = [part for part in (("", " " * empty), *shown, ("", " " * gap), mark) if part[1]]
+                elif start == stop:
                     # The line ends left of the window. A window takes a click on a row it drew nothing on for
                     # one on the first character of the text, so the row is given a space, which a click on the
                     # row is then on.
@@ -770,7 +776,7 @@ class _ChoppedContent(UIContent):
                     cut[number] = [("", " " * empty), *shown] if empty else shown
             return cut[number]
 
-        start, empty, stop = control.cut(cursor.y, first_column, width)
+        start, empty, stop, _ = control.cut(cursor.y, first_column, width)
         # A window scrolls sideways to show a cursor which is past what it is given of a line. The cursor is
         # only there at the end of the text, which the pager shows no more of a line for.
         column = empty + max(0, min(cursor.x, stop - 1) - start)
@@ -846,18 +852,22 @@ class _PagerControl(BufferControl):
         """Return where the characters of a line are by the columns they are drawn on."""
         return _Columns(self.buffer.document.lines[number])
 
-    def _cut(self, number: int, first_column: int, width: int) -> tuple[int, int, int]:
+    def _cut(self, number: int, first_column: int, width: int) -> tuple[int, int, int, int | None]:
         """Return what a window shows of a chopped line.
 
         A character two columns wide which is half left or half right of the window is not drawn, and the
         column for its other half is left empty. A window given the whole line draws one which is half right
         of it. Terminals cannot: some draw it over the character before it, and others leave what was there.
 
+        The last column of a line which goes on right of the window is for the mark which says so. A window
+        one column wide has no room for both the mark and some of the line, and shows the line.
+
         :param number: the line
         :param first_column: how many columns of it are left of the window
         :param width: how many columns the window has
-        :return: the first character shown, how many empty columns are before it, and the character after
-                 the last one shown. The space which ends a line, as a place for the cursor after it, counts
+        :return: the first character shown, how many empty columns are before it, the character after the
+                 last one shown, and how many empty columns are between that one and the mark, or None if the
+                 line does not go on. The space which ends a line, as a place for the cursor after it, counts
                  as a character of it.
         """
         line = self.buffer.document.lines[number]
@@ -866,17 +876,26 @@ class _PagerControl(BufferControl):
         before = columns.before(start)
         if before < first_column:
             # The line ends left of the window, and so does the space which ends it.
-            return start, 0, start
+            return start, 0, start, None
         empty = before - first_column
         room = width - empty
+        markable = width > 1 and room > 0
         if columns.simple:
-            return start, empty, min(start + room, len(line) + 1)
+            if markable and start + room < len(line):
+                return start, empty, start + room - 1, 0
+            return start, empty, min(start + room, len(line) + 1), None
         stop = start
-        # The marks on the last character shown take no columns, and are shown with it.
+        # Where to stop, and how many columns that leaves empty, if the last column is for the mark.
+        stop_before_mark, gap = start, room - 1
+        # The accents on the last character shown take no columns, and are shown with it.
         while stop < len(line) and (size := _char_width(line[stop])) <= room:
             room -= size
             stop += 1
-        return start, empty, stop + 1 if stop == len(line) and room > 0 else stop
+            if room > 0:
+                stop_before_mark, gap = stop, room - 1
+        if markable and stop < len(line):
+            return start, empty, stop_before_mark, gap
+        return start, empty, stop + 1 if stop == len(line) and room > 0 else stop, None
 
     def create_content(self, width: int, height: int, preview_search: bool = False) -> UIContent:
         """Return what to show, as BufferControl makes it but for how tall wrapped lines are and how much of chopped ones."""
@@ -910,6 +929,9 @@ class _PagerControl(BufferControl):
             # which the reader asked to see more of.
             columns = self.columns(cursor.y)
             before, end = columns.before(cursor.x), columns.before(cursor.x + length)
+            if length and width > 1 and cursor.x + length < len(lines[cursor.y]):
+                # The line goes on after the match, so the last column is for the mark which says so.
+                end += 1
             self.first_column = max(min(self.first_column, before), before + 1 - max(1, width), min(before, end - width))
         self._width = width
         return _ChoppedContent(content, self, width)
@@ -1068,10 +1090,11 @@ class _PagerControl(BufferControl):
         position = mouse_event.position
         column = position.x
         if self.chop:
-            start, empty, stop = self.cut(position.y, self.first_column, self._width)
-            if start == stop:
-                # The line ends left of the window, so the click is on no character of it. The cursor would
-                # go to the end of the line, and the window would scroll sideways to show it there.
+            start, empty, stop, gap = self.cut(position.y, self.first_column, self._width)
+            if start == stop or (gap is not None and position.x >= empty + stop - start):
+                # The line ends left of the window, or the click is on the mark which says that it goes on, so
+                # the click is on no character of it. The cursor would go to one which is not shown, and the
+                # window would scroll sideways to show it there.
                 return None
             column = start + max(0, position.x - empty)
         else:
@@ -1429,13 +1452,10 @@ class Pager:
         :return: the first column shown, if the column is before it; the one after the last column shown, if
                  the column is that one or after it
         """
-        columns = self._control.columns(number)
-        left = self._control.first_column
-        right = left + info.window_width
-        offset = columns.before(column)
-        if left <= offset < right:
+        start, _, stop, _ = self._control.cut(number, self._control.first_column, info.window_width)
+        if start <= column < stop:
             return None
-        return columns.at(left if offset < left else right)
+        return start if column < start else stop
 
     def _scroll_page(self, event: KeyPressEvent, *, pages: float) -> None:
         info = self.text.window.render_info

@@ -94,13 +94,30 @@ Passing `chop=True` truncates lines longer than the screen width instead of wrap
 hidden columns remain reachable with the left and right arrow keys. Unlike the default external
 pager on Windows (`more`), the embedded pager supports chopping on every platform.
 
+A truncated line has a `>` in the last column for as long as more of it is to the right, as in
+`less`:
+
+```
+Name        Department        Start date     Locat>
+Alice       Engineering       2021-03-15     Build>
+Bob         Sales
+```
+
+A line which just fits has no mark. Spaces at the end of a line count as more of it, so a line
+padded with them can have the mark with nothing to read to the right. The character under the mark
+is shown once the output is scrolled. A search scrolls far enough to show its match beside the mark
+and not under it, and a click on the mark does nothing. The style of the mark is
+`Cmd2Style.PAGER_LINE_CONTINUES`, which a [theme](./theme.md#customizing-the-embedded-pager) can
+change.
+
 Rich styles in the paged output are preserved: colors are rendered while scrolling and searching,
 and the visible text of a hyperlink is shown without its escape sequence metadata.
 
 The embedded pager keeps the last column of each row free, as a place for its cursor at the end of a
 line. So `ppaged()` renders for one column less than the pager's window has, and a table or rule
 which Rich makes as wide as the terminal is a column or two narrower there than `poutput()` prints
-it. That holds for short output which is printed without paging too.
+it. That holds for short output which is printed without paging too. Only a line too long for the
+row uses that column, for its text or for the `>`.
 
 #### Known limits
 
@@ -119,9 +136,11 @@ These come from the pager itself, or from `prompt-toolkit`, which it is built on
 These are faults of particular terminals, which the pager cannot avoid:
 
 - **iTerm2** can leave a gap one character wide near the right edge after scrolling past characters
-  two columns wide, such as Chinese characters and emoji. It affects wrapped and chopped output.
+  two columns wide, such as Chinese characters and emoji. It is mostly seen in wrapped output, since
+  the `>` on a truncated line takes the last column.
 - **tmux** puts an accent or another combining mark which is in the last column on the character
-  before it. So accented letters and Thai text can be wrong at the right edge.
+  before it. So accented letters and Thai text can be wrong at the right edge, other than on a
+  truncated line with a `>` there.
 - **The classic Windows console** (`conhost.exe`) gives a combining mark a column of its own. So
   accented letters written with combining marks and Thai text are misaligned at the right edge, and
   scrolling leaves stray characters. It also loses an emoji which is pasted into a search, as it

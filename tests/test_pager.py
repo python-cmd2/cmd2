@@ -734,7 +734,7 @@ def test_pager_vertical_scrolling_keeps_a_horizontal_position_inside_a_wide_char
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
-def test_pager_leaves_the_last_column_empty_if_half_of_a_wide_character_is_right_of_it(toolbar_app) -> None:
+def test_pager_draws_no_half_of_a_wide_character_at_the_right_edge(toolbar_app) -> None:
     """Half a character cannot be drawn, and terminals differ in what they do with one sent to their last column.
 
     iTerm2 draws it over the character before it, and xterm and tmux leave what an earlier frame drew there.
@@ -746,12 +746,12 @@ def test_pager_leaves_the_last_column_empty_if_half_of_a_wide_character_is_right
 
     def script(keys) -> None:
         keys.press("j", top=1)
-        assert keys.shown()[:4] == [wide * 40, "a" * 79, "a" * 78 + "e\u0301", "a" + wide * 39]
+        assert keys.shown()[:4] == [wide * 39 + " >", "a" * 79 + ">", "a" * 78 + "e\u0301>", "a" + wide * 39 + ">"]
         keys.press("k", top=0)
-        assert keys.shown()[:4] == ["a" + wide * 39, wide * 40, "a" * 79, "a" * 78 + "e\u0301"]
+        assert keys.shown()[:4] == ["a" + wide * 39 + ">", wide * 39 + " >", "a" * 79 + ">", "a" * 78 + "e\u0301>"]
         # Both sides of the window are then inside a character of the first row, and neither half is drawn.
         keys.press("\x1b[C", top=0, column=40)
-        assert keys.shown()[:2] == [" " + wide * 39, wide * 40]
+        assert keys.shown()[:2] == [" " + wide * 39 + ">", wide * 40]
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
@@ -1555,34 +1555,37 @@ def test_pager_gives_a_window_no_more_of_a_chopped_line_than_it_shows(toolbar_ap
             return keys.shown()[: len(lines)]
 
         # Every line ends with a space, as a place for the cursor after it, which is shown when the end of the line is.
-        assert shown() == [numbered[:width].rstrip(), wide * (width // 2), "short", row_of_accents]
-        assert given() == [numbered[:width], wide * (width // 2), "short ", row_of_accents]
+        # The last column of one which goes on is for the mark which says so.
+        cut_wide = wide * (width // 2 - 1) + " >"
+        assert shown() == [numbered[: width - 1] + ">", cut_wide, "short", accented * 79 + ">"]
+        assert given() == [numbered[: width - 1] + ">", cut_wide, "short ", accented * 79 + ">"]
 
         half = width // 2
         keys.press("\x1b[C", top=0, column=half)
         keys.press("\x1b[C", top=0, column=width)
         keys.press("\x1b[C", top=0, column=width + half)
-        assert shown() == [numbered[width + half :][:width].rstrip(), wide * (width // 2), "", row_of_accents]
+        assert shown() == [numbered[width + half :][: width - 1] + ">", cut_wide, "", row_of_accents]
         # The accent of the last letter left of the window is not one of the characters which take up its columns.
         # A line which ends left of the window is given as a space, for a click on its row to be on.
-        assert given() == [numbered[width + half :][:width], wide * (width // 2), " ", "\u0301" + row_of_accents]
+        assert given() == [numbered[width + half :][: width - 1] + ">", cut_wide, " ", "\u0301" + row_of_accents]
 
-        # A match near the end of the first line is shown by scrolling no further than puts it at the edge of
-        # the window. A wide character of the second line is then half past each edge, which leaves a column empty.
-        searched = "000002999"
-        first = numbered.index(searched) + len(searched) - width
+        # A match near the end of the first line is shown by scrolling no further than puts it beside the mark. A
+        # wide character of the second line is then half left of the window, which leaves a column empty.
+        searched = " 00000299"
+        first = numbered.index(searched) + len(searched) + 1 - width
         assert first % 2 == 1
         keys.press(f"/{searched}\n", row=0, top=0, column=first)
         # What is shown of the line keeps its styles: the match is marked, and the character before it is not.
         styles = [style for style, *_ in explode_text_fragments(window.render_info.ui_content.get_line(0))]
-        assert ["search" in style for style in styles[width - len(searched) - 1 : width]] == [False] + [True] * len(searched)
+        marked = ["search" in style for style in styles[width - len(searched) - 2 : width]]
+        assert marked == [False] + [True] * len(searched) + [False]
         keys.press("\x1b[C", top=0, column=first + half)
         keys.press("\x1b[D", top=0, column=first)
-        assert shown()[:2] == [numbered[first:][:width].rstrip(), " " + wide * (width // 2 - 1)]
-        assert given()[:2] == [numbered[first:][:width], " " + wide * (width // 2 - 1)]
+        assert shown()[:2] == [numbered[first:][: width - 1] + ">", " " + wide * (width // 2 - 1) + ">"]
+        assert given()[:2] == shown()[:2]
         # The end of the widest line shown is as far as there is anything to scroll to.
-        keys.press("\x1b[C", top=0, column=first + half)
-        keys.press("\x1b[C", top=0, column=first + width)
+        for column in range(first + half, len(numbered), half):
+            keys.press("\x1b[C", top=0, column=column)
         keys.press("\x1b[C", top=0, column=len(numbered))
         assert shown()[:2] == ["", ""]
         assert given()[:2] == [" ", " "]
@@ -1595,25 +1598,26 @@ def test_pager_shows_the_whole_of_a_match_on_a_chopped_line(toolbar_app) -> None
     app, pipe, _ = toolbar_app
     wide = "\u754c"
     lines = ["a" * 150 + "needle" + "b" * 50 for _ in range(30)]
-    lines[5] = wide * 60 + "xneedle" + wide * 20
+    lines[5] = wide * 60 + "xxneedle" + wide * 20
     lines += ["x" * 50 + "y" * 100 + "z" * 50, "c" * 153 + "needle" + "d" * 50]
 
     def script(keys) -> None:
         width = keys.pager.text.window.render_info.window_width
-        column = 156 - width
+        # The line goes on after the match, so the last column is for the mark which says so.
+        column = 157 - width
         # While it is typed, and once it is gone to.
         keys.press("/needle", row=0, column=column)
-        assert keys.shown()[0].endswith("aneedle")
+        assert keys.shown()[0].endswith("aneedle>")
         keys.press("\n", row=0, column=column)
         keys.press("n", row=1, column=column)
-        assert keys.shown()[1].endswith("aneedle")
+        assert keys.shown()[1].endswith("aneedle>")
         keys.press("g", row=0, column=0)
         keys.press("n", row=0, column=column)
         # A match after characters two columns wide, one of which is then half left of the window.
         keys.press("g", row=0, column=0, top=0)
         keys.press("jjjjj", row=5, column=0, top=5)
-        keys.press("/needle\n", row=5, column=127 - width, top=5)
-        assert keys.shown()[0].endswith(wide + "xneedle")
+        keys.press("/needle\n", row=5, column=129 - width, top=5)
+        assert keys.shown()[0].endswith(wide + "xxneedle>")
         # One which is wider than the window is shown from its start.
         keys.press("/" + "y" * 100 + "\n", row=30, column=50)
         # A click where a match starts scrolls nothing, as no click does.
@@ -1621,7 +1625,7 @@ def test_pager_shows_the_whole_of_a_match_on_a_chopped_line(toolbar_app) -> None
         keys.press("/needle\n", row=0, column=column)
         keys.press("G", row=31, column=column, top=31 - 21)
         shown = 153 - column
-        assert keys.shown()[21] == "c" * shown + "needle"[: width - shown]
+        assert keys.shown()[21] == "c" * shown + "needle"[: width - shown - 1] + ">"
         keys.press(f"\x1b[<0;{shown + 1};22M", row=31, column=column)
         assert keys.pager.text.buffer.document.cursor_position_col == 153
 
@@ -1630,7 +1634,7 @@ def test_pager_shows_the_whole_of_a_match_on_a_chopped_line(toolbar_app) -> None
 
 @pytest.mark.parametrize(
     ("line", "end"),
-    [("row {:03d} " + "x" * 192, "x" * 40), ("\u754c" * 100, "\u754c" * 20)],
+    [("row {:03d} " + "x" * 192, "x" * 39 + ">"), ("\u754c" * 100, "\u754c" * 19 + " >")],
     ids=["narrow characters", "wide characters"],
 )
 def test_pager_jump_to_the_end_leaves_chopped_lines_scrolled_sideways_as_they_were(toolbar_app, line, end) -> None:
@@ -1643,7 +1647,8 @@ def test_pager_jump_to_the_end_leaves_chopped_lines_scrolled_sideways_as_they_we
         top, half = len(lines) - info.window_height, info.window_width // 2
         for key in ("G", "\x1b[F"):
             keys.press(key, row=99, column=0, top=top)
-            assert keys.shown()[-1] == lines[99][: len(keys.shown()[-1])] != ""
+            shown = keys.shown()[-1].removesuffix(">").rstrip()
+            assert shown == lines[99][: len(shown)] != ""
             keys.press("g", row=0, column=0, top=0)
         keys.press("\x1b[C", top=0, column=half)
         keys.press("G", row=99, column=half, top=top)
@@ -1656,8 +1661,8 @@ def test_pager_jump_to_the_end_leaves_chopped_lines_scrolled_sideways_as_they_we
 
 @pytest.mark.parametrize(
     ("before", "column"),
-    [(0, 0), (74, 0), (150, 76)],
-    ids=["at the start of the line", "at the last column shown", "right of the window"],
+    [(0, 0), (73, 0), (74, 1), (150, 77)],
+    ids=["at the start of the line", "at the last column shown", "partly under the mark", "right of the window"],
 )
 def test_pager_looks_for_the_match_before_the_end_of_the_text_in_all_of_its_last_line(toolbar_app, before, column) -> None:
     """A jump to the end of the text is to there, though chopped lines are not scrolled sideways to show it.
@@ -1982,7 +1987,7 @@ def test_pager_looks_for_the_match_before_from_the_side_of_the_window_which_the_
     app, pipe, _ = toolbar_app
     lines = ["-" * 200 for _ in range(30)]
     lines[0] = "x" + "-" * 38 + "x" + "-" * 160
-    lines[2] = "-" * 76 + "abcd" + "-" * 40 + "abcd" + "-" * 76
+    lines[2] = "-" * 75 + "abcd" + "-" * 41 + "abcd" + "-" * 76
 
     def script(keys) -> None:
         document = lambda: keys.pager.text.buffer.document  # noqa: E731
@@ -1993,16 +1998,16 @@ def test_pager_looks_for_the_match_before_from_the_side_of_the_window_which_the_
         keys.press("l", top=0, column=half)
         keys.press("N", row=0, column=half - 1, top=0)
         assert document().cursor_position_col == half - 1
-        # A match which ends in the last column shown, counted from one which is right of the window.
+        # A match which ends in the last column shown, beside the mark, counted from one which is right of the window.
         keys.press("g", row=0, column=0, top=0)
         keys.press("/abcd\n", row=2, column=0, top=0)
-        assert document().cursor_position_col == 2 * half - 4
-        keys.press("n", row=2, column=half + 4, top=0)
+        assert document().cursor_position_col == 2 * half - 5
+        keys.press("n", row=2, column=half + 5, top=0)
         assert document().cursor_position_col == 3 * half
-        keys.press("h", top=0, column=4)
+        keys.press("h", top=0, column=5)
         keys.press("h", top=0, column=0)
         keys.press("N", row=2, column=0, top=0)
-        assert document().cursor_position_col == 2 * half - 4
+        assert document().cursor_position_col == 2 * half - 5
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
@@ -2059,7 +2064,7 @@ def test_pager_measures_a_control_character_of_a_chopped_line_as_it_is_drawn(too
     def script(keys) -> None:
         info = keys.pager.text.window.render_info
         width, half = info.window_width, info.window_width // 2
-        assert keys.shown()[0] == "^@" * half
+        assert keys.shown()[0] == "^@" * (half - 1) + " >"
         keys.press("l", top=0, column=half)
         assert keys.shown()[0] == "^@" * (50 - half // 2) + "TARGET"[: width - (100 - half)]
         keys.press("l", top=0, column=2 * half)
@@ -2069,8 +2074,8 @@ def test_pager_measures_a_control_character_of_a_chopped_line_as_it_is_drawn(too
         assert keys.shown()[0] == "^@" * (width // 2 - 3) + "TARGET"
         keys.press("g", row=0, top=0, column=0)
         # An odd column is the second one of a control character, which is then not drawn.
-        keys.press("/R\n", row=0, top=0, column=103 - width)
-        assert keys.shown()[0] == " " + "^@" * ((width - 4) // 2) + "TAR"
+        keys.press("/A\n", row=0, top=0, column=103 - width)
+        assert keys.shown()[0] == " " + "^@" * ((width - 4) // 2) + "TA>"
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
@@ -2207,7 +2212,11 @@ def test_pager_styles_the_part_of_a_chopped_line_it_shows_as_it_would_the_whole_
                         (style.replace(" class:search ", ""), char, "class:search" in style)
                         for style, char in by_character(content.get_line(number))
                     ]
-                    assert shown == (line[first : first + 10] or [("", " ", False)]), (text, searched, first, number)
+                    wanted = line[first : first + 10] or [("", " ", False)]
+                    # All of the line but the space which ends it.
+                    if len(line) - 1 > first + 10:
+                        wanted[-1] = (f"class:{Cmd2Style.PAGER_LINE_CONTINUES}", ">", False)
+                    assert shown == wanted, (text, searched, first, number)
 
 
 @pytest.mark.parametrize("chop", [False, True])
@@ -2239,7 +2248,7 @@ def test_pager_frame_of_chopped_lines_is_freed_when_the_next_one_is_drawn() -> N
     gc.disable()
     try:
         frame = _ChoppedContent(whole, pager._control, 80)
-        assert frame.get_line(0) == [("", "x" * 80)]
+        assert frame.get_line(0) == [("", "x" * 79), (f"class:{Cmd2Style.PAGER_LINE_CONTINUES}", ">")]
         freed = weakref.ref(frame)
         del frame
         assert freed() is None
@@ -2266,7 +2275,7 @@ def test_pager_measures_a_long_line_once_to_scroll_sideways(toolbar_app, monkeyp
     monkeypatch.setattr(pager_module, "_width", counting)
 
     def script(keys) -> None:
-        far = 2 * length + len("needle") - 80
+        far = 2 * length + len("needle") + 1 - 80
         keys.press("/needle\n", row=0, column=far)
         keys.press("h", column=far - 40)
         frames = len(keys.states)
@@ -2432,14 +2441,16 @@ def test_pager_draws_the_marks_on_a_character_in_the_last_column(toolbar_app, ch
     app, pipe, _ = toolbar_app
     app.main_session.output.size = Size(rows=10, columns=10)
     accented = "e\u0301"
+    # A chopped line which goes on has the mark which says so in the last column, and not a character.
+    after, repeated = ("", 10) if chop else ("abc", 13)
     lines = [
-        f"123456789{accented}abc",
+        f"123456789{accented}{after}",
         # Two marks on a wide character, and one on a character which a window draws as two others.
-        "12345678界\u0301\u0323abc",
-        "12345678\x03\u0301abc",
+        f"12345678界\u0301\u0323{after}",
+        f"12345678\x03\u0301{after}",
         # At the end of a line, and for every character.
         f"123456789{accented}",
-        accented * 13,
+        accented * repeated,
         *["row"] * 20,
     ]
 
@@ -2462,6 +2473,97 @@ def test_pager_draws_the_marks_on_a_character_in_the_last_column(toolbar_app, ch
         assert "class:search" in cell.style
 
     drive_pager(app, pipe, "\n".join(lines), chop=chop, script=script)
+
+
+def test_pager_marks_a_chopped_line_which_goes_on_right_of_the_window(toolbar_app) -> None:
+    """The last column says so, as less does, or a reader cannot tell that there is more of the line to scroll to."""
+    app, pipe, _ = toolbar_app
+    app.main_session.output.size = Size(rows=20, columns=10)
+    wide = "\u754c"
+    accented = "e\u0301"
+    # Each line, and what is shown of it at first and after scrolling to the right by half a window.
+    expected = [
+        ("123456789", "123456789", "6789"),
+        ("1234567890", "1234567890", "67890"),
+        ("12345678901", "123456789>", "678901"),
+        # What goes on can be spaces, which a reader cannot tell without scrolling there.
+        ("1234567890  ", "123456789>", "67890"),
+        ("12345678" + wide, "12345678" + wide, "678" + wide),
+        # No character is cut in half by the mark, nor by the side of the window.
+        ("12345678" + wide + "x", "12345678 >", "678" + wide + "x"),
+        ("123456789" + wide, "123456789>", "6789" + wide),
+        (wide * 20, wide * 4 + " >", " " + wide * 4 + ">"),
+        ("123456789" + accented, "123456789" + accented, "6789" + accented),
+        ("12345678" + accented + "x", "12345678" + accented + "x", "678" + accented + "x"),
+        ("12345678" + accented + "xy", "12345678" + accented + ">", "678" + accented + "xy"),
+        # A window draws this character as four others.
+        ("1234567\x80abc", "1234567  >", "67<80>abc"),
+        ("", "", ""),
+    ]
+    lines = [line for line, _, _ in expected]
+
+    def marks() -> list[int]:
+        """Return the rows whose last column is drawn in the style of the mark."""
+        rows = app.main_session.app.renderer._last_screen.data_buffer
+        return [row for row in range(len(lines)) if f"class:{Cmd2Style.PAGER_LINE_CONTINUES}" in rows[row][9].style]
+
+    def script(keys) -> None:
+        assert keys.shown()[: len(lines)] == [shown for _, shown, _ in expected]
+        assert marks() == [row for row, (_, shown, _) in enumerate(expected) if shown.endswith(">")]
+        keys.press("\x1b[C", top=0, column=5)
+        assert keys.shown()[: len(lines)] == [shown for _, _, shown in expected]
+        assert marks() == [7]
+
+    drive_pager(app, pipe, "\n".join([*lines, *["row"] * 30]), chop=True, script=script)
+
+
+@pytest.mark.parametrize(("width", "rows"), [(1, ["a", " "]), (2, ["a>", " >"]), (3, ["ab>", "\u754c>"])])
+def test_pager_marks_chopped_lines_only_in_a_window_with_room_for_some_of_them(width, rows) -> None:
+    pager = Pager("abcdef\n" + "\u754c" * 5, chop=True)
+    with drawing(pager):
+        content = pager._control.create_content(width, 5)
+        assert [fragment_list_to_text(content.get_line(number)) for number in range(2)] == rows
+
+
+def test_pager_click_on_the_mark_of_a_chopped_line_moves_nothing(toolbar_app) -> None:
+    """The character under the mark is not shown, so a click there is on no character."""
+    app, pipe, _ = toolbar_app
+    wide = "\u754c"
+    lines = ["x" * 200, wide * 100, *["row"] * 50]
+
+    def script(keys) -> None:
+        document = lambda: keys.pager.text.buffer.document  # noqa: E731
+        keys.press("\x1b[<0;79;1M", row=0, column=0)
+        assert document().cursor_position_col == 78
+        # The mark of each line, and the column which is left empty before that of the second.
+        for column, row in ((79, 0), (79, 1), (78, 1)):
+            keys.press(f"\x1b[<0;{column + 1};{row + 1}M", row=0, column=0)
+            assert document().cursor_position_col == 78
+        keys.press("\x1b[<0;78;2M", row=1, column=0)
+        assert document().cursor_position_col == 38
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
+
+
+def test_pager_next_match_can_be_one_which_the_mark_of_a_chopped_line_covers(toolbar_app) -> None:
+    """A match which begins under the mark is not shown, so it is past the edge of what is."""
+    app, pipe, _ = toolbar_app
+    # Searched for, scrolled left until the first is past the right edge, and looked for again.
+    lines = ["a" * 79 + "n" + "b" * 80 + "n" + "c" * 80, *["row"] * 50]
+
+    def script(keys) -> None:
+        buffer = keys.pager.text.buffer
+        # One column further than without a mark, so that the match is left of it.
+        keys.press("/n\n", row=0, column=1)
+        assert keys.shown()[0] == "a" * 78 + "n>"
+        keys.press("\x1b[D", row=0, column=0)
+        assert keys.shown()[0] == "a" * 79 + ">"
+        keys.press("n", row=0, column=1)
+        assert buffer.cursor_position == 79
+        keys.press("n", row=0, column=82)
+        assert buffer.cursor_position == 160
+
+    drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
 
 
 def test_pager_click_on_a_row_which_shows_nothing_of_its_chopped_line_moves_nothing(toolbar_app) -> None:
@@ -2828,7 +2930,7 @@ def test_pager_search_which_is_given_up_leaves_chopped_lines_scrolled_sideways_a
         keys.press("\x1b[C", top=0, column=half)
         keys.press("/row 050", top=50 - 21, column=0)
         keys.press("\x03", top=0, column=half)
-        keys.press("/needle", top=50 - 21, column=156 - 2 * half)
+        keys.press("/needle", top=50 - 21, column=157 - 2 * half)
         keys.press("\x03", top=0, column=half)
 
     drive_pager(app, pipe, "\n".join(lines), chop=True, script=script)
