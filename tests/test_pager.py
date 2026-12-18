@@ -886,9 +886,10 @@ def test_pager_scrolls_from_a_jump_which_no_frame_has_shown_yet(toolbar_app, cho
     def script(keys) -> None:
         height = keys.pager.text.window.render_info.window_height
         end = len(lines) - height
-        # The row above the last one is at the bottom of the window only with the end of the text shown. The
-        # cursor is put on the row which is scrolled to, or for chopped lines on the first one which is shown.
-        keys.press("Gk", row=end if chop else 298, top=end)
+        # A jump to the end of wrapped text shows the last row of it at the bottom of the window, and a row is
+        # counted back from there. Chopped lines are counted from the one the cursor went to, which leaves the
+        # window where the jump took it: the row above the last one is at its bottom only with the last one shown.
+        keys.press("Gk", row=end if chop else end - 1, top=end if chop else end - 1)
         keys.press("gj", top=1)
         keys.press("/row 15\nj", top=151)
         # The next match is the one in row 151, which begins the first line shown.
@@ -1058,12 +1059,15 @@ def test_pager_scrolls_wrapped_lines_after_a_jump_to_the_end(toolbar_app) -> Non
     lines = [f"line {index:03d} ".ljust(2 * columns + columns // 2, "x") for index in range(100)]
 
     def script(keys) -> None:
-        shown = keys.pager.text.window.render_info.window_height // 3
-        end = len(lines) - shown
-        keys.press("G", row=99, top=end)
-        # One row up is the last row of the line above, which is shown from that row.
-        keys.press("k", top=(end - 1, 2))
-        keys.press("j", top=end)
+        height = keys.pager.text.window.render_info.window_height
+        assert height % 3 == 1
+        end = len(lines) - height // 3
+        # The window has room for seven lines and a row more, which is the last row of the line above them.
+        keys.press("G", row=99, top=(end - 1, 2))
+        keys.press("k", top=(end - 1, 1))
+        keys.press("j", top=(end - 1, 2))
+        # That is as far as the text goes.
+        keys.press("j", top=(end - 1, 2))
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
@@ -1224,6 +1228,245 @@ def test_pager_pages_back_to_a_row_inside_a_wrapped_line(toolbar_app) -> None:
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
 
+def rows_of(lines, columns) -> list[str]:
+    """Return the rows which lines of characters one column wide take, none of which fills its last row."""
+    return [line[start : start + columns] for line in lines for start in range(0, len(line), columns)]
+
+
+def resize(keys, *, rows, columns) -> None:
+    """Give the terminal another size, and wait for the pager to be drawn at it."""
+    ui = keys.app.main_session.app
+    window = keys.pager.text.window
+
+    def drawn(seconds: float) -> bool:
+        info = window.render_info
+        if len(keys.states) > frames and info is not None and info.window_width == columns:
+            return True
+        keys.updated.wait(seconds)
+        return False
+
+    with keys.updated:
+        frames = len(keys.states)
+        keys.app.main_session.output.size = Size(rows=rows, columns=columns)
+        ui.invalidate()
+        assert wait_while_running(drawn) or drawn(0), f"no frame at {columns} columns: {keys.states[-3:]}"
+
+
+def test_pager_stops_scrolling_with_the_end_of_wrapped_text_at_the_bottom_of_the_window(toolbar_app) -> None:
+    """No key which scrolls takes the text further than its last row at the bottom of the window, or back from there.
+
+    The window is as far down as it goes with one of the rows inside a wrapped line at its top. A row
+    further is in that line still, and the line shown from its first row is further back, not further on.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # Every line takes four rows.
+    lines = [f"line {index:03d} ".ljust(3 * columns + columns // 2, "x") for index in range(40)]
+    rows = rows_of(lines, columns)
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        assert height == 22
+        # 160 rows, 138 of them above the last 22. A page is 21 rows.
+        for _ in range(6):
+            keys.press(" ")
+        keys.press(" ", top=(34, 2))
+        assert keys.shown() == rows[-height:]
+        for key in ("j", " ", "d", "j"):
+            keys.press(key, top=(34, 2))
+            assert keys.shown() == rows[-height:]
+        keys.press("k", top=(34, 1))
+        assert keys.shown() == rows[-height - 1 : -1]
+        keys.press("j", top=(34, 2))
+        keys.press("j", top=(34, 2))
+        assert keys.shown() == rows[-height:]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_jumps_to_the_end_of_wrapped_text_at_the_bottom_of_the_window(toolbar_app) -> None:
+    """A jump to the end shows what scrolling there does: the last row of the text on the last row of the window."""
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # Every line takes four rows, and the window has room for five of them and two rows more.
+    lines = [f"line {index:03d} ".ljust(3 * columns + columns // 2, "x") for index in range(40)]
+    rows = rows_of(lines, columns)
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        keys.press("G", row=39, top=(34, 2))
+        assert keys.shown() == rows[-height:]
+        keys.press("j", top=(34, 2))
+        assert keys.shown() == rows[-height:]
+        keys.press("k", top=(34, 1))
+        keys.press("G", row=39, top=(34, 2))
+        # A key which scrolls counts from there too when it arrives with the jump, before a frame has shown that.
+        keys.press("g", row=0, top=0)
+        keys.press("Gk", top=(34, 1))
+        assert keys.shown() == rows[-height - 1 : -1]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize(("back", "rows"), [("k", 1), ("u", 10), ("b", 21)], ids=["row", "half page", "page"])
+def test_pager_scrolls_back_onto_a_line_which_fills_its_last_row(toolbar_app, back, rows) -> None:
+    """Scrolling back which ends on the row for the space after such a line shows the line from the row before that one.
+
+    That row is never the first shown, since nothing would be seen of the line. The line after it is no place to
+    stop either: that is where a row back starts from, and it would go nowhere.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    lines = [f"before {index:03d}" for index in range(5)]
+    lines.append("y" * (2 * columns))
+    lines += [f"after {index:03d}" for index in range(60)]
+
+    def script(keys) -> None:
+        assert keys.pager.text.window.render_info.window_height == 22
+        # The line takes the sixth, seventh and eighth rows of the text. The eighth is empty, and is scrolled over
+        # with the seventh.
+        for _ in range(rows + 5):
+            keys.press("j")
+        # As many rows back from here is that empty row.
+        keys.press("j", top=rows + 5)
+        keys.press(back, top=(5, 1))
+        assert keys.shown()[:3] == ["y" * columns, "", "after 000"]
+        keys.press("k", top=5)
+        keys.press("k", top=4)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_leaves_no_rows_to_spare_under_the_text_in_a_window_made_taller(toolbar_app) -> None:
+    """A window which was scrolled to a line near the end of the text, and then has room for more, shows the end at its bottom.
+
+    The line at its top is shown from its first row, so no row would be missing. A window fills the room
+    with whole lines all the same, and leaves the rows which no whole line fits in empty.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # Every line takes three rows.
+    lines = [f"line {index:03d} ".ljust(2 * columns + columns // 2, "x") for index in range(100)]
+
+    def script(keys) -> None:
+        keys.press("G", row=99, top=(92, 2))
+        keys.press("k", top=(92, 1))
+        keys.press("k", top=92)
+        resize(keys, rows=30, columns=columns)
+        assert keys.shown() == rows_of(lines, columns)[-28:]
+        keys.press("k", top=(90, 1))
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_scrolls_from_whole_lines_which_a_search_left_at_the_end_of_the_text(toolbar_app) -> None:
+    """A search which goes to the last line shows whole lines, with the rows which no whole line fits in empty.
+
+    Scrolling on from there changes nothing, and scrolling back fills those rows before it goes further back.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # Every line takes four rows, and the window has room for five of them and two rows more.
+    lines = [f"line {index:03d} ".ljust(3 * columns + columns // 2, "x") for index in range(40)]
+    rows = rows_of(lines, columns)
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        assert height == 22
+        keys.press("/line 039\n", row=39, top=35)
+        assert keys.shown() == [*rows[-20:], "", ""]
+        for key in ("j", " "):
+            keys.press(key, top=35)
+            assert keys.shown() == [*rows[-20:], "", ""]
+        keys.press("k", top=(34, 2))
+        assert keys.shown() == rows[-height:]
+        keys.press("k", top=(34, 1))
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_shows_the_end_of_the_text_under_a_line_which_fills_its_last_row(toolbar_app) -> None:
+    """A line which fills its last row has one more, for the space which ends it, and that row is never the first shown.
+
+    With room in the window for that row and all the lines after it, the line after it is as far as the text goes.
+    The row before would be at the top otherwise, with the last row of the text under the window.
+    """
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    lines = [f"before {index:03d}" for index in range(30)]
+    lines.append("y" * (2 * columns))
+    lines += [f"after {index:03d}" for index in range(21)]
+
+    def script(keys) -> None:
+        height = keys.pager.text.window.render_info.window_height
+        assert height == 22
+        keys.press("G", row=51, top=31)
+        assert keys.shown() == [*lines[31:], ""]
+        keys.press("k", top=(30, 1))
+        assert keys.shown() == ["y" * columns, "", *lines[31:-1]]
+        for key in ("j", "j", " "):
+            keys.press(key, top=31)
+            assert keys.shown() == [*lines[31:], ""]
+        keys.press("g", row=0, top=0)
+        keys.press(" ", top=21)
+        keys.press(" ", top=31)
+        assert keys.shown() == [*lines[31:], ""]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_keeps_its_place_in_a_wrapped_line_when_the_window_gets_wider(toolbar_app) -> None:
+    """The row at the top of the window is the one with the character which was first there, however many rows the line has."""
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    assert columns == 80
+    # Every line takes six rows of 80 columns, and three of 200.
+    lines = [f"line {index:03d} ".ljust(440, "x") for index in range(100)]
+
+    def script(keys) -> None:
+        for row in range(1, 6):
+            keys.press("j", top=(0, row))
+        resize(keys, rows=24, columns=200)
+        height = keys.pager.text.window.render_info.window_height
+        assert keys.pager._control.first_row == 2
+        assert keys.shown() == rows_of(lines, 200)[2 : 2 + height]
+        keys.press("j", top=1)
+        keys.press("k", top=(0, 2))
+        resize(keys, rows=24, columns=80)
+        assert keys.pager._control.first_row == 5
+        # A search which is given up puts the window back where it was, which was measured for another width.
+        keys.press("/line 050", top=50 - 2)
+        resize(keys, rows=24, columns=200)
+        keys.press("\x03", top=(0, 2))
+        assert keys.shown() == rows_of(lines, 200)[2 : 2 + height]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+@pytest.mark.parametrize(("rows", "columns"), [(30, 80), (24, 120)], ids=["taller", "wider"])
+def test_pager_shows_no_line_from_a_later_row_under_the_top_of_a_resized_window(toolbar_app, rows, columns) -> None:
+    """A window which comes to have room for more than the rest of the text shows the end of the text at its bottom.
+
+    The line which was at its top, from a row after its first, is then further down, where every row of it belongs.
+    """
+    app, pipe, _ = toolbar_app
+    # Every line takes four rows of 80 columns, and three of 120.
+    lines = [f"line {index:03d} ".ljust(300, "x") for index in range(100)]
+
+    def script(keys) -> None:
+        keys.press("G", row=99)
+        # Three rows up is a row after the second one of a line, which is a row after the first in a wider window too.
+        for _ in range(3):
+            keys.press("k")
+        assert keys.pager._control.first_row > 1
+        resize(keys, rows=rows, columns=columns)
+        height = keys.pager.text.window.render_info.window_height
+        assert height == rows - 2
+        assert keys.shown() == rows_of(lines, columns)[-height:]
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
 @pytest.mark.parametrize(("key", "pages"), [("b", 1.0), ("u", 0.5)], ids=["a page", "half a page"])
 def test_pager_pages_back_to_the_first_row_of_a_tall_line_before_the_line_above_it(toolbar_app, key, pages) -> None:
     """The rows of a line taller than the window which are above the window come before anything above the line.
@@ -1356,8 +1599,8 @@ def test_pager_scrolls_a_tall_line_of_wide_characters_by_the_rows_it_is_drawn_on
     drive_pager(app, pipe, "".join(chars) + "END", chop=False, script=script)
 
 
-def test_pager_shows_whole_lines_of_wide_characters_after_a_jump_to_the_end(toolbar_app) -> None:
-    """Lines which take a row more than their width divided by the window's are shown whole, down to the last."""
+def test_pager_shows_every_row_of_lines_of_wide_characters_after_a_jump_to_the_end(toolbar_app) -> None:
+    """Lines which take a row more than their width divided by the window's are shown to their last row, down to the last."""
     app, pipe, _ = toolbar_app
     columns, to_a_row = 79, 39
     app.main_session.output.size = Size(rows=24, columns=columns)
@@ -1367,14 +1610,14 @@ def test_pager_shows_whole_lines_of_wide_characters_after_a_jump_to_the_end(tool
     def script(keys) -> None:
         info = keys.pager.text.window.render_info
         assert {info.get_height_for_line(number) for number in range(len(lines))} == {4}
-        shown = info.window_height // 4
-        top = len(lines) - shown
-        keys.press("G", row=29, top=top)
-        rows = keys.shown()
-        assert rows[: 4 * shown] == [row for line in lines[top:] for row in (*[line[:to_a_row]] * 3, line[0])]
-        # One row up is the last row of the line above, which brings that line into the window.
-        keys.press("k", top=top - 1)
-        assert keys.shown()[:4] == [*[lines[top - 1][:to_a_row]] * 3, lines[top - 1][0]]
+        assert info.window_height == 22
+        rows = [row for line in lines for row in (*[line[:to_a_row]] * 3, line[0])]
+        # The window has room for five lines and the last two rows of the line above them.
+        top = len(lines) - 6
+        keys.press("G", row=29, top=(top, 2))
+        assert keys.shown() == rows[-22:]
+        keys.press("k", top=(top, 1))
+        assert keys.shown() == rows[-23:-1]
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 

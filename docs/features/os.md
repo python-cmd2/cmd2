@@ -86,6 +86,8 @@ The keys which scroll count rows of the screen, and a wrapped line takes more th
 the text up by one row, whether that row is a line of its own or one row of a wrapped line, and a
 page moves it by a screen less one row. A line taller than the screen is shown by itself while any
 row of it is at the top, so scrolling past its end brings the next line to the top all at once.
+Scrolling stops with the last row of the output at the bottom of the screen, which is also what `G`
+shows.
 
 Passing `chop=True` truncates lines longer than the screen width instead of wrapping them, and the
 hidden columns remain reachable with the left and right arrow keys. Unlike the default external

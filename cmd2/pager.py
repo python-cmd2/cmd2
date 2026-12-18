@@ -957,9 +957,18 @@ class _PagerControl(BufferControl):
             length = len(self._typed)
         cursor = content.cursor_position
         if not self.chop:
+            if self.first_row_line is not None:
+                starts = self.row_starts(self.first_row_line, width)
+                if width != self._width:
+                    # The rows of a line are other ones in a window of another width. The one to show the line
+                    # from is the one with the character which was the first shown.
+                    self.first_row = bisect_right(starts, self._first_character) - 1
+                # A search which is given up puts back a row which was counted for the width the window then had.
+                self.first_row = min(self.first_row, len(starts) - 1)
             self.first_row = self._scroll_rows(cursor, length, width, height)
             if self.first_row_line is not None:
                 self._first_character = self.row_starts(self.first_row_line, width)[self.first_row]
+            self._width = width
             return _WrappedContent(content, self, width, height)
         lines = document.lines
         if (cursor.y, cursor.x) != (len(lines) - 1, len(lines[-1])):
@@ -985,6 +994,11 @@ class _PagerControl(BufferControl):
         on is in the window whole, which is as far as a window scrolls to show it, and is shown from its first row once
         the window scrolls. Its rows from the cursor's on are shown either way.
 
+        A window which has become taller or wider can have more room than there is text from the line at its top
+        on. It fills that with the lines above, and would show that line under them with the rows above its first
+        one shown missing. So the text is then shown from as far down as last_top() says it goes, which is also
+        where a jump to the end of the text shows it from, and leaves no rows to spare under the text.
+
         The place after the end of a line is no character. It can be on a row of its own, which is not scrolled
         to: the row before that is what there is to show. A match at the cursor can end on a row further down,
         and is shown to its end for as long as that leaves the row it begins on in the window.
@@ -1001,6 +1015,11 @@ class _PagerControl(BufferControl):
             row = bisect_right(starts, cursor.x) - 1
         top = self.first_row_line
         if len(starts) <= height:
+            lines = self.buffer.document.lines
+            if (cursor.y, cursor.x) == (len(lines) - 1, len(lines[-1])):
+                # A jump to the end of the text put the cursor there.
+                self.first_row_line, first = self.last_top(width, height)
+                return first
             if top is None or top > cursor.y:
                 self.first_row_line = None
                 return 0
@@ -1011,10 +1030,50 @@ class _PagerControl(BufferControl):
                 if rows > height:
                     self.first_row_line = None
                     return 0
+            # A line has a row at least, so the end of the text is further down than the window reaches with
+            # more lines than it has rows from its top on, and those lines need not be measured to know that.
+            if len(lines) - top <= height and (top, first) > (end := self.last_top(width, height)):
+                self.first_row_line, first = end
             return first
         self.first_row_line = cursor.y
         last = bisect_right(starts, cursor.x + length - 1) - 1 if length else row
         return max(min(self.first_row, row, len(starts) - height), row + 1 - height, min(row, last + 1 - height), 0)
+
+    def show_from(self, line: int, row: int, width: int) -> None:
+        """Show a line at the top of the window from one of its rows, as a key which scrolls asks.
+
+        :param line: the line
+        :param row: the first row of it to show
+        :param width: how many columns the window has, which the row was counted for
+        """
+        self.first_row_line, self.first_row = line, row
+        self._first_character = self.row_starts(line, width)[row]
+
+    def last_top(self, width: int, height: int) -> tuple[int, int]:
+        """Return the line and the row of it at the top of the window when the end of the text is at its bottom.
+
+        Nothing is shown after a line taller than the window. So the line after the last of those is as far as the
+        window goes if the lines after it do not fill it, and so is the first line if the whole text does not.
+        A line which fills its last row has one more for the space which ends it. Nothing would be seen of the
+        line with that row at the top of the window, so the line after it is at the top instead. That row is the
+        last one of a line taller than the window all the same, which is scrolled to its end.
+
+        :param width: how many columns the window has
+        :param height: how many rows it has
+        """
+        lines = self.buffer.document.lines
+        left, number = height, len(lines) - 1
+        while number > 0 and (rows := len(self.row_starts(number, width))) < left:
+            left -= rows
+            number -= 1
+        starts = self.row_starts(number, width)
+        last = len(lines) - 1
+        if len(starts) > height:
+            return (number + 1, 0) if number < last else (number, len(starts) - height)
+        row = max(0, len(starts) - left)
+        if row and number < last and row == len(starts) - 1 and starts[row] == len(lines[number]):
+            return number + 1, 0
+        return number, row
 
     def preferred_height(
         self,
@@ -1557,20 +1616,6 @@ class Pager:
             starts = self._control.row_starts(number, info.window_width)
             return last - 1 if starts[last] == len(document.lines[number]) else last
 
-        def furthest() -> tuple[int, int]:
-            """Return the line and row at the top of the window which put the end of the text at its bottom.
-
-            Nothing is shown after a line taller than the window, so the line after the last of those is as far
-            as the window goes if the lines after it do not fill it.
-            """
-            left, number = info.window_height, document.line_count - 1
-            while number > 0 and not is_tall(number) and height(number) < left:
-                left -= height(number)
-                number -= 1
-            if is_tall(number):
-                return (number, last_row(number)) if number == document.line_count - 1 else (number + 1, 0)
-            return number, max(0, min(height(number) - left, last_row(number)))
-
         shown = self._window_shows_cursor(buffer, info)
         self._leave(buffer)
         line = start = window.vertical_scroll if shown else document.cursor_position_row
@@ -1579,6 +1624,10 @@ class Pager:
             row = self._control.first_row if line == self._control.first_row_line else 0
         elif self.chop:
             row = 0
+        elif buffer.cursor_position == len(document.text):
+            # No frame has shown where a jump to the end of the text takes the window, which is as far as it goes.
+            start, row = self._control.last_top(info.window_width, info.window_height)
+            line = start
         else:
             # No frame has shown where a jump or a search put the cursor, so the rows are counted from the one it is on.
             row = bisect_right(self._control.row_starts(line, info.window_width), document.cursor_position_col) - 1
@@ -1592,6 +1641,10 @@ class Pager:
         while target < 0 and line > 0:
             line -= 1
             target += height(line)
+        if line < start and not is_tall(line):
+            # Scrolling back has ended on the row a line has for the space which ends it, which is never the first
+            # one shown. The row before is, and not the line after, which a row back would never get past.
+            target = min(target, last_row(line))
         if line < start and target > 0 and is_tall(line) and (line < start - 1 or row > 0):
             # Scrolling back has ended inside a line taller than the window, with other lines or rows between it
             # and what was shown. The window shows that line without anything after it, so the rows just before
@@ -1609,24 +1662,32 @@ class Pager:
             target -= height(line)
             line += 1
         target = max(0, min(target, last_row(line)))
-        end = (line, target) if self.chop else furthest()
-        if (start, row) < end < (line, target):
-            # Scrolling stops with the end of the text at the bottom of the window.
-            line, target = end
-
         if self.chop:
             self._show_chopped(buffer, info, line, self._control.first_column)
             return
+        past_end = False
+        # A line has a row at least. So with more lines from the first one shown on than the window has rows, the
+        # end of the text is further down than the window reaches, and the last lines need not be measured for it.
+        if document.line_count - line <= info.window_height:
+            end = self._control.last_top(info.window_width, info.window_height)
+            if end < (line, target) and ((start, row) <= end or (line, target) < (start, row)):
+                # Scrolling stops with the end of the text at the bottom of the window, and goes no further from
+                # there. A search can leave the window further down, with whole lines in it and rows to spare under
+                # the last of them. Scrolling back from there fills those rows before it goes further back.
+                line, target = end
+            past_end = end < (line, target)
         # The cursor is put where the first row shown begins, which is where a search then starts. A window shows
         # a line taller than it is from the row its cursor is on, or from further up.
         column = self._control.row_starts(line, info.window_width)[target]
         buffer.cursor_position = document.translate_row_col_to_index(line, column)
         window.vertical_scroll = line
-        # A window shows the line it is told to start with from its first row, and moves it no further down than
-        # shows the end of the text at its bottom, as it does after a jump there. Lines are shown whole past that, and
-        # scrolling on changes nothing.
-        self._control.first_row = target if (line, target) <= end else 0
-        self._control.first_row_line = line
+        if past_end:
+            # Only a search leaves the window further down than the end of the text at its bottom. It shows whole
+            # lines then, and scrolling on from there changes nothing: a window moves the line it is told to start
+            # with no further down than shows the end of the text. Where that is, is the window's to say.
+            self._control.first_row_line, self._control.first_row = None, 0
+        else:
+            self._control.show_from(line, target, info.window_width)
         self._placed = (info, buffer.cursor_position)
         self._jumped = False
 

@@ -350,6 +350,10 @@ class _ToolbarBuffer:
             self._decoder.reset()
 
 
+class _NotRunningError(RuntimeError):
+    """The display is not running, and no error of its own stopped it, so there is nothing to change the UI state of."""
+
+
 class CommandToolbar:
     """Borrow the main prompt's application while a command runs on the main thread.
 
@@ -679,7 +683,7 @@ class CommandToolbar:
             # told, as it is when the display stops before it has answered.
             if self._error is not None:
                 raise self._error
-            raise RuntimeError("Toolbar is not running")
+            raise _NotRunningError("Toolbar is not running")
         while True:
             try:
                 value = result.result(timeout=0.1)
@@ -716,9 +720,10 @@ class CommandToolbar:
         """
         try:
             self._page(text, chop=chop)
-        except EOFError:
+        except (EOFError, _NotRunningError):
             # The terminal's input ended before the pager opened, which ends the display as an ordinary shutdown
-            # and not as a failure for the command to hear about. The text has not been shown.
+            # and not as a failure for the command to hear about. That can be before the pager was asked for, while
+            # the command was rendering the text, which leaves no display to ask. The text has not been shown.
             return False
         except BaseException as exc:
             if exc is not self._error:

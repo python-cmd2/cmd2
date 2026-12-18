@@ -2162,6 +2162,21 @@ def test_builtin_pager_eof_before_it_opens_leaves_the_text_unshown(toolbar_app, 
         assert not toolbar.page("line\n" * 100, chop=False)
 
 
+def test_builtin_pager_after_eof_leaves_the_text_unshown(toolbar_app, capsys) -> None:
+    """The terminal's input can end while a command runs, which then pages its output with no display left to do it."""
+    app, pipe, output = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        pipe.close()
+        toolbar._thread.join(timeout=2)
+        assert not toolbar._thread.is_alive()
+        assert toolbar._error is None
+        assert toolbar.page("line\n" * 100, chop=False) is False
+        app.poutput("after eof")
+    assert capsys.readouterr().err == ""
+    assert "after eof\n" in output.getvalue()
+
+
 def test_builtin_pager_does_not_capture_redirected_output(toolbar_app, monkeypatch, tmp_path) -> None:
     app, _, output = toolbar_app
     app.use_builtin_pager = True
