@@ -2125,7 +2125,7 @@ def test_erase_down_from_first_column_erases_what_erase_down_does(row) -> None:
     assert shown(command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN) == (kept + [" " * 20] * (24 - row), 0, row)
 
 
-def test_builtin_pager_eof_restores_prompt(toolbar_app) -> None:
+def test_builtin_pager_eof_restores_prompt(toolbar_app, capsys) -> None:
     app, pipe, output = toolbar_app
     layout = app.main_session.app.layout
 
@@ -2134,12 +2134,32 @@ def test_builtin_pager_eof_restores_prompt(toolbar_app) -> None:
             pipe.close()
 
     app.main_session.app.after_render += close_input
-    with pytest.raises(EOFError), app._command_toolbar_context():
-        app._command_toolbar.page("line\n" * 100, chop=False)
+    with app._command_toolbar_context():
+        # Losing the terminal's input while the pager is open ends the display as an ordinary shutdown, as it
+        # does while no pager is open. The pager had the text, so it counts as shown, and the command carries on.
+        assert app._command_toolbar.page("line\n" * 100, chop=False)
+        assert app._command_toolbar._error is None
+        app.poutput("after eof")
+    assert capsys.readouterr().err == ""
+    assert "after eof\n" in output.getvalue()
     assert app.main_session.app.layout is layout
     assert not app.main_session.app.full_screen
     assert not app.main_session.app.renderer.full_screen
     assert app.stdout is output
+
+
+def test_builtin_pager_eof_before_it_opens_leaves_the_text_unshown(toolbar_app, monkeypatch) -> None:
+    app, _, _ = toolbar_app
+
+    def input_ended(_func):
+        # The terminal's input ended before the UI thread answered, which ends the display without an error.
+        raise EOFError
+
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        monkeypatch.setattr(toolbar, "_call_in_ui", input_ended)
+        # Nothing has shown the text, so it is left for ppaged() to show some other way.
+        assert not toolbar.page("line\n" * 100, chop=False)
 
 
 def test_builtin_pager_does_not_capture_redirected_output(toolbar_app, monkeypatch, tmp_path) -> None:

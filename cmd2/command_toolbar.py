@@ -711,10 +711,15 @@ class CommandToolbar:
         :param text: what to show, rendered for a terminal of pager_columns() columns
         :param chop: True to cut lines off at the edge of the screen, False to wrap them
         :return: False if the display has stopped after an error, or stops after one while the pager is
-                 open, which leaves the text to be shown some other way; True otherwise
+                 open, or stops because the terminal's input ended before the pager opened, which leaves the
+                 text to be shown some other way; True otherwise
         """
         try:
             self._page(text, chop=chop)
+        except EOFError:
+            # The terminal's input ended before the pager opened, which ends the display as an ordinary shutdown
+            # and not as a failure for the command to hear about. The text has not been shown.
+            return False
         except BaseException as exc:
             if exc is not self._error:
                 raise
@@ -809,8 +814,14 @@ class CommandToolbar:
 
         try:
             self._call_in_ui(enter)
-            while not pager.closed.wait(0.1):
-                self._check_running()
+            try:
+                while not pager.closed.wait(0.1):
+                    self._check_running()
+            except EOFError:
+                # The terminal's input ended while the pager was open, which ends the display as an ordinary
+                # shutdown. Nothing more can be read of the text, so the pager is as good as closed, and the
+                # command carries on as it does when that happens while no pager is open.
+                pass
         finally:
             stopped = self._thread is None or not self._thread.is_alive()
             if not stopped:
