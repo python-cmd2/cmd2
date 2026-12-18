@@ -726,10 +726,10 @@ def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, session) -> N
     )
 
 
-def test_pager_resumes_with_raw_terminal_after_suspend(tmp_path) -> None:
+def test_pager_resumes_with_raw_terminal_after_suspend(session) -> None:
     """Ctrl-Z in the built-in pager, then fg, must bring the pager back, not echoed cursor reports."""
     suspend_and_resume(
-        tmp_path,
+        session,
         "    def do_page(self, statement):\n        self.ppaged('\\n'.join(f'line {n:04d}' for n in range(400)))\n",
         "page",
         lambda screen: any("q: quit" in line for line in screen.display),
