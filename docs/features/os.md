@@ -82,13 +82,10 @@ others, since the embedded pager shows no cursor. Its style is `Cmd2Style.PAGER_
 which a [theme](./theme.md#customizing-the-embedded-pager) can change. A match is in one line, so
 only the first line of text pasted into a search is searched for.
 
-The keys which scroll count rows of the screen, and a wrapped line takes more than one. The embedded
-pager shows a line which fits on the screen from its first row, so it scrolls past such a line all
-at once, when as many rows have been counted as the line has. `Down` pressed on a line which takes
-three rows therefore changes nothing on the screen until it is pressed for the third time, and a
-page forward can leave the screen as it was when the lines are about as tall as the screen. Only a
-line taller than the screen is scrolled a row at a time. Chopped output has none of this, since
-every line of it takes one row.
+The keys which scroll count rows of the screen, and a wrapped line takes more than one. `Down` moves
+the text up by one row, whether that row is a line of its own or one row of a wrapped line, and a
+page moves it by a screen less one row. A line taller than the screen is shown by itself while any
+row of it is at the top, so scrolling past its end brings the next line to the top all at once.
 
 Passing `chop=True` truncates lines longer than the screen width instead of wrapping them, and the
 hidden columns remain reachable with the left and right arrow keys. Unlike the default external

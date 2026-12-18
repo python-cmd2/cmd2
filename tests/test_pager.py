@@ -1061,9 +1061,38 @@ def test_pager_scrolls_wrapped_lines_after_a_jump_to_the_end(toolbar_app) -> Non
         shown = keys.pager.text.window.render_info.window_height // 3
         end = len(lines) - shown
         keys.press("G", row=99, top=end)
-        # One row up is the last row of the line above, which brings that line into the window.
-        keys.press("k", top=end - 1)
+        # One row up is the last row of the line above, which is shown from that row.
+        keys.press("k", top=(end - 1, 2))
         keys.press("j", top=end)
+
+    drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
+
+
+def test_pager_scrolls_a_wrapped_line_which_fits_in_the_window_a_row_at_a_time(toolbar_app) -> None:
+    """Every key which scrolls moves what is shown, wrapped lines included, and the window keeps the row it was scrolled to."""
+    app, pipe, _ = toolbar_app
+    columns = app.main_session.output.get_size().columns
+    # Every line takes three rows.
+    lines = [f"line {index:03d} ".ljust(2 * columns + columns // 2, "x") for index in range(100)]
+
+    def script(keys) -> None:
+        position = lambda: keys.pager.text.buffer.cursor_position  # noqa: E731
+        keys.press("j", top=(0, 1))
+        assert keys.shown()[0] == lines[0][columns : 2 * columns]
+        keys.press("j", top=(0, 2))
+        keys.press("j", top=1)
+        keys.press("k", top=(0, 2))
+        # A click on the line under the one which is shown from a later row is on the character shown there.
+        keys.press("\x1b[<0;3;2M", row=1, top=(0, 2))
+        assert position() == len(lines[0]) + 1 + 2
+        keys.press("j", top=1)
+        keys.press("j", top=(1, 1))
+        # A search which is given up leaves the window on the row it was on.
+        keys.press("/line 050", top=50 - 6)
+        keys.press("\x03", top=(1, 1))
+        # So does one which finds a match in the window.
+        keys.press("/line 003\n", row=3, top=(1, 1))
+        keys.press("k", top=1)
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
@@ -1072,9 +1101,9 @@ def test_pager_scrolls_wrapped_lines_after_a_jump_to_the_end(toolbar_app) -> Non
 def test_pager_shows_every_row_of_lines_of_different_heights(toolbar_app, forwards, backwards) -> None:
     """Scrolling through wrapped text, forwards or backwards, passes none of it without showing it.
 
-    The window shows a wrapped line which fits in it from its first row only. So a key which
-    scrolls cannot always move what is shown by exactly the rows it stands for, and whatever it
-    does instead must not take the window past text which it has not shown.
+    The window shows a line taller than it without anything after it. So a key which scrolls
+    cannot always move what is shown by exactly the rows it stands for, and whatever it does
+    instead must not take the window past text which it has not shown.
     """
     app, pipe, _ = toolbar_app
     # A small window, which takes few keys to scroll through.
@@ -1146,11 +1175,7 @@ def test_pager_shows_every_row_of_lines_of_different_heights(toolbar_app, forwar
 
 
 def test_pager_counts_a_page_from_the_row_at_the_top_of_the_window(toolbar_app) -> None:
-    """A page starts with the last row of the page before it, whatever was scrolled over to get there.
-
-    A page which ends inside a wrapped line shows that line from its first row. The rows of it which
-    the page went over are then on the screen still, so the next page is not counted from after them.
-    """
+    """A page starts with the last row of the page before it, and a page which ends inside a wrapped line shows it from there."""
     app, pipe, _ = toolbar_app
     columns = app.main_session.output.get_size().columns
     lines = [f"before {index:03d}" for index in range(14)]
@@ -1160,25 +1185,24 @@ def test_pager_counts_a_page_from_the_row_at_the_top_of_the_window(toolbar_app) 
     def script(keys) -> None:
         height = keys.pager.text.window.render_info.window_height
         assert height == 22
-        # 21 rows down is the eighth row of the wrapped line, which is shown from its first.
-        keys.press(" ", row=14, top=14)
-        # The window shows that line and the 12 after it. The last of them starts the next page.
-        keys.press(" ", top=14 + 12)
-        keys.press("b", top=14)
-        # Rows scrolled over one at a time are no different.
-        keys.press("j", top=14)
-        keys.press("j", top=14)
-        keys.press(" ", top=14 + 12)
+        # 21 rows down is the eighth row of the wrapped line, which is shown from that row.
+        keys.press(" ", row=14, top=(14, 7))
+        # The window shows the last three rows of that line and the 19 lines after it. The last of them
+        # starts the next page.
+        keys.press(" ", top=14 + 19)
+        keys.press("b", top=(14, 7))
+        # Rows are scrolled over one at a time, wrapped or not.
+        keys.press("j", top=(14, 8))
+        keys.press("j", top=(14, 9))
+        keys.press("j", top=15)
+        keys.press("k", top=(14, 9))
+        keys.press(" ", top=14 + 21)
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
 
-def test_pager_does_not_page_back_past_lines_it_has_not_shown(toolbar_app) -> None:
-    """A page back which ends inside a wrapped line starts with the line after it.
-
-    The window can show that line from its first row only, which is further back than the page
-    goes. The rows between the two would be shown by neither.
-    """
+def test_pager_pages_back_to_a_row_inside_a_wrapped_line(toolbar_app) -> None:
+    """A page back which ends inside a wrapped line shows it from the row the page goes back to."""
     app, pipe, _ = toolbar_app
     columns = app.main_session.output.get_size().columns
     lines = [f"before {index:03d}" for index in range(30)]
@@ -1192,10 +1216,10 @@ def test_pager_does_not_page_back_past_lines_it_has_not_shown(toolbar_app) -> No
         keys.press("G", top=end)
         # 21 rows back from line 49 is the eighth row of the wrapped line: 18 lines, and three of its rows.
         assert end == 49
-        keys.press("b", top=31)
-        # The line just above is the next one to show, and it is shown from its first row.
-        keys.press("k", top=30)
-        keys.press("j", top=31)
+        keys.press("b", top=(30, 7))
+        keys.press("k", top=(30, 6))
+        keys.press("j", top=(30, 7))
+        keys.press("b", top=16)
 
     drive_pager(app, pipe, "\n".join(lines), chop=False, script=script)
 
