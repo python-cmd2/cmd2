@@ -27,6 +27,12 @@
     - `Cmd.select()` now returns `None` when the selected entry's value is `None` in a terminal
       menu. Previously, the menu was displayed again each time that entry was selected. The numbered
       menu shown when there is no terminal already returned it.
+    - Redirection characters and command terminators inside quotes which are part of a larger
+      argument, such as the `;` in `--sep=";"` or the `|` in `--pattern='a|b'`, no longer end the
+      command or start a redirection. Previously, only an argument which began with a quote was left
+      alone. The quotes must have no whitespace between them, and they remain part of the argument,
+      so use `--sep ";"` to pass `;` by itself. A pair of apostrophes in one argument counts as
+      quotes too, so `say don't>can't` no longer redirects to a file named `can't`.
     - `@with_annotated` commands now receive a fresh empty list each time an `append`, `extend`, or
       `append_const` option without a default is omitted. Previously, a command which modified that
       list changed what later calls received.
