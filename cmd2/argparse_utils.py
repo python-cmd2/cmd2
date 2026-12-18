@@ -226,6 +226,8 @@ available on the resulting ``Action`` object to access its underlying attribute:
 
 import argparse
 import contextlib
+import copy
+import itertools
 import re
 import sys
 import threading
@@ -234,6 +236,7 @@ from collections.abc import (
     Callable,
     Generator,
     Iterable,
+    Iterator,
     Sequence,
 )
 from dataclasses import dataclass
@@ -693,6 +696,17 @@ class Cmd2ArgumentParser(argparse.ArgumentParser):
 
     # Thread-local storage shared by all parser instances (including subparsers)
     _thread_locals: ClassVar[_ParserThreadLocals] = _ParserThreadLocals()
+    _custom_subparsers_prog: bool = False
+
+    # Keep argparse's overloads for callers. At runtime argparse caches both explicit and
+    # generated prefixes in the same attribute, so remember which came from the application.
+    if not TYPE_CHECKING:
+
+        def add_subparsers(self, **kwargs: Any) -> "argparse._SubParsersAction":
+            """Add a subparsers action and remember any explicitly supplied usage prefix."""
+            action = super().add_subparsers(**kwargs)
+            self._custom_subparsers_prog = kwargs.get("prog") is not None
+            return action
 
     @contextlib.contextmanager
     def output_to(self, file: IO[str] | None) -> Generator[None]:
@@ -836,8 +850,28 @@ class Cmd2ArgumentParser(argparse.ArgumentParser):
         )
 
         # Inject the current positional state so add_subparsers() has the right context
-        temp_parser._actions = positionals
-        temp_parser._mutually_exclusive_groups = self._mutually_exclusive_groups
+        # Formatting a prefix can otherwise exhaust an iterator used for validation or enumerate
+        # billions of choices just to name a child parser. Bound the formatter's input without
+        # changing the actions used to parse commands.
+        max_prefix_choices = 1000
+        replacements = {}
+        for action in positionals:
+            if action.metavar is not None or action.choices is None:
+                continue
+            display = copy.copy(action)
+            display.choices = None  # let the formatter choose its usual metavar
+            if not isinstance(action.choices, Iterator):
+                sample = tuple(itertools.islice(action.choices, max_prefix_choices + 1))
+                if len(sample) <= max_prefix_choices:
+                    display.choices = sample
+            replacements[id(action)] = display
+
+        temp_parser._actions = [replacements.get(id(action), action) for action in positionals]
+        for group in self._mutually_exclusive_groups:
+            # argparse matches group members by action identity.
+            display_group = copy.copy(group)
+            display_group._group_actions = [replacements.get(id(action), action) for action in group._group_actions]
+            temp_parser._mutually_exclusive_groups.append(display_group)
 
         # Call add_subparsers() to build _prog_prefix
         return temp_parser.add_subparsers()._prog_prefix
@@ -869,6 +903,9 @@ class Cmd2ArgumentParser(argparse.ArgumentParser):
         # Update _prog_prefix. This ensures that any subcommands added later via
         # add_parser() will have the correct prog value.
         subparsers_action._prog_prefix = self._build_subparsers_prog_prefix(positionals)
+        self._custom_subparsers_prog = (
+            type(self)._build_subparsers_prog_prefix is not Cmd2ArgumentParser._build_subparsers_prog_prefix
+        )
 
         # subparsers_action._name_parser_map includes aliases. Since primary names are inserted
         # first, we skip already updated parsers to ensure primary names are used in 'prog'.
