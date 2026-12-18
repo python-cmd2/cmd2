@@ -1,0 +1,96 @@
+# MCP Server
+
+A running `cmd2` application can tell an assistant which commands are available, how to call them,
+and which aliases the person at the prompt can type. It exposes three read-only tools over the
+[Model Context Protocol](https://modelcontextprotocol.io) (MCP). The assistant can use them to
+suggest a command line for the person to review and run.
+
+## Enable the server
+
+Install the optional MCP extra in the application's environment.
+
+```shell
+pip install "cmd2[mcp]"
+```
+
+Pass a port to [cmd2.Cmd][] to serve command descriptions over Streamable HTTP.
+
+```python
+import cmd2
+
+
+class App(cmd2.Cmd):
+    def __init__(self) -> None:
+        super().__init__(mcp_port=8765, mcp_name="My console", mcp_leave_out={"internal"})
+
+    def preloop(self) -> None:
+        super().preloop()
+        if self.mcp_url:
+            self.poutput(f"Connect your MCP client to {self.mcp_url}")
+
+
+if __name__ == "__main__":
+    App().cmdloop()
+```
+
+With these settings, the URL is `http://127.0.0.1:8765/mcp`. Specify port `0` to let the system
+choose a free port. The default, `mcp_port=None`, disables MCP entirely, so a base installation can
+run the same application without the extra. `mcp_name` identifies the server to clients.
+`mcp_leave_out` excludes named top-level commands and their subcommands from discovery.
+
+The outermost [cmd2.Cmd.cmdloop][] starts the listener before the preloop hooks and stops it when
+the loop exits. If startup fails, the application reports the reason and the prompt remains usable.
+[cmd2.Cmd.mcp_url][] gives the URL while the server is listening. [cmd2.Cmd.mcp_status][] returns
+lines suitable for display, including startup problems and the state of the command description.
+
+While any `cmd2` MCP server is running, records on the process-wide `mcp` and `uvicorn` loggers stop
+propagating to the root logger so they do not interrupt the prompt. `mcp_status()` includes recent
+records from these loggers across all server runs in the process. Handlers attached directly to
+either logger still receive records. To keep a log, configure a file handler before starting the
+server. When the last server worker exits, `cmd2` restores the original propagation settings.
+
+## Discover commands
+
+- `list_commands` groups visible commands by help category and includes summaries, subcommands, help
+  topics, and rules for entering command lines.
+- `describe_command` takes a command or subcommand path such as `server tag add`. It returns usage,
+  help, and argument details such as required flags, static choices, and parser defaults. For
+  commands without a parser, it returns the docstring. It identifies dynamic choices without calling
+  application completers or choices providers.
+- `list_shortcuts_aliases_macros` lists shortcuts and the current definitions of aliases and macros.
+
+Each tool reads a snapshot built on the application's command thread. The first snapshot includes
+changes made in `preloop()`. It refreshes after the application's top-level `pre_prompt()` returns
+and after the outermost [cmd2.Cmd.onecmd_plus_hooks][] finishes, including when input comes from a
+file or pipe. When a script loads a command set, clients see its commands once the whole script
+finishes. If a refresh fails, clients can still use the last successful snapshot and inspect its
+`stale_reason`.
+
+Hidden, disabled, and explicitly excluded commands are omitted from command discovery. The listener
+binds to IPv4 loopback and has no authentication. Other users and processes on the same machine can
+read the published metadata, including help text, parser defaults, and alias and macro expansions.
+Check those values for secrets before enabling discovery. Excluding a command does not redact an
+alias or macro that mentions it.
+
+## Embedded command loops
+
+An application that supplies its own loop can manage the listener explicitly. Configure a port when
+constructing the application, then call `mcp_start()` on the command thread so it can read the
+application's parsers. Run commands through `onecmd_plus_hooks()` to refresh the snapshot after each
+command. When you start the listener yourself, you also own its shutdown, including if you call
+`cmdloop()` while it is running.
+
+```python
+import cmd2
+
+app = cmd2.Cmd(mcp_port=0)
+try:
+    app.mcp_start()
+    print(app.mcp_url)
+    app.onecmd_plus_hooks("help")
+finally:
+    app.mcp_stop()
+```
+
+To try a client against an application with nested subcommands and a plugin, run the
+[Fleet console example](../examples/mcp_server.md).

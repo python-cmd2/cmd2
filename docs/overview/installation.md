@@ -49,6 +49,9 @@ $ pip install cmd2
 
 This will install the required 3rd-party dependencies, if necessary.
 
+For applications that enable the [MCP server](../features/mcp_server.md), install the `mcp` extra
+with `pip install "cmd2[mcp]"`.
+
 ## Install from GitHub {: #github }
 
 The latest version of `cmd2` can be installed directly from the main branch on :simple-github:
