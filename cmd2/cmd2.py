@@ -583,8 +583,10 @@ class Cmd:
         # to ensure they modify the correct session state.
         self.active_session = self.main_session
         self._command_toolbar: command_toolbar.CommandToolbar | None = None
-        # Suspensions can nest or overlap across threads, even when there is no toolbar.
-        self._toolbar_suspensions: set[object] = set()
+        # A temporary display reserves the terminal from before start() until stop() has restored it.
+        self._pager_condition = threading.Condition()
+        self._pager_display: command_toolbar.CommandToolbar | None = None
+        self._toolbar_suspensions = 0
         # Set once a toolbar fails to start, so the failure is reported only once
         self._command_toolbar_disabled = False
 
@@ -678,6 +680,8 @@ class Cmd:
 
         # Set once the built-in pager could not be given a display of its own, which is then not tried again.
         self._pager_display_disabled = False
+        # None outside a command. A callback failure after startup only affects the current command.
+        self._pager_failed_in_command: bool | None = None
 
         # Set the pager(s) for use when displaying output using a pager
         if sys.platform.startswith("win"):
@@ -2063,11 +2067,10 @@ class Cmd:
 
         The built-in pager is used where ``use_builtin_pager`` is True, which it is by default if
         the bottom toolbar is enabled, and on Windows. While the bottom toolbar is running, the
-        built-in pager keeps it visible and refreshing. Where none is running, such as in an
-        application without one or outside the command loop, the pager is given a display of its
-        own for as long as it is open. Set ``use_builtin_pager=False`` to use the configured
-        external ``pager`` or ``pager_chop`` command instead; external pagers temporarily hide the
-        toolbar.
+        built-in pager keeps it visible and refreshing. Otherwise the pager opens its own display
+        as needed. Without a toolbar, output that fits on the screen is written directly, preserving
+        ``end``. Set ``use_builtin_pager=False`` to use the configured external ``pager`` or ``pager_chop``
+        command. External pagers temporarily hide the toolbar.
 
         The external pager is also used inside ``suspend_bottom_toolbar()``, while the main prompt,
         ``read_input()``, ``read_secret()`` or ``select()`` waits for input, and where prompt-toolkit
@@ -2119,7 +2122,7 @@ class Cmd:
         builtin_pager = None
         columns = None
         if self.use_builtin_pager and functional_terminal and can_block:
-            if toolbar is not None and toolbar.is_active:
+            if toolbar is not None and toolbar is not self._pager_display and toolbar.is_active:
                 builtin_pager = toolbar
                 columns = toolbar.pager_columns()
             elif self._can_start_pager_display():
@@ -2337,27 +2340,37 @@ class Cmd:
         terminal UIs, or subprocesses that inherit the terminal. cmd2 automatically suspends
         its toolbar for its own input prompts, external pagers, and shell commands.
 
-        Even without a toolbar, this prevents the built-in pager from opening its own display
-        until all suspensions end. During that time, ``ppaged()`` uses the external pager.
+        If the built-in pager is opening or using its own display on another thread, entering
+        this context closes that display and waits for the terminal to be restored. The pager
+        stays closed on exit. Until all suspensions end, ``ppaged()`` uses the external pager.
         """
         # Secondary prompts use this context too. They share the main prompt's terminal, but run
         # their own applications, so the main application's is_running flag cannot detect them.
-        suspension = object()
-        self._toolbar_suspensions.add(suspension)
+        with self._pager_condition:
+            self._toolbar_suspensions += 1
         try:
-            toolbar = self._command_toolbar
+            with self._pager_condition:
+                # A temporary display ends with the pager. Let its owner restore the application
+                # and streams before handing over the terminal. There is nothing to resume.
+                if self._pager_display is not None:
+                    self._pager_display.pager_close_requested.set()
+                    self._pager_condition.wait_for(lambda: self._pager_display is None)
+                toolbar = self._command_toolbar
             with toolbar.suspend() if toolbar is not None else contextlib.nullcontext():
                 yield
         finally:
-            self._toolbar_suspensions.remove(suspension)
+            with self._pager_condition:
+                self._toolbar_suspensions -= 1
 
     def _can_start_pager_display(self) -> bool:
         """Whether the built-in pager can borrow the main prompt's terminal for a display of its own."""
         return (
             self._command_toolbar is None
+            and self._pager_display is None
             and not self._toolbar_suspensions
             and not self._command_toolbar_disabled
             and not self._pager_display_disabled
+            and not self._pager_failed_in_command
             and self._is_tty_session(self.main_session)
             and not self._is_dumb_terminal_session(self.main_session)
             and not self.main_session.app.is_running
@@ -2377,27 +2390,45 @@ class Cmd:
         :return: False if the display could not start, or the text was not shown for a reason which
                  CommandToolbar.page() gives; True otherwise
         """
-        # A prompt may have taken the terminal while Rich rendered the output.
-        if not self._can_start_pager_display():
-            return False
-
+        # A prompt may have taken the terminal while Rich rendered the output. Reserve it before
+        # starting the UI thread, without holding the condition while waiting for a render.
+        with self._pager_condition:
+            if not self._can_start_pager_display():
+                return False
+            self._pager_display = display
         try:
-            with self.sigint_protection:
-                display.start()
-        except Exception as exc:  # noqa: BLE001
-            self._disable_pager_display(exc)
-            return False
-
-        # For as long as it runs, this is the display whose loop draws on the terminal, as the toolbar's is.
-        self._command_toolbar = display
-        try:
-            return display.page(text, chop=chop)
-        finally:
-            with self.sigint_protection:
+            # The toolbar's output proxy ends an unfinished line when the display stops. Write
+            # directly when no toolbar needs measuring and the output needs no pager.
+            if self.main_session.bottom_toolbar is None:
                 try:
+                    size = display.app.output.get_size()
+                except Exception as exc:  # noqa: BLE001
+                    self._disable_pager_display(exc)
+                    return False
+                if display.write_if_fits(text, size, chop=chop):
+                    return True
+
+            try:
+                with self.sigint_protection:
+                    display.start()
+            except Exception as exc:  # noqa: BLE001
+                self._disable_pager_display(exc)
+                return False
+
+            self._command_toolbar = display
+            try:
+                return display.page(text, chop=chop)
+            finally:
+                with self.sigint_protection:
                     display.stop()
-                finally:
+        finally:
+            with self._pager_condition:
+                if display.failed and self._pager_failed_in_command is not None:
+                    self._pager_failed_in_command = True
+                if self._command_toolbar is display:
                     self._command_toolbar = None
+                self._pager_display = None
+                self._pager_condition.notify_all()
 
     @contextlib.contextmanager
     def _command_toolbar_context(self) -> Generator[None]:
@@ -3326,6 +3357,8 @@ class Cmd:
         """
         stop = False
         statement = None
+        previous_pager_failure = self._pager_failed_in_command
+        self._pager_failed_in_command = False
 
         try:
             # Convert the line into a Statement
@@ -3430,6 +3463,8 @@ class Cmd:
                 raise ex.wrapped_ex from None
             except Exception as ex:  # noqa: BLE001
                 self.pexcept(ex)
+            finally:
+                self._pager_failed_in_command = previous_pager_failure
 
         return stop
 

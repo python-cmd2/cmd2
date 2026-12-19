@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, TextIO, TypeVar, cast
 
 from prompt_toolkit.application import Application, create_app_session, run_in_terminal
 from prompt_toolkit.cache import SimpleCache
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.filters import Condition, to_filter
 from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
@@ -384,6 +385,8 @@ class CommandToolbar:
         self._keys: list[KeyPress] = []
         self._error: BaseException | None = None
         self._ready = threading.Event()
+        # A temporary display can be asked to give up the terminal even while it is starting.
+        self.pager_close_requested = threading.Event()
         self._thread: threading.Thread | None = None
         self._streams: list[ToolbarStream] = []
         self._proxy: StdoutProxy | None = None
@@ -695,6 +698,11 @@ class CommandToolbar:
         """Whether the display currently owns the terminal."""
         return self._proxy is not None and self.app.is_running
 
+    @property
+    def failed(self) -> bool:
+        """Whether the display reported an error after startup."""
+        return self._failed
+
     def _call_in_ui(self, func: Callable[[], _R]) -> _R:
         """Change UI state on its event loop, propagating failures to the command."""
         result: Future[_R] = Future()
@@ -745,6 +753,15 @@ class CommandToolbar:
     def pager_columns(self) -> int:
         """Return how many columns of a line page() shows on a row, which is the width to render text for it at."""
         return text_columns(self.app.output.get_size().columns)
+
+    def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
+        """Write text directly if it fits above the toolbar, or on the whole screen where there is none."""
+        if not output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
+            return False
+        # A legacy console shows escape sequences as text when written directly.
+        self.cmd.stdout.write(writable(text, styled=not is_legacy_console(self.app.output)))
+        self.cmd.stdout.flush()
+        return True
 
     def page(self, text: str, *, chop: bool) -> bool:
         """Show a pager above the same toolbar without starting another input reader.
@@ -798,11 +815,7 @@ class CommandToolbar:
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.
         toolbar_height = self._call_in_ui(measure_toolbar)
-        if output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
-            # The pager draws styles without writing their escape sequences, which a legacy console shows
-            # as text. This is not drawn by the pager. Nor does it leave out any other sequence, as the pager does.
-            self.cmd.stdout.write(writable(text, styled=not is_legacy_console(self.app.output)))
-            self.cmd.stdout.flush()
+        if self.write_if_fits(text, size, chop=chop, toolbar_height=toolbar_height):
             return
 
         pager = Pager(text, chop=chop)
@@ -821,6 +834,8 @@ class CommandToolbar:
 
         def enter() -> None:
             nonlocal entered
+            if self.pager_close_requested.is_set():
+                raise _NotRunningError("The terminal was requested before the pager opened")
             entered = True
             self.app.renderer.erase()
             own_screen.enter_context(erasing_from_the_second_column(self.app.renderer))
@@ -859,6 +874,8 @@ class CommandToolbar:
             try:
                 while not pager.closed.wait(0.1):
                     self._check_running()
+                    if self.pager_close_requested.is_set():
+                        break
             except EOFError:
                 # The terminal's input ended while the pager was open, which ends the display as an ordinary
                 # shutdown. Nothing more can be read of the text, so the pager is as good as closed, and the

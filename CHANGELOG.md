@@ -31,15 +31,19 @@
         - `chop=True` truncates long lines and scrolls them sideways on every platform, including
           Windows, where the default external pager (`more`) always wraps. A chopped line which goes
           on to the right is marked with `>`, as in `less`.
-        - Output which already fits on the screen is printed directly rather than paged.
+        - When the output fits on the screen, `ppaged()` prints it directly. Without a toolbar, it
+          honors `end=""` so the next write can continue on the same line.
         - The pager takes over the whole screen, so unlike the default `less -RXF`, it leaves none
           of the output in the terminal's scrollback once it is closed.
         - Set `self.use_builtin_pager = True` to use the built-in pager on any platform, with or
           without a toolbar. Set it to `False` to use the external `pager`/`pager_chop` commands.
           This remains the default on macOS and Linux when the toolbar is disabled.
         - `ppaged()` uses the external pager while a prompt is waiting for input or inside
-          `suspend_bottom_toolbar()`, even without a toolbar. If the built-in pager cannot measure
-          or start its own display, cmd2 reports the error once and uses the external pager.
+          `suspend_bottom_toolbar()`, even without a toolbar. If the built-in pager has its own
+          display, suspension closes it before handing over the terminal.
+        - If the built-in pager cannot measure or start its own display, cmd2 reports the error once
+          and uses the external pager. If the toolbar fails after startup, cmd2 uses the external
+          pager for the rest of that command.
         - A theme can change two new styles: `Cmd2Style.PAGER_SEARCH_CURRENT`, for the search match
           the pager last went to, and `Cmd2Style.PAGER_LINE_CONTINUES`, for the `>` on a chopped
           line.

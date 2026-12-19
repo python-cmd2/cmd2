@@ -190,10 +190,13 @@ with self.suspend_bottom_toolbar():
     answer = input("Continue? ")
 ```
 
-Use this context even if your application has no toolbar. It prevents the built-in pager from
-opening a display while your code uses the terminal. If you nest these contexts, the pager can open
-its own display again only after the outermost context exits. Calls to `ppaged()` during the
-suspension use the [external pager](./os.md#external-pagers).
+Use this context even if your application has no toolbar. If the built-in pager is opening or using
+a display of its own on another thread, `suspend_bottom_toolbar()` waits for that display to close
+before your code runs. Leaving the context does not reopen the pager.
+
+Calls to `ppaged()` during the suspension use the [external pager](./os.md#external-pagers). If
+suspensions nest or overlap, the built-in pager can open its own display again only after all
+suspensions end.
 
 Suspending matters for subprocesses even when they only print. While the toolbar is displayed, the
 terminal is in raw mode, so the kernel generates no signals from keystrokes. cmd2 sends `Ctrl-C` on
