@@ -1,10 +1,12 @@
 """Command toolbar lifecycle and terminal integration tests."""
 
+import contextlib
 import gc
 import sys
 import threading
 import time
 import weakref
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from types import SimpleNamespace
@@ -102,6 +104,74 @@ def test_command_toolbar_draws_nothing_where_the_prompt_is_drawn_for_a_dumb_term
         app.ppaged("row\n" * 200)
     assert page.called is drawn
     assert external.called is not drawn
+
+
+class CookedModeSpy:
+    """Stands in for the input's cooked_mode(), and records whether the terminal is in cooked mode."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+
+    @contextlib.contextmanager
+    def __call__(self) -> Iterator[None]:
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+
+
+def test_command_toolbar_keeps_the_terminal_raw_while_it_writes_above_the_toolbar(toolbar_app) -> None:
+    """Output goes above the toolbar with the terminal left raw, and not put in cooked mode as run_in_terminal() does.
+
+    In cooked mode the terminal driver itself acts on a Ctrl-Z or Ctrl-C typed meanwhile, and echoes what is typed. Such a
+    Ctrl-Z stops the job without waiting for the reply to a cursor position request, which then reaches the shell.
+    """
+    app, pipe, output = toolbar_app
+    # The input is given back as it was.
+    with app._command_toolbar_context():
+        assert "cooked_mode" in vars(pipe)
+    assert "cooked_mode" not in vars(pipe)
+    cooked = CookedModeSpy()
+    written_cooked = []
+    write = output.write
+
+    def record(data: str) -> int:
+        if "command output" in data:
+            written_cooked.append(cooked.depth > 0)
+        return write(data)
+
+    with (
+        mock.patch.object(pipe, "cooked_mode", cooked),
+        mock.patch.object(output, "write", record),
+    ):
+        with app._command_toolbar_context():
+            app.poutput("command output")
+        assert pipe.cooked_mode is cooked
+    assert written_cooked == [False]
+
+
+def test_command_toolbar_still_hands_the_terminal_over_in_cooked_mode_to_stop(toolbar_app) -> None:
+    """Ctrl-Z stops the job with the terminal in cooked mode, for a shell which does not set its own modes."""
+    app, pipe, _ = toolbar_app
+    cooked = CookedModeSpy()
+    stopped_cooked = []
+    stopped = threading.Event()
+
+    def stop(_suspend_group: bool = True) -> None:
+        stopped_cooked.append(cooked.depth > 0)
+        stopped.set()
+
+    with (
+        mock.patch.object(pipe, "cooked_mode", cooked),
+        mock.patch.object(command_toolbar, "suspend_process_group", stop),
+        app._command_toolbar_context(),
+    ):
+        ui = app._command_toolbar.app
+        ui.loop.call_soon_threadsafe(ui.suspend_to_background)
+        assert stopped.wait(2)
+    assert stopped_cooked == [True]
+    assert cooked.depth == 0
 
 
 def test_command_toolbar_redirected_output(toolbar_app, tmp_path) -> None:
