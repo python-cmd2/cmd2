@@ -91,6 +91,7 @@ from prompt_toolkit.output import DummyOutput, Output, create_output
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.shortcuts import CompleteStyle, PromptSession, choice
 from prompt_toolkit.styles import DynamicStyle
+from prompt_toolkit.utils import is_dumb_terminal
 from rich.console import (
     Group,
     JustifyMethod,
@@ -2067,9 +2068,10 @@ class Cmd:
         toolbar.
 
         The external pager is also used where the built-in one cannot have a display: while the
-        toolbar is suspended, while a prompt has the terminal, and for the rest of a command whose
-        toolbar stopped after an error. If that happens while the built-in pager is open, the
-        output is paged again with the external pager, as it was rendered for the built-in one.
+        toolbar is suspended, while a prompt has the terminal, in a terminal whose ``TERM`` is
+        ``dumb`` or ``unknown``, and for the rest of a command whose toolbar stopped after an error.
+        If that happens while the built-in pager is open, the output is paged again with the
+        external pager, as it was rendered for the built-in one.
 
         The built-in pager keeps the last column of each row free, so output is rendered for one
         column less than its window has. A ``width`` in ``rich_print_kwargs`` narrower than that
@@ -2113,7 +2115,8 @@ class Cmd:
 
         # Where there is no such display, the pager is given one for as long as it is open, as an external pager is
         # given the terminal. A toolbar which has stepped aside, or has stopped after an error, is a display which
-        # something else has the terminal of, and the external pager is used as it is with use_builtin_pager off.
+        # something else has the terminal of, and the external pager is used as it is with use_builtin_pager off. So is
+        # it in a dumb terminal, where the command loop starts no display either.
         own_display: command_toolbar.CommandToolbar | None = None
         if (
             self.use_builtin_pager
@@ -2122,6 +2125,7 @@ class Cmd:
             and can_block
             and not self._pager_display_disabled
             and self._is_tty_session(self.main_session)
+            and not self._is_dumb_terminal_session(self.main_session)
             and not self.main_session.app.is_running
         ):
             try:
@@ -2384,6 +2388,7 @@ class Cmd:
             or self._command_toolbar_disabled
             or self.main_session.bottom_toolbar is None
             or not self._is_tty_session(self.main_session)
+            or self._is_dumb_terminal_session(self.main_session)
         ):
             yield
             return
@@ -3991,6 +3996,18 @@ class Cmd:
         # tests to inject PipeInput for programmatic interaction even if paired with
         # a DummyOutput.
         return not isinstance(session.input, DummyInput)
+
+    @staticmethod
+    def _is_dumb_terminal_session(session: PromptSession[str]) -> bool:
+        """Determine if prompt-toolkit draws the session's prompt as it does for a dumb terminal.
+
+        It then draws a plain prompt, without moving the cursor, and leaves out the bottom toolbar. It does so where
+        TERM names a dumb terminal, such as Emacs's shell mode, and the session was given no output of its own, which
+        is how cmd2 makes one whose stdout is sys.stdout. Such a terminal cannot follow what a display of cmd2's own
+        would draw either.
+        """
+        # PromptSession.prompt() makes the same test, of an attribute which it has no public name for.
+        return session._output is None and is_dumb_terminal()
 
     @command_toolbar.suspend_toolbar
     def _read_raw_input(

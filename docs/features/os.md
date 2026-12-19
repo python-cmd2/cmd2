@@ -181,6 +181,8 @@ the setting in the cases where the built-in pager cannot have that display:
   does. The built-in pager closes if that happens while output is being paged, and `ppaged()` then
   shows that output with the external pager, so none of it is lost.
 - **A prompt is waiting for input,** and the output is paged from another thread.
+- **The terminal is a [dumb one](./prompt.md#commands-that-take-over-the-terminal),** whose `TERM`
+  is `dumb` or `unknown`, and which cannot move its cursor.
 - **The display could not be started.** `cmd2` says why once, and does not try again.
 
 The external pager is the command in `self.pager`, or `self.pager_chop` when chopping long lines:

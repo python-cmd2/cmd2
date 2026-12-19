@@ -203,4 +203,9 @@ ended there, so whatever comes next starts on a new line.
 The command toolbar is used by the interactive command loop, including startup commands and scripts
 launched from that loop. It is disabled for non-interactive input. Calls to `onecmd_plus_hooks()`
 outside the command loop do not start a toolbar. The one exception is the built-in pager, which
-shows the toolbar for as long as it is open, there as anywhere.
+shows the toolbar there too, for as long as it is open.
+
+In a terminal whose `TERM` is `dumb` or `unknown`, such as the shell mode of Emacs, `prompt-toolkit`
+draws a plain prompt without the toolbar, since such a terminal cannot move its cursor. `cmd2` then
+shows no toolbar while commands run either, and `ppaged()` uses the external pager. This does not
+apply where `self.stdout` is not `sys.stdout`, since `prompt-toolkit` then draws the prompt in full.

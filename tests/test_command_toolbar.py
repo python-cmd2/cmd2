@@ -1,10 +1,12 @@
 """Command toolbar lifecycle and terminal integration tests."""
 
+import contextlib
 import gc
 import sys
 import threading
 import time
 import weakref
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from types import SimpleNamespace
@@ -64,6 +66,112 @@ def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
     assert app.stdout is output
     assert sys.stdout is output
     assert app._command_toolbar is None
+
+
+@pytest.mark.parametrize(
+    ("term", "own_output", "drawn"),
+    [
+        pytest.param("dumb", False, False, id="dumb"),
+        pytest.param("unknown", False, False, id="unknown"),
+        pytest.param("DUMB", False, False, id="DUMB"),
+        pytest.param("xterm", False, True, id="xterm"),
+        # prompt-toolkit judges the terminal by TERM only where a session has no output of its own.
+        pytest.param("dumb", True, True, id="dumb, but an output of its own"),
+    ],
+)
+def test_command_toolbar_draws_nothing_where_the_prompt_is_drawn_for_a_dumb_terminal(
+    toolbar_app, monkeypatch, term, own_output, drawn
+) -> None:
+    """A terminal which prompt-toolkit takes for a dumb one is given a plain prompt, with no toolbar.
+
+    Such a terminal cannot follow the cursor movement which a display draws with, so none is started while a command
+    runs either, and the built-in pager, which draws on that display, is not used.
+    """
+    app, pipe, _ = toolbar_app
+    if not own_output:
+        # As cmd2 makes its session where its stdout is sys.stdout, with no output of its own. This one writes to the
+        # output of the app session which the fixture made.
+        app.main_session = PromptSession(input=pipe, bottom_toolbar="STATUS", refresh_interval=0.01)
+    app.use_builtin_pager = True
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.setattr(app, "stdin", Terminal())
+    with (
+        mock.patch("subprocess.Popen") as external,
+        mock.patch.object(command_toolbar.CommandToolbar, "page", return_value=True) as page,
+        app._command_toolbar_context(),
+    ):
+        assert (app._command_toolbar is not None) is drawn
+        app.ppaged("row\n" * 200)
+    assert page.called is drawn
+    assert external.called is not drawn
+
+
+class CookedModeSpy:
+    """Stands in for the input's cooked_mode(), and records whether the terminal is in cooked mode."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+
+    @contextlib.contextmanager
+    def __call__(self) -> Iterator[None]:
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+
+
+def test_command_toolbar_keeps_the_terminal_raw_while_it_writes_above_the_toolbar(toolbar_app) -> None:
+    """Output goes above the toolbar with the terminal left raw, and not put in cooked mode as run_in_terminal() does.
+
+    In cooked mode the terminal driver itself acts on a Ctrl-Z or Ctrl-C typed meanwhile, and echoes what is typed. Such a
+    Ctrl-Z stops the job without waiting for the reply to a cursor position request, which then reaches the shell.
+    """
+    app, pipe, output = toolbar_app
+    # The input is given back as it was.
+    with app._command_toolbar_context():
+        assert "cooked_mode" in vars(pipe)
+    assert "cooked_mode" not in vars(pipe)
+    cooked = CookedModeSpy()
+    written_cooked = []
+    write = output.write
+
+    def record(data: str) -> int:
+        if "command output" in data:
+            written_cooked.append(cooked.depth > 0)
+        return write(data)
+
+    with (
+        mock.patch.object(pipe, "cooked_mode", cooked),
+        mock.patch.object(output, "write", record),
+    ):
+        with app._command_toolbar_context():
+            app.poutput("command output")
+        assert pipe.cooked_mode is cooked
+    assert written_cooked == [False]
+
+
+def test_command_toolbar_still_hands_the_terminal_over_in_cooked_mode_to_stop(toolbar_app) -> None:
+    """Ctrl-Z stops the job with the terminal in cooked mode, for a shell which does not set its own modes."""
+    app, pipe, _ = toolbar_app
+    cooked = CookedModeSpy()
+    stopped_cooked = []
+    stopped = threading.Event()
+
+    def stop(_suspend_group: bool = True) -> None:
+        stopped_cooked.append(cooked.depth > 0)
+        stopped.set()
+
+    with (
+        mock.patch.object(pipe, "cooked_mode", cooked),
+        mock.patch.object(command_toolbar, "suspend_process_group", stop),
+        app._command_toolbar_context(),
+    ):
+        ui = app._command_toolbar.app
+        ui.loop.call_soon_threadsafe(ui.suspend_to_background)
+        assert stopped.wait(2)
+    assert stopped_cooked == [True]
+    assert cooked.depth == 0
 
 
 def test_command_toolbar_redirected_output(toolbar_app, tmp_path) -> None:
@@ -1580,10 +1688,10 @@ def test_builtin_pager_with_a_display_of_its_own_is_given_output_rendered_for_th
     assert {su.str_width(line) for line in lines} == {pager_columns - 1}
 
 
-def external_pager_only(app, monkeypatch) -> None:
+def external_pager_only(app, monkeypatch, term: str = "xterm") -> None:
     """Page long output where the built-in pager is asked for, and require that only the external one is started."""
     monkeypatch.setattr(app, "stdin", Terminal())
-    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("TERM", term)
     with (
         mock.patch.object(command_toolbar.CommandToolbar, "start") as start,
         mock.patch("subprocess.Popen") as external,
@@ -1614,6 +1722,15 @@ def test_builtin_pager_is_given_no_display_while_the_prompt_has_the_terminal(pla
     app.use_builtin_pager = True
     monkeypatch.setattr(type(app.main_session.app), "is_running", mock.PropertyMock(return_value=True))
     external_pager_only(app, monkeypatch)
+
+
+def test_builtin_pager_is_given_no_display_in_a_dumb_terminal(plain_app, monkeypatch) -> None:
+    """A terminal which prompt-toolkit takes for a dumb one cannot follow the cursor movement which the pager draws with."""
+    app, pipe, _ = plain_app
+    # As cmd2 makes its session where its stdout is sys.stdout, with no output of its own.
+    app.main_session = PromptSession(input=pipe)
+    app.use_builtin_pager = True
+    external_pager_only(app, monkeypatch, term="dumb")
 
 
 def test_builtin_pager_is_given_no_display_while_the_toolbar_is_suspended(toolbar_app, monkeypatch) -> None:
