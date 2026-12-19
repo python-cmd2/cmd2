@@ -91,6 +91,7 @@ from prompt_toolkit.output import DummyOutput, Output, create_output
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.shortcuts import CompleteStyle, PromptSession, choice
 from prompt_toolkit.styles import DynamicStyle
+from prompt_toolkit.utils import is_dumb_terminal
 from rich.console import (
     Group,
     JustifyMethod,
@@ -2321,6 +2322,7 @@ class Cmd:
             or self._command_toolbar_disabled
             or self.main_session.bottom_toolbar is None
             or not self._is_tty_session(self.main_session)
+            or self._is_dumb_terminal_session(self.main_session)
         ):
             yield
             return
@@ -3928,6 +3930,18 @@ class Cmd:
         # tests to inject PipeInput for programmatic interaction even if paired with
         # a DummyOutput.
         return not isinstance(session.input, DummyInput)
+
+    @staticmethod
+    def _is_dumb_terminal_session(session: PromptSession[str]) -> bool:
+        """Determine if prompt-toolkit draws the session's prompt as it does for a dumb terminal.
+
+        It then draws a plain prompt, without moving the cursor, and leaves out the bottom toolbar. It does so where
+        TERM names a dumb terminal, such as Emacs's shell mode, and the session was given no output of its own, which
+        is how cmd2 makes one whose stdout is sys.stdout. Such a terminal cannot follow what a display of cmd2's own
+        would draw either.
+        """
+        # PromptSession.prompt() makes the same test, of an attribute which it has no public name for.
+        return session._output is None and is_dumb_terminal()
 
     @command_toolbar.suspend_toolbar
     def _read_raw_input(
