@@ -34,10 +34,12 @@
         - Output which already fits on the screen is printed directly rather than paged.
         - The pager takes over the whole screen, so unlike the default `less -RXF`, it leaves none
           of the output in the terminal's scrollback once it is closed.
-        - `self.use_builtin_pager` chooses the pager. Set it to `False` to keep using the external
-          `pager`/`pager_chop` commands, or to `True` to use the built-in pager on any platform. An
-          application on macOS or Linux which does not enable the bottom toolbar is not affected,
-          and uses the external pager as before.
+        - Set `self.use_builtin_pager = True` to use the built-in pager on any platform, with or
+          without a toolbar. Set it to `False` to use the external `pager`/`pager_chop` commands.
+          This remains the default on macOS and Linux when the toolbar is disabled.
+        - `ppaged()` uses the external pager while a prompt is waiting for input or inside
+          `suspend_bottom_toolbar()`, even without a toolbar. If the built-in pager cannot measure
+          or start its own display, cmd2 reports the error once and uses the external pager.
         - A theme can change two new styles: `Cmd2Style.PAGER_SEARCH_CURRENT`, for the search match
           the pager last went to, and `Cmd2Style.PAGER_LINE_CONTINUES`, for the `>` on a chopped
           line.

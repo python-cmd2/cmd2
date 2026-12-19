@@ -170,20 +170,24 @@ Set `self.use_builtin_pager = False` to always use the external commands configu
 and `self.pager_chop`. This is the opt-out for applications which need `less` features the built-in
 pager does not provide. External pagers temporarily hide the toolbar and restore it on exit.
 
-The built-in pager draws on the toolbar's display. Where none is running, such as in an application
-without a toolbar or in a command invoked outside the command loop, it is given one for as long as
-it is open, which shows the toolbar if the application has one. The external pager is used whatever
-the setting in the cases where the built-in pager cannot have that display:
+The built-in pager shares the command toolbar's display. In applications without a toolbar and in
+commands run outside the command loop, the pager opens its own display and shows the toolbar if
+enabled. Even with `self.use_builtin_pager = True`, `ppaged()` uses the external pager in the
+following cases.
 
-- **The toolbar is suspended,** as it is inside `suspend_bottom_toolbar()`. Something else has the
-  terminal then.
-- **The toolbar has stopped after an error,** which is what an exception from `get_bottom_toolbar()`
-  does. The built-in pager closes if that happens while output is being paged, and `ppaged()` then
-  shows that output with the external pager, so none of it is lost.
-- **A prompt is waiting for input,** and the output is paged from another thread.
-- **The terminal is a [dumb one](./prompt.md#commands-that-take-over-the-terminal),** whose `TERM`
-  is `dumb` or `unknown`, and which cannot move its cursor.
-- **The display could not be started.** `cmd2` says why once, and does not try again.
+- **A prompt is waiting for input.** This applies when another thread calls `ppaged()` during the
+  main prompt, `read_input()`, `read_secret()`, or `select()`.
+- **The application has suspended the toolbar.** [cmd2.Cmd.suspend_bottom_toolbar][] also prevents
+  the built-in pager from opening its own display, even without a toolbar.
+- **The terminal uses a [plain prompt](./prompt.md#commands-that-take-over-the-terminal).** This
+  includes terminals where `prompt-toolkit` treats `TERM=dumb` or `TERM=unknown` as a signal to
+  avoid cursor movement.
+- **The display cannot start.** If the command toolbar fails to start, `ppaged()` leaves it
+  disabled. If the pager cannot determine the width of its own display or start it, `cmd2` reports
+  the error once and skips that display for the rest of the session.
+- **The toolbar stops during a command.** For example, `get_bottom_toolbar()` might raise an
+  exception. If the built-in pager is open, it closes and `ppaged()` sends the same output to the
+  external pager. The command continues without the toolbar.
 
 The external pager is the command in `self.pager`, or `self.pager_chop` when chopping long lines:
 `less` on POSIX systems and `more` on Windows by default. If that program cannot be run, for example

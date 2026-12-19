@@ -2,6 +2,7 @@
 
 import contextlib
 import gc
+import io
 import sys
 import threading
 import time
@@ -1249,16 +1250,20 @@ def test_command_toolbar_startup_failure_still_runs_the_command(toolbar_app, cap
     assert app._command_toolbar is None
 
 
-def test_command_toolbar_is_not_retried_after_a_startup_failure(toolbar_app, capsys) -> None:
+def test_command_toolbar_is_not_retried_after_a_startup_failure(toolbar_app, capsys, monkeypatch) -> None:
     app, _, _ = toolbar_app
 
     def broken_toolbar():
         raise ValueError("broken toolbar")
 
     app.main_session.bottom_toolbar = broken_toolbar
-    with app._command_toolbar_context():
-        pass
-    assert "broken toolbar" in capsys.readouterr().err
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    with app._command_toolbar_context(), mock.patch("subprocess.Popen") as external:
+        app.ppaged(LONG_OUTPUT)
+    external.assert_called_once()
+    assert capsys.readouterr().err.count("broken toolbar") == 1
 
     # Without this, every later command repeats the same failure and the same message.
     app.main_session.bottom_toolbar = "STATUS"
@@ -1582,28 +1587,17 @@ def page_alone(app, pipe, monkeypatch, *objects, keys="q", **kwargs) -> list[boo
     """
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
-    entered = threading.Event()
     frames = []
 
     def observe(ui):
         if ui.full_screen:
+            if not frames:
+                send_keys(app, pipe, keys)
             frames.append(app._command_toolbar is not None and app._command_toolbar.app is ui)
-            entered.set()
-
-    def interact():
-        if entered.wait(2):
-            send_keys(app, pipe, keys)
 
     app.main_session.app.after_render += observe
     try:
-        with ThreadPoolExecutor() as executor:
-            interaction = executor.submit(interact)
-            try:
-                app.ppaged(*objects, **kwargs)
-            finally:
-                # Whatever did not open the pager is not waited for.
-                entered.set()
-            interaction.result(timeout=2)
+        app.ppaged(*objects, **kwargs)
     finally:
         app.main_session.app.after_render -= observe
     return frames
@@ -1709,7 +1703,7 @@ def test_builtin_pager_is_given_no_display_when_it_is_turned_off(plain_app, monk
 
 def test_builtin_pager_is_given_no_display_without_a_terminal_to_read_keys_from(monkeypatch) -> None:
     """A session which reads no terminal, as one whose input is redirected does, has nothing to close a pager with."""
-    app = Cmd(allow_cli_args=False)
+    app = Cmd(allow_cli_args=False, stdin=io.StringIO())
     app.use_builtin_pager = True
     monkeypatch.setattr(app, "stdout", Terminal())
     assert not app._is_tty_session(app.main_session)
@@ -1722,6 +1716,50 @@ def test_builtin_pager_is_given_no_display_while_the_prompt_has_the_terminal(pla
     app.use_builtin_pager = True
     monkeypatch.setattr(type(app.main_session.app), "is_running", mock.PropertyMock(return_value=True))
     external_pager_only(app, monkeypatch)
+
+
+@pytest.mark.parametrize("method", ["read_input", "read_secret", "select"])
+def test_builtin_pager_leaves_the_terminal_to_secondary_prompts(plain_app, monkeypatch, method) -> None:
+    """Another thread must not start a display on the input of the pending prompt."""
+    app, _, _ = plain_app
+    app.use_builtin_pager = True
+
+    def prompt(*args, **kwargs):
+        with ThreadPoolExecutor() as executor:
+            executor.submit(external_pager_only, app, monkeypatch).result()
+        return 0 if method == "select" else "answer"
+
+    with mock.patch.object(PromptSession, "prompt", prompt), mock.patch("cmd2.cmd2.choice", prompt):
+        if method == "select":
+            assert app.select(["answer"]) == "answer"
+        else:
+            assert getattr(app, method)() == "answer"
+
+
+def test_builtin_pager_respects_nested_suspensions_without_a_toolbar(plain_app, monkeypatch) -> None:
+    app, pipe, _ = plain_app
+    app.use_builtin_pager = True
+    with app.suspend_bottom_toolbar():
+        with app.suspend_bottom_toolbar():
+            external_pager_only(app, monkeypatch)
+        external_pager_only(app, monkeypatch)
+    assert page_alone(app, pipe, monkeypatch, LONG_OUTPUT)
+
+
+def test_builtin_pager_checks_for_suspension_again_after_rendering(plain_app, monkeypatch) -> None:
+    app, _, _ = plain_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+
+    class SuspendWhileRendering:
+        def __rich_console__(self, console, options):
+            stack.enter_context(app.suspend_bottom_toolbar())
+            yield "already rendered"
+
+    with contextlib.ExitStack() as stack, mock.patch("subprocess.Popen") as external:
+        app.ppaged(SuspendWhileRendering())
+    external.return_value.communicate.assert_called_once_with(b"already rendered\n")
 
 
 def test_builtin_pager_is_given_no_display_in_a_dumb_terminal(plain_app, monkeypatch) -> None:
@@ -1747,15 +1785,16 @@ def test_builtin_pager_is_given_no_display_while_the_toolbar_is_suspended(toolba
         external.assert_called_once()
 
 
-@pytest.mark.parametrize("fails", ["__init__", "start"])
+@pytest.mark.parametrize("fails", ["__init__", "get_size", "start"])
 def test_builtin_pager_gives_way_when_its_display_cannot_start(plain_app, monkeypatch, capsys, fails) -> None:
     """The output is paged with the external pager, the reason is given once, and the display is not tried again."""
     app, _, _ = plain_app
     app.use_builtin_pager = True
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
+    target = app.main_session.output if fails == "get_size" else command_toolbar.CommandToolbar
     with (
-        mock.patch.object(command_toolbar.CommandToolbar, fails, side_effect=RuntimeError("no display")) as failed,
+        mock.patch.object(target, fails, side_effect=RuntimeError("no display")) as failed,
         mock.patch("subprocess.Popen") as external,
     ):
         app.ppaged(LONG_OUTPUT)
