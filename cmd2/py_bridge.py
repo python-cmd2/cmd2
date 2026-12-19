@@ -106,6 +106,13 @@ class PyBridge:
         if echo is None:
             echo = self.cmd_echo
 
+        # Let a standalone pager flush pending output and restore both streams before
+        # capturing them. Keep the streams free of temporary wrappers until restoration.
+        with self._cmd_app._suspend_pager_display():
+            return self._run_command(command, echo=echo)
+
+    def _run_command(self, command: str, *, echo: bool) -> CommandResult:
+        """Run a command with application stdout and process stderr captured."""
         # This will be used to capture _cmd_app.stdout
         copy_cmd_stdout = StdSim(cast(TextIO | StdSim, self._cmd_app.stdout), echo=echo)
 

@@ -382,6 +382,7 @@ class CommandToolbar:
         """Configure a command display using the main prompt's terminal and settings."""
         self.cmd = cmd
         self._stack: contextlib.ExitStack | None = None
+        self._pending_output: str | None = None
         self._keys: list[KeyPress] = []
         self._error: BaseException | None = None
         self._ready = threading.Event()
@@ -692,6 +693,9 @@ class CommandToolbar:
             if self._stack is not None:
                 self._stack.close()
                 self._stack = None
+        if self._pending_output is not None:
+            text, self._pending_output = self._pending_output, None
+            self.cmd._write_pager_output(text)
 
     @property
     def is_active(self) -> bool:
@@ -768,13 +772,17 @@ class CommandToolbar:
         """Prepare the terminal text for both measurement and writing. The pager keeps the original."""
         text = writable(text, styled=not is_legacy_console(self.app.output))
         encoding = getattr(self.cmd.stdout, "encoding", None)
-        if isinstance(encoding, str) and encoding != "utf-8" and not text.isascii():
-            # Include the backslash escapes used by _write_pager_output() on encoding errors.
-            errors = getattr(self.cmd.stdout, "errors", None)
-            if errors in (None, "strict", "surrogateescape"):
-                errors = "backslashreplace"
-            text = text.encode(encoding, errors=errors).decode(encoding)
-        return text
+        if not isinstance(encoding, str) or text.isascii():
+            return text
+        # UTF-8 can represent everything except surrogate code points, which can occur in filenames.
+        if encoding == "utf-8" and not re.search(r"[\ud800-\udfff]", text):
+            return text
+        errors = getattr(self.cmd.stdout, "errors", None) or "strict"
+        try:
+            return text.encode(encoding, errors=errors).decode(encoding, errors=errors)
+        except UnicodeEncodeError:
+            # Match the fallback in _write_pager_output() when the stream rejects the text.
+            return text.encode(encoding, errors="backslashreplace").decode(encoding)
 
     def write_output(self, text: str) -> None:
         """Write the captured text safely, stripping styles on legacy consoles."""
@@ -787,7 +795,12 @@ class CommandToolbar:
         reserved_rows = toolbar_height or int(text.endswith("\n"))
         if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop):
             return False
-        self.cmd._write_pager_output(text)
+        if self._stack is not None and self.cmd._pager_display is self and self.cmd.main_session.bottom_toolbar is None:
+            # The terminal grew during startup. Wait for stop() to restore stdout so the
+            # temporary proxy cannot add a newline to an unfinished line.
+            self._pending_output = text
+        else:
+            self.cmd._write_pager_output(text)
         return True
 
     def page(self, text: str, *, chop: bool) -> bool:

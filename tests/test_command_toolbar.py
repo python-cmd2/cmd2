@@ -30,6 +30,7 @@ import cmd2.cmd2
 from cmd2 import Cmd, Color, command_toolbar
 from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
+from cmd2.py_bridge import PyBridge
 
 from .conftest import RecordingOutput, Terminal
 from .test_cmd2 import RendersOnce
@@ -1675,17 +1676,43 @@ def test_standalone_pager_preserves_an_unfinished_line(plain_app, monkeypatch) -
     assert output.getvalue() == "firstsecond\n"
 
 
-@pytest.mark.parametrize(("errors", "expected"), [("strict", b"\\u6f22\\U0001f642"), ("replace", b"??")])
-def test_standalone_pager_escapes_only_unencodable_characters(plain_app, monkeypatch, errors, expected) -> None:
+def test_standalone_pager_preserves_an_unfinished_line_after_resize(plain_app, monkeypatch) -> None:
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    terminal = app.main_session.output
+    terminal.size = Size(rows=24, columns=30)
+    start = command_toolbar.CommandToolbar.start
+
+    def widen(display):
+        start(display)
+        terminal.size = Size(rows=24, columns=80)
+
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "start", widen)
+    text = "x" * 40
+    assert page_alone(app, pipe, monkeypatch, text, chop=True, end="") == []
+    app.poutput("second")
+    assert output.getvalue().endswith(text + "second\n")
+    assert app.stdout is output
+
+
+@pytest.mark.parametrize(
+    ("encoding", "errors", "expected"),
+    [
+        ("cp1252", "strict", b"caf\xe9 \\u6f22\\U0001f642 end\n"),
+        ("cp1252", "replace", b"caf\xe9 ?? end\n"),
+        ("utf-8", "strict", "café 漢🙂 end\n".encode()),
+    ],
+)
+def test_standalone_pager_escapes_only_unencodable_characters(plain_app, monkeypatch, encoding, errors, expected) -> None:
     app, pipe, _ = plain_app
     app.use_builtin_pager = True
-    with io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors=errors, newline="") as stream:
+    with io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors=errors, newline="") as stream:
         monkeypatch.setattr(stream, "isatty", lambda: True)
         monkeypatch.setattr(app, "stdout", stream)
         with mock.patch("subprocess.Popen") as external:
             assert page_alone(app, pipe, monkeypatch, "café 漢🙂 end") == []
         external.assert_not_called()
-        assert stream.buffer.getvalue() == b"caf\xe9 " + expected + b" end\n"
+        assert stream.buffer.getvalue() == expected
 
 
 @pytest.mark.parametrize(("chop", "count"), [(True, 30), (False, 360)])
@@ -1701,6 +1728,26 @@ def test_standalone_pager_measures_escaped_output_but_pages_original_text(plain_
             assert page_alone(app, pipe, monkeypatch, text, chop=chop)
         pager.assert_called_once_with(text + "\n", chop=chop)
         assert not stream.buffer.getvalue()
+
+
+@pytest.mark.parametrize("errors", ["strict", "backslashreplace", "surrogateescape"])
+def test_standalone_pager_measures_utf8_surrogates(plain_app, monkeypatch, errors) -> None:
+    app, pipe, _ = plain_app
+    app.use_builtin_pager = True
+    app.main_session.output.size = Size(rows=24, columns=30)
+    text = "\udcff" * 24
+    with io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors=errors, newline="") as stream:
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+        monkeypatch.setattr(app, "stdout", stream)
+        with mock.patch.object(command_toolbar, "Pager", wraps=command_toolbar.Pager) as pager:
+            frames = page_alone(app, pipe, monkeypatch, text, chop=True)
+        if errors == "surrogateescape":
+            assert not frames
+            assert stream.buffer.getvalue() == b"\xff" * 24 + b"\n"
+        else:
+            assert frames
+            pager.assert_called_once_with(text + "\n", chop=True)
+            assert not stream.buffer.getvalue()
 
 
 def fail_pager_measurement(output, monkeypatch) -> None:
@@ -1835,6 +1882,24 @@ def test_standalone_pager_stays_closed_after_suspension(plain_app, monkeypatch, 
         assert not app.main_session.app.is_running
         assert app.stdout is output
     assert app._read_raw_input("Next: ", app.main_session, pre_run=lambda: pipe.send_text("answer\n")) == "answer"
+
+
+@pytest.mark.parametrize("before_render", [True, False])
+def test_pybridge_closes_standalone_pager_before_capture(plain_app, monkeypatch, before_render) -> None:
+    app, pipe, output = plain_app
+    stderr = Terminal()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    with background_pager(app, pipe, monkeypatch, before_render=before_render) as paging:
+        result = PyBridge(app)("help")
+        paging.result(timeout=5)
+
+    assert "Cmd2 Commands" in result.stdout
+    assert "row 000" not in result.stdout
+    assert not result.stderr
+    assert output.getvalue().count(LONG_OUTPUT + "\n") == int(before_render)
+    assert app.stdout is output
+    assert sys.stderr is stderr
+    assert not app.main_session.app.is_running
 
 
 @pytest.mark.parametrize("redirector", [">", ">>"])
