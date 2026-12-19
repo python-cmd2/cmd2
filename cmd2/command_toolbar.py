@@ -195,6 +195,15 @@ def pipe_target(stream: Any) -> Any:
 # Set while output is written above the toolbar, for which the display keeps the terminal raw.
 _writing_above_toolbar: contextvars.ContextVar[bool] = contextvars.ContextVar("_writing_above_toolbar", default=False)
 
+# Marks a display's own thread, where its callbacks run, such as the bottom toolbar's. A context variable would not do:
+# what another thread asks of the display's event loop runs in a copy of that thread's context.
+_display_thread = threading.local()
+
+
+def on_display_thread() -> bool:
+    """Whether this is a display's own thread, which has to keep running for that display to start or to stop."""
+    return getattr(_display_thread, "active", False)
+
 
 class _ContextStdoutProxy(StdoutProxy):
     """Print above the toolbar from its isolated application session, keeping unfinished lines.
@@ -531,6 +540,7 @@ class CommandToolbar:
         context = contextvars.copy_context()
 
         def run() -> None:
+            _display_thread.active = True
             try:
                 self.app.run(pre_run=self._handle_loop_errors, handle_sigint=False, set_exception_handler=False)
             except EOFError:
@@ -795,9 +805,9 @@ class CommandToolbar:
         reserved_rows = toolbar_height or int(text.endswith("\n"))
         if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop):
             return False
-        if self._stack is not None and self.cmd._pager_display is self and self.cmd.main_session.bottom_toolbar is None:
-            # The terminal grew during startup. Wait for stop() to restore stdout so the
-            # temporary proxy cannot add a newline to an unfinished line.
+        if self._stack is not None and self.cmd._pager_display is self:
+            # A temporary display was started, to measure its toolbar or since the terminal grew while it started. Wait
+            # for stop() to restore stdout, so that the display's proxy cannot end an unfinished line as it stops.
             self._pending_output = text
         else:
             self.cmd._write_pager_output(text)

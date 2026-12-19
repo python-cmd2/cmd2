@@ -8,7 +8,7 @@
       application enables the toolbar:
         - `get_bottom_toolbar()` is now also called from a background thread while a command runs.
           Keep it fast, and use a lock when it reads state which a command or another thread
-          modifies.
+          modifies. Do not run commands from it, such as through `PyBridge`.
         - `Cmd.read_input()` and `Cmd.read_secret()` now keep the toolbar visible while they wait
           for input, refreshing at the same `refresh_interval` as the main prompt. `Cmd.select()`
           still hides it, since prompt-toolkit's `choice()` offers no way to configure a refresh

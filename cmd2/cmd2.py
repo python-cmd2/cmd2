@@ -2326,6 +2326,10 @@ class Cmd:
         waits for this callback to return. The built-in pager shares this toolbar. It is suspended
         while another prompt, external pager, or interactive shell owns the terminal.
 
+        Do not run commands from this callback, such as through ``PyBridge`` or ``onecmd_plus_hooks()``.
+        A command finishes by pausing the toolbar and restoring the terminal's settings, which cannot
+        be done from the thread drawing the toolbar.
+
         If this callback raises an exception during a command, the error is reported once and the
         command carries on without the toolbar.
 
@@ -2356,6 +2360,12 @@ class Cmd:
     @contextlib.contextmanager
     def _suspend_pager_display(self) -> Generator[None]:
         """Keep temporary displays off the terminal without hiding a persistent command toolbar."""
+        if command_toolbar.on_display_thread():
+            # A display's callbacks, such as get_bottom_toolbar(), run on its own thread, which has to keep running for
+            # the display to finish starting or to close. Waiting for either here would never end. No other display can
+            # start while this one runs.
+            yield
+            return
         with self._pager_condition:
             self._toolbar_suspensions += 1
         try:
