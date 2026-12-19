@@ -48,7 +48,8 @@ jobs:
     permissions:
       contents: read
       # Lets the Codecov steps authenticate with a short-lived OIDC token instead of the
-      # CODECOV_TOKEN secret, which Dependabot-triggered runs are not given.
+      # CODECOV_TOKEN secret, which Dependabot-triggered runs are not given. See the step which
+      # gets the token.
       id-token: write
     defaults:
       run:
@@ -74,6 +75,22 @@ jobs:
       - name: Run tests
         run: uv run --no-default-groups --group test python -Xutf8 -m pytest tests
 
+      # With use_oidc, the Codecov action asks GitHub for the OIDC token once, and a request which
+      # times out fails the job. So the token is fetched here, with retries, and given to both
+      # Codecov steps, which hand it to their uploader as they do the token use_oidc gets.
+      - name: Get a token for Codecov
+        id: codecov-token
+        if: ${{ !cancelled() }}
+        run: |
+          # Pull requests from forks are given no OIDC token. Codecov takes their uploads without one.
+          [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || exit 0
+          response=$(curl --fail --silent --show-error --retry 5 --retry-all-errors \
+            --connect-timeout 10 --max-time 30 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fcodecov.io")
+          token=$(python -c 'import json, sys; print(json.load(sys.stdin)["value"])' <<< "$response")
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
       - name: Upload test results to Codecov
         if: ${{ !cancelled() }}
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -81,7 +98,7 @@ jobs:
           flags: python${{ matrix.python-version }}
           name: codecov-umbrella-test-results
           report_type: test_results
-          use_oidc: true
+          token: ${{ steps.codecov-token.outputs.token }}
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
@@ -89,7 +106,7 @@ jobs:
           fail_ci_if_error: true
           flags: unittests
           name: codecov-umbrella
-          use_oidc: true
+          token: ${{ steps.codecov-token.outputs.token }}
           verbose: true
 
   # Single stable status check for the whole test matrix, so branch protection
