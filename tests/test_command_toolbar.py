@@ -198,7 +198,10 @@ def test_command_toolbar_redirection_survives_suspension(toolbar_app, tmp_path) 
         return False
 
     with mock.patch.object(app, "onecmd", side_effect=command), app._command_toolbar_context():
+        toolbar = app._command_toolbar
         app.onecmd_plus_hooks(f'custom > "{destination}"')
+        assert app._command_toolbar is toolbar
+        assert toolbar.is_active
         app.poutput("terminal output")
 
     assert destination.read_text(encoding="utf-8") == "before\nduring\nafter\n"
@@ -1672,16 +1675,32 @@ def test_standalone_pager_preserves_an_unfinished_line(plain_app, monkeypatch) -
     assert output.getvalue() == "firstsecond\n"
 
 
-def test_standalone_pager_escapes_only_unencodable_characters(plain_app, monkeypatch) -> None:
+@pytest.mark.parametrize(("errors", "expected"), [("strict", b"\\u6f22\\U0001f642"), ("replace", b"??")])
+def test_standalone_pager_escapes_only_unencodable_characters(plain_app, monkeypatch, errors, expected) -> None:
     app, pipe, _ = plain_app
     app.use_builtin_pager = True
-    with io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="") as stream:
+    with io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors=errors, newline="") as stream:
         monkeypatch.setattr(stream, "isatty", lambda: True)
         monkeypatch.setattr(app, "stdout", stream)
         with mock.patch("subprocess.Popen") as external:
             assert page_alone(app, pipe, monkeypatch, "café 漢🙂 end") == []
         external.assert_not_called()
-        assert stream.buffer.getvalue() == b"caf\xe9 \\u6f22\\U0001f642 end\n"
+        assert stream.buffer.getvalue() == b"caf\xe9 " + expected + b" end\n"
+
+
+@pytest.mark.parametrize(("chop", "count"), [(True, 30), (False, 360)])
+def test_standalone_pager_measures_escaped_output_but_pages_original_text(plain_app, monkeypatch, chop, count) -> None:
+    """The original fits on the terminal, but its CP1252-safe representation overflows it."""
+    app, pipe, _ = plain_app
+    app.use_builtin_pager = True
+    text = "漢" * count
+    with io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="") as stream:
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+        monkeypatch.setattr(app, "stdout", stream)
+        with mock.patch.object(command_toolbar, "Pager", wraps=command_toolbar.Pager) as pager:
+            assert page_alone(app, pipe, monkeypatch, text, chop=chop)
+        pager.assert_called_once_with(text + "\n", chop=chop)
+        assert not stream.buffer.getvalue()
 
 
 def fail_pager_measurement(output, monkeypatch) -> None:
@@ -1816,6 +1835,42 @@ def test_standalone_pager_stays_closed_after_suspension(plain_app, monkeypatch, 
         assert not app.main_session.app.is_running
         assert app.stdout is output
     assert app._read_raw_input("Next: ", app.main_session, pre_run=lambda: pipe.send_text("answer\n")) == "answer"
+
+
+@pytest.mark.parametrize("redirector", [">", ">>"])
+@pytest.mark.parametrize("clipboard", [False, True], ids=["file", "clipboard"])
+@pytest.mark.parametrize("before_render", [True, False])
+def test_redirection_closes_standalone_pager_before_saving_stdout(
+    plain_app, monkeypatch, tmp_path, redirector, clipboard, before_render
+) -> None:
+    app, pipe, output = plain_app
+    destination = tmp_path / "redirected.txt"
+    destination.write_text("previous\n", encoding="utf-8")
+    target = "" if clipboard else f' "{destination}"'
+    running = []
+
+    def command(statement, **kwargs):
+        running.append(app.main_session.app.is_running)
+        with app.suspend_bottom_toolbar():
+            app.poutput("command output")
+        return False
+
+    with (
+        mock.patch("cmd2.cmd2.get_paste_buffer", return_value="previous\n"),
+        mock.patch("cmd2.cmd2.write_to_paste_buffer") as copy,
+        mock.patch.object(app, "onecmd", side_effect=command),
+        background_pager(app, pipe, monkeypatch, before_render=before_render) as paging,
+    ):
+        app.onecmd_plus_hooks(f"custom {redirector}{target}")
+        paging.result(timeout=5)
+    expected = ("previous\n" if redirector == ">>" else "") + "command output\n"
+    if clipboard:
+        copy.assert_called_once_with(expected)
+    else:
+        assert destination.read_text(encoding="utf-8") == expected
+    assert app.stdout is output
+    assert running == [False]
+    assert output.getvalue().count(LONG_OUTPUT + "\n") == int(before_render)
 
 
 @pytest.mark.usefixtures("short_pipe_start_wait")

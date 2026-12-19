@@ -764,17 +764,30 @@ class CommandToolbar:
             self.cmd._disable_pager_display(exc)
             return None
 
+    def _direct_output(self, text: str) -> str:
+        """Prepare the terminal text for both measurement and writing. The pager keeps the original."""
+        text = writable(text, styled=not is_legacy_console(self.app.output))
+        encoding = getattr(self.cmd.stdout, "encoding", None)
+        if isinstance(encoding, str) and encoding != "utf-8" and not text.isascii():
+            # Include the backslash escapes used by _write_pager_output() on encoding errors.
+            errors = getattr(self.cmd.stdout, "errors", None)
+            if errors in (None, "strict", "surrogateescape"):
+                errors = "backslashreplace"
+            text = text.encode(encoding, errors=errors).decode(encoding)
+        return text
+
     def write_output(self, text: str) -> None:
         """Write the captured text safely, stripping styles on legacy consoles."""
-        self.cmd._write_pager_output(writable(text, styled=not is_legacy_console(self.app.output)))
+        self.cmd._write_pager_output(self._direct_output(text))
 
     def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
         """Write text directly if it fits with room for the toolbar and cursor."""
+        text = self._direct_output(text)
         # output_fits() drops the final newline. The cursor can share the first toolbar row.
         reserved_rows = toolbar_height or int(text.endswith("\n"))
         if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop):
             return False
-        self.write_output(text)
+        self.cmd._write_pager_output(text)
         return True
 
     def page(self, text: str, *, chop: bool) -> bool:

@@ -2348,15 +2348,21 @@ class Cmd:
         """
         # Secondary prompts use this context too. They share the main prompt's terminal, but run
         # their own applications, so the main application's is_running flag cannot detect them.
+        with self._suspend_pager_display():
+            toolbar = self._command_toolbar
+            with toolbar.suspend() if toolbar is not None else contextlib.nullcontext():
+                yield
+
+    @contextlib.contextmanager
+    def _suspend_pager_display(self) -> Generator[None]:
+        """Keep temporary displays off the terminal without hiding a persistent command toolbar."""
         with self._pager_condition:
             self._toolbar_suspensions += 1
         try:
             with self._pager_condition:
                 self._pager_condition.wait_for(lambda: not self._command_toolbar_starting)
                 self._close_pager_display()
-                toolbar = self._command_toolbar
-            with toolbar.suspend() if toolbar is not None else contextlib.nullcontext():
-                yield
+            yield
         finally:
             with self._pager_condition:
                 self._toolbar_suspensions -= 1
@@ -2374,6 +2380,7 @@ class Cmd:
             and not self._command_toolbar_starting
             and self._pager_display is None
             and not self._toolbar_suspensions
+            and not self._redirecting
             and not self._command_toolbar_disabled
             and not self._pager_display_disabled
             and not self._pager_failed_in_command
@@ -3700,9 +3707,18 @@ class Cmd:
         """Set up a command's output redirection for >, >>, and |.
 
         :param statement: a parsed statement from the user
-        :return: A bool telling if an error occurred and a utils.RedirectionSavedState object
+        :return: the state to restore when the command finishes
         :raises RedirectionError: if an error occurs trying to pipe or redirect
         """
+        # Let a standalone pager deliver any pending text and restore stdout before saving it.
+        # Prevent a new display from borrowing stdout until _redirecting is set.
+        if self.allow_redirection and statement.redirector:
+            with self._suspend_pager_display():
+                return self._setup_redirection(statement)
+        return self._setup_redirection(statement)
+
+    def _setup_redirection(self, statement: Statement) -> utils.RedirectionSavedState:
+        """Save the current streams and install the command's output destination."""
         import subprocess
 
         # Initialize the redirection saved state
@@ -3773,8 +3789,6 @@ class Cmd:
                 # back.
                 if pipe_stdout is not None or pipe_stderr is not None:
                     pipe_stack.enter_context(self.suspend_bottom_toolbar())
-                    # Suspension can close a standalone pager and remove its temporary stdout wrapper.
-                    redir_saved_state.saved_self_stdout = self.stdout
 
                 # The console stays UTF-8 from before the pipe process starts, since a program may read the code page once as
                 # it starts, until _restore_output() has reaped it.
