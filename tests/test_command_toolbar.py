@@ -1669,11 +1669,9 @@ def test_standalone_pager_escapes_only_unencodable_characters(plain_app, monkeyp
         assert stream.buffer.getvalue() == b"caf\xe9 \\u6f22\\U0001f642 end\n"
 
 
-def test_standalone_pager_loses_the_terminal_size_after_startup(plain_app, monkeypatch, capsys) -> None:
-    app, pipe, output = plain_app
-    app.use_builtin_pager = True
-    start = command_toolbar.CommandToolbar.start
-    get_size = app.main_session.output.get_size
+def fail_pager_measurement(output, monkeypatch) -> None:
+    """Fail the pager's size query without interfering with redraws on the UI thread."""
+    get_size = output.get_size
     owner = threading.current_thread()
 
     def lose_size():
@@ -1681,9 +1679,32 @@ def test_standalone_pager_loses_the_terminal_size_after_startup(plain_app, monke
             raise OSError("lost terminal size")
         return get_size()
 
+    monkeypatch.setattr(output, "get_size", lose_size)
+
+
+def test_builtin_pager_propagates_size_errors_on_a_shared_toolbar(toolbar_app, monkeypatch) -> None:
+    app, _, _ = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        with monkeypatch.context() as patch:
+            fail_pager_measurement(toolbar.app.output, patch)
+            with pytest.raises(OSError, match="lost terminal size"):
+                toolbar.page("first", chop=False)
+
+        assert toolbar.is_active
+        assert toolbar.page("second", chop=False)
+        assert not app._pager_display_disabled
+
+
+def test_standalone_pager_loses_the_terminal_size_after_startup(plain_app, monkeypatch, capsys) -> None:
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    start = command_toolbar.CommandToolbar.start
+    get_size = app.main_session.output.get_size
+
     def start_display(display):
         start(display)
-        monkeypatch.setattr(display.app.output, "get_size", lose_size)
+        fail_pager_measurement(display.app.output, monkeypatch)
 
     monkeypatch.setattr(command_toolbar.CommandToolbar, "start", start_display)
     with mock.patch("subprocess.Popen") as external:
