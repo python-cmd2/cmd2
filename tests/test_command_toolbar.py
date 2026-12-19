@@ -68,6 +68,44 @@ def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
     assert app._command_toolbar is None
 
 
+@pytest.mark.parametrize(
+    ("term", "own_output", "drawn"),
+    [
+        pytest.param("dumb", False, False, id="dumb"),
+        pytest.param("unknown", False, False, id="unknown"),
+        pytest.param("DUMB", False, False, id="DUMB"),
+        pytest.param("xterm", False, True, id="xterm"),
+        # prompt-toolkit judges the terminal by TERM only where a session has no output of its own.
+        pytest.param("dumb", True, True, id="dumb, but an output of its own"),
+    ],
+)
+def test_command_toolbar_draws_nothing_where_the_prompt_is_drawn_for_a_dumb_terminal(
+    toolbar_app, monkeypatch, term, own_output, drawn
+) -> None:
+    """A terminal which prompt-toolkit takes for a dumb one is given a plain prompt, with no toolbar.
+
+    Such a terminal cannot follow the cursor movement which a display draws with, so none is started while a command
+    runs either, and the built-in pager, which draws on that display, is not used.
+    """
+    app, pipe, _ = toolbar_app
+    if not own_output:
+        # As cmd2 makes its session where its stdout is sys.stdout, with no output of its own. This one writes to the
+        # output of the app session which the fixture made.
+        app.main_session = PromptSession(input=pipe, bottom_toolbar="STATUS", refresh_interval=0.01)
+    app.use_builtin_pager = True
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.setattr(app, "stdin", Terminal())
+    with (
+        mock.patch("subprocess.Popen") as external,
+        mock.patch.object(command_toolbar.CommandToolbar, "page", return_value=True) as page,
+        app._command_toolbar_context(),
+    ):
+        assert (app._command_toolbar is not None) is drawn
+        app.ppaged("row\n" * 200)
+    assert page.called is drawn
+    assert external.called is not drawn
+
+
 class CookedModeSpy:
     """Stands in for the input's cooked_mode(), and records whether the terminal is in cooked mode."""
 
