@@ -42,6 +42,16 @@
       for input, refreshing at the same `refresh_interval` as the main prompt, instead of the
       toolbar disappearing for the duration of the nested prompt. `Cmd.select()` is unchanged, since
       prompt-toolkit's `choice()` offers no way to configure a refresh interval
+    - Added an embedded pager which `Cmd.ppaged()` uses while the bottom toolbar is running, so the
+      toolbar stays visible and refreshing instead of the terminal being handed to an external
+      pager. It supports vertical and horizontal scrolling, incremental search, and chopped lines on
+      every platform, including Windows where the default external pager (`more`) always wraps. A
+      chopped line which goes on to the right is marked with `>`, as in `less`, in the style
+      `Cmd2Style.PAGER_LINE_CONTINUES`. Output which already fits on the screen is printed directly
+      rather than paged. The embedded pager takes over the whole screen, so unlike the default
+      `less -RXF`, it leaves none of the output in the terminal's scrollback once it is closed. The
+      search match it last went to has a style of its own, `Cmd2Style.PAGER_SEARCH_CURRENT`. Set
+      `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop` commands.
     - On Windows, cmd2 now asks the console to process escape sequences, and no longer treats one
       which does as a legacy console. The Windows console host (`conhost.exe`) processes them only
       when asked, so its output was styled the way a legacy console's is. Output there now uses the

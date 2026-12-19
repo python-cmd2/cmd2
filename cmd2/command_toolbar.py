@@ -12,17 +12,26 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import TYPE_CHECKING, Any, TextIO, TypeVar, cast
 
 from prompt_toolkit.application import Application, create_app_session, run_in_terminal
+from prompt_toolkit.cache import SimpleCache
+from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.filters import Condition, to_filter
 from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer
+from prompt_toolkit.output import Output
+from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import StdoutProxy
+from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
+
+from .pager import Pager, output_fits, text_columns, writable
 
 if TYPE_CHECKING:
     from .cmd2 import Cmd
@@ -31,7 +40,13 @@ if TYPE_CHECKING:
 # no room on the screen.
 _ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 
+# Erases what "erase down" does when the cursor is in the first column of a row, without
+# erasing from the top-left corner of the screen: the row itself, then from its second column
+# to the end of the screen, and back.
+ERASE_DOWN_FROM_FIRST_COLUMN = "\x1b[K\x1b[C\x1b[J\x1b[D"
+
 _F = TypeVar("_F", bound=Callable[..., Any])
+_R = TypeVar("_R")
 
 
 def suspend_process_group(suspend_group: bool = True) -> None:
@@ -70,6 +85,93 @@ def suspend_toolbar(func: _F) -> _F:
             return func(self, *args, **kwargs)
 
     return cast(_F, wrapped)
+
+
+def _on_own_screen(renderer: Renderer) -> bool:
+    """Return whether a renderer has the terminal's alternate screen, which it gives up while it lends the terminal."""
+    return bool(getattr(renderer, "_in_alternate_screen", False))
+
+
+@contextlib.contextmanager
+def erasing_from_the_second_column(renderer: Renderer) -> Generator[None]:
+    """Have a terminal erase its screen without iTerm2 keeping what was on it.
+
+    iTerm2 saves a screen which is erased from its top-left corner to its scrollback, as a
+    shell's ``clear`` expects, and the alternate screen is no exception. A renderer erases its
+    screen from there when it is reset, which a full-screen one is when it closes, when the
+    terminal is resized and when it lends the terminal. Each would leave a page in the
+    scrollback of the screen the pager was started from.
+
+    The renderer always erases from the first column of a row, which is what lets the same
+    cells be erased starting from the second. It goes up to the first row by as many rows as it
+    put the cursor below it. That is too few in xterm, which moves everything down to bring rows
+    back from its scrollback when it becomes taller. So on a screen of its own it is sent to the
+    corner, where it means to be.
+
+    Only an output which writes escape sequences itself is changed, and it is put back afterwards.
+
+    :param renderer: what draws the pager
+    """
+    output = renderer.output
+    if not isinstance(output, Vt100_Output):
+        yield
+        return
+
+    def erase_down() -> None:
+        corner = "\x1b[H" if _on_own_screen(renderer) else ""
+        output.write_raw(corner + ERASE_DOWN_FROM_FIRST_COLUMN)
+
+    vars(output)["erase_down"] = erase_down
+    try:
+        yield
+    finally:
+        vars(output).pop("erase_down", None)
+
+
+@contextlib.contextmanager
+def moving_down_without_line_breaks(renderer: Renderer) -> Generator[None]:
+    """Have a renderer move down a screen of its own without ever scrolling it.
+
+    A renderer moves down by writing line breaks, which scroll the screen if it is on the last
+    row. A full-screen one only does that if the terminal has become shorter since the frame was
+    begun, as it does over and over while a window is dragged smaller. iTerm2 then saves what
+    scrolls off the top to its scrollback, so each such frame would leave the top of a page
+    there. Moving the cursor down stops at the last row, and the frame drawn for the new size
+    replaces this one.
+
+    Only an output which writes escape sequences itself is changed, and it is put back afterwards.
+
+    :param renderer: what draws the pager
+    """
+    output = renderer.output
+    if not isinstance(output, Vt100_Output):
+        yield
+        return
+    write = output.write
+
+    def write_or_move_down(data: str) -> None:
+        rows = data.count("\r\n")
+        if rows and len(data) == 2 * rows and _on_own_screen(renderer):
+            output.write_raw(f"\r\x1b[{rows}B")
+        else:
+            write(data)
+
+    vars(output)["write"] = write_or_move_down
+    try:
+        yield
+    finally:
+        vars(output).pop("write", None)
+
+
+def is_legacy_console(output: Output) -> bool:
+    """Return whether an output is a legacy Windows console, which shows an escape sequence as text.
+
+    It gets prompt-toolkit's Win32Output which, unlike its other Windows outputs, has no vt100
+    output to write escape sequences with.
+
+    :param output: the output of a prompt-toolkit application
+    """
+    return hasattr(output, "get_win32_screen_buffer_info") and not hasattr(output, "vt100_output")
 
 
 def pipe_target(stream: Any) -> Any:
@@ -178,11 +280,9 @@ class _ContextStdoutProxy(StdoutProxy):
         """Return whether the terminal moves to the next row as soon as a row is full.
 
         A terminal which understands escape sequences waits for the next character. A legacy
-        Windows console does not wait. It gets prompt-toolkit's Win32Output which, unlike its
-        other Windows outputs, has no vt100 output to write escape sequences with.
+        Windows console does not wait.
         """
-        output = self._output
-        return hasattr(output, "get_win32_screen_buffer_info") and not hasattr(output, "vt100_output")
+        return is_legacy_console(self._output)
 
     def _wrap_columns(self) -> int:
         """Return how many columns the terminal fits on a row before it wraps a line.
@@ -248,6 +348,10 @@ class _ToolbarBuffer:
         with self._lock:
             self.stream.write(self._decoder.decode(b"", final=True))
             self._decoder.reset()
+
+
+class _NotRunningError(RuntimeError):
+    """The display is not running, and no error of its own stopped it, so there is nothing to change the UI state of."""
 
 
 class CommandToolbar:
@@ -341,6 +445,7 @@ class CommandToolbar:
             event.app.suspend_to_background()
 
         self._bindings = bindings
+        self._suspend_binding = suspend
 
     @staticmethod
     def _suspend_to_background(suspend_group: bool = True) -> None:
@@ -398,7 +503,7 @@ class CommandToolbar:
         # has not seen with other bindings. It caches the bindings it merges for each focused
         # window, application bindings included, and does not notice this attribute being
         # reassigned, so reusing a window with different bindings would keep the old ones.
-        # This layout and the main prompt's have windows of their own.
+        # This layout, the main prompt's, and each pager's all have windows of their own.
         for name, value in (("layout", self._layout), ("key_bindings", self._bindings), ("erase_when_done", True)):
             stack.callback(setattr, self.app, name, getattr(self.app, name))
             setattr(self.app, name, value)
@@ -552,6 +657,209 @@ class CommandToolbar:
     def is_active(self) -> bool:
         """Whether the display currently owns the terminal."""
         return self._proxy is not None and self.app.is_running
+
+    def _call_in_ui(self, func: Callable[[], _R]) -> _R:
+        """Change UI state on its event loop, propagating failures to the command."""
+        result: Future[_R] = Future()
+
+        def call() -> None:
+            try:
+                value = func()
+            except BaseException as exc:  # noqa: BLE001
+                result.set_exception(exc)
+            else:
+                result.set_result(value)
+
+        loop = self.app.loop
+        stopped = loop is None
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(call)
+            except RuntimeError:
+                # The display stopped once its loop had been found here, and a loop which is closed takes nothing.
+                stopped = True
+        if stopped:
+            # The display has stopped. If an error of its own stopped it, that is what the caller is
+            # told, as it is when the display stops before it has answered.
+            if self._error is not None:
+                raise self._error
+            raise _NotRunningError("Toolbar is not running")
+        while True:
+            try:
+                value = result.result(timeout=0.1)
+            except FutureTimeoutError:
+                if result.done():
+                    # The callback finished while this poll was expiring, or raised a
+                    # TimeoutError of its own -- indistinguishable here, because
+                    # concurrent.futures.TimeoutError is TimeoutError on Python 3.11+.
+                    # Ask the future for its outcome rather than re-raising this poll's
+                    # timeout, which would report a failure for a call that succeeded.
+                    return result.result()
+                self._check_running()
+            else:
+                return value
+
+    def _check_running(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            if self._error is not None:
+                raise self._error
+            raise EOFError
+
+    def pager_columns(self) -> int:
+        """Return how many columns of a line page() shows on a row, which is the width to render text for it at."""
+        return text_columns(self.app.output.get_size().columns)
+
+    def page(self, text: str, *, chop: bool) -> bool:
+        """Show a pager above the same toolbar without starting another input reader.
+
+        :param text: what to show, rendered for a terminal of pager_columns() columns
+        :param chop: True to cut lines off at the edge of the screen, False to wrap them
+        :return: False if the display has stopped after an error, or stops after one while the pager is
+                 open, or stops because the terminal's input ended before the pager opened, which leaves the
+                 text to be shown some other way; True otherwise
+        """
+        try:
+            self._page(text, chop=chop)
+        except (EOFError, _NotRunningError):
+            # The terminal's input ended before the pager opened, which ends the display as an ordinary shutdown
+            # and not as a failure for the command to hear about. That can be before the pager was asked for, while
+            # the command was rendering the text, which leaves no display to ask. The text has not been shown.
+            return False
+        except BaseException as exc:
+            if exc is not self._error:
+                raise
+            # The display stopped after an error of its own, such as one from the toolbar's callback, and has
+            # reported it. The command carries on without a toolbar, and so without the pager it draws. That
+            # can be before the pager opens: the text was rendered since the toolbar was found running.
+            thread = self._thread
+            if thread is not None:
+                # An error met while the toolbar was measured for the pager ends the display, which takes
+                # a moment more. The terminal is the command's once it has, to show the text some other way.
+                thread.join()
+            return False
+        return True
+
+    def _page(self, text: str, *, chop: bool) -> None:
+        """Write the text if it fits on the screen, and show it in a pager until that is closed if not."""
+        size = self.app.output.get_size()
+
+        def measure_toolbar() -> int:
+            if not self.app.renderer.height_is_known:
+                # prompt-toolkit leaves the toolbar out until the terminal has reported where its cursor is,
+                # and it measures no rows until then. It is about to take the rows it took when it was last
+                # drawn, and whatever is written above it now scrolls up by as many. One which has not been
+                # drawn yet takes a row at least, which is what the stdout proxy leaves for it too.
+                return max(1, self._toolbar_rows())
+            try:
+                return self.toolbar.preferred_height(size.columns, size.rows).preferred
+            except Exception as exc:
+                # The toolbar's callback raised, as it would have for the next frame. The display ends as it
+                # does then, and the command is told of the error it ended after, which page() takes as that.
+                self._loop_error(asyncio.get_running_loop(), {"exception": exc})
+                raise
+
+        # Measuring the toolbar can invoke its callback; keep that work on the
+        # UI thread along with rendering and layout changes.
+        toolbar_height = self._call_in_ui(measure_toolbar)
+        if output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
+            # The pager draws styles without writing their escape sequences, which a legacy console shows
+            # as text. This is not drawn by the pager. Nor does it leave out any other sequence, as the pager does.
+            self.cmd.stdout.write(writable(text, styled=not is_legacy_console(self.app.output)))
+            self.cmd.stdout.flush()
+            return
+
+        pager = Pager(text, chop=chop)
+        # The pager ignores a key it has no use for without waiting to see what follows it. A binding
+        # which waited would never be reached.
+        pager.bindings.add(
+            "c-z",
+            filter=Condition(lambda: suspend_to_background_supported() and to_filter(self.cmd.main_session.enable_suspend)()),
+            eager=True,
+        )(self._suspend_binding)
+        layout = Layout(HSplit([pager.container, self.toolbar]), focused_element=pager.text)
+        previous = (self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen)
+        entered = False
+        # Open for as long as the pager has a screen of its own to draw on and erase.
+        own_screen = contextlib.ExitStack()
+
+        def enter() -> None:
+            nonlocal entered
+            entered = True
+            self.app.renderer.erase()
+            own_screen.enter_context(erasing_from_the_second_column(self.app.renderer))
+            own_screen.enter_context(moving_down_without_line_breaks(self.app.renderer))
+            self.app.layout = layout
+            self.app.key_bindings = pager.bindings
+            self.app.editing_mode = EditingMode.EMACS
+            self.app.full_screen = self.app.renderer.full_screen = True
+            self.app.invalidate()
+
+        def leave() -> None:
+            nonlocal entered
+            if not entered:
+                return
+            entered = False
+            try:
+                self.app.renderer.erase()
+            finally:
+                own_screen.close()
+            self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
+            self.app.renderer.full_screen = self.app.full_screen
+            self._forget_merged_bindings()
+            self.app.renderer.request_absolute_cursor_position()
+            self.app.invalidate()
+
+        def close() -> None:
+            # Switch bindings before the next key is processed, preserving
+            # typeahead sent in the same terminal read as the pager's quit key.
+            leave()
+            pager.closed.set()
+
+        pager.on_close = close
+
+        try:
+            self._call_in_ui(enter)
+            try:
+                while not pager.closed.wait(0.1):
+                    self._check_running()
+            except EOFError:
+                # The terminal's input ended while the pager was open, which ends the display as an ordinary
+                # shutdown. Nothing more can be read of the text, so the pager is as good as closed, and the
+                # command carries on as it does when that happens while no pager is open.
+                pass
+        finally:
+            stopped = self._thread is None or not self._thread.is_alive()
+            if not stopped:
+                try:
+                    self._call_in_ui(leave)
+                except BaseException:
+                    # The display can stop before it is asked, or before it answers. That is no failure to
+                    # page what a reader has closed the pager on, and the output is not to be shown again.
+                    if self.app.loop is not None and self._thread is not None and self._thread.is_alive():
+                        raise
+                    stopped = True
+            if stopped:
+                # The application's shutdown already reset the renderer.
+                own_screen.close()
+                self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
+                self.app.renderer.full_screen = self.app.full_screen
+                self._forget_merged_bindings()
+
+    def _forget_merged_bindings(self) -> None:
+        """Have prompt-toolkit let go of the key bindings it has merged, once a pager's are among them.
+
+        It keeps the bindings it merges for each of the last few windows to have had the focus, with the
+        window and every control of its layout. A pager's bindings, window and controls lead to its text
+        and to the styles of each line of it, which take as much memory as the output paged. They would be
+        kept until as many other windows had been focused, which here is as many more pagers.
+
+        prompt-toolkit has no public way to drop them, so this reaches for the cache itself, and leaves it
+        alone if it is not where it is expected. The bindings of the other layouts are merged again when
+        a key is next pressed.
+        """
+        cache = getattr(getattr(self.app.key_processor, "_bindings", None), "_cache", None)
+        if isinstance(cache, SimpleCache):
+            cache.clear()
 
     @contextlib.contextmanager
     def suspend(self) -> Generator[None]:
