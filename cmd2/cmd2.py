@@ -669,7 +669,7 @@ class Cmd:
             if callargs:
                 self._startup_commands.extend(callargs)
 
-        # The embedded pager shares the main toolbar. Applications can opt back
+        # The built-in pager shares the main toolbar. Applications can opt back
         # into their configured external pager by setting this to False.
         self.use_builtin_pager = enable_bottom_toolbar
 

@@ -19,10 +19,10 @@
           the terminal in the new `Cmd.suspend_bottom_toolbar()` context manager.
         - A line of output left unfinished when a command ends is ended there, so the next prompt
           starts on a new line.
-    - **Embedded pager.** While the bottom toolbar is running, `Cmd.ppaged()` now shows long output
+    - **Built-in pager.** While the bottom toolbar is running, `Cmd.ppaged()` now shows long output
       in a pager built into cmd2, so the toolbar stays visible and refreshing instead of the
       terminal being handed to an external pager. See the
-      [Embedded pager](docs/features/os.md#embedded-pager) documentation for its keys and known
+      [Built-in pager](docs/features/os.md#built-in-pager) documentation for its keys and known
       limits.
         - It scrolls and searches with the keys of `less`, such as `Space`/`b`, `j`/`k`, `g`/`G`,
           `/`, `?`, `n`/`N`, and `q` to close. A search finds plain text as it is typed, and has no

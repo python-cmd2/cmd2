@@ -247,11 +247,11 @@ Unix-like operating systems like MacOS and Linux, it is piped to
 [less](https://man7.org/linux/man-pages/man1/less.1.html).
 
 While the [bottom toolbar](./prompt.md#bottom-toolbar) is running, the output is shown in an
-[embedded pager](./os.md#embedded-pager) instead, which keeps the toolbar visible.
+[built-in pager](./os.md#built-in-pager) instead, which keeps the toolbar visible.
 
 Lines longer than the screen width are wrapped by default. Pass `chop=True` to truncate them
 instead, which suits wide tables. The rest of each line can be reached with the left and right arrow
-keys, and the embedded pager and `less` both show a `>` at the right edge of a line which has more
+keys, and the built-in pager and `less` both show a `>` at the right edge of a line which has more
 to the right. The default pager on Windows, `more`, always wraps.
 
 ## Colored Output

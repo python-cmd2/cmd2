@@ -46,16 +46,16 @@ Output of any command can be displayed one page at a time using the [cmd2.Cmd.pp
 pager is only used when the terminal is interactive. Inside a script, or when the command's output
 is redirected or piped, `ppaged()` falls back to `poutput()`.
 
-### Embedded pager
+### Built-in pager
 
 While the [bottom toolbar](./prompt.md#bottom-toolbar) is running, `ppaged()` displays its output in
-an embedded pager rather than handing the terminal to an external program. The toolbar stays visible
+a built-in pager rather than handing the terminal to an external program. The toolbar stays visible
 and keeps refreshing beneath the paged output, and `cmd2` never gives up control of the terminal.
 
 Output which already fits in the space above the toolbar is printed directly, so there is no pager
 to dismiss.
 
-The embedded pager takes over the whole screen while it is open, and the terminal shows what it
+The built-in pager takes over the whole screen while it is open, and the terminal shows what it
 showed before once the pager is closed. So none of the paged output is left on the screen or in the
 terminal's scrollback to read or copy afterwards. The default external pager on POSIX systems,
 `less -RXF`, leaves the last page it showed. Applications whose users rely on that can set
@@ -78,8 +78,8 @@ Any other key is ignored. None of them edits or selects the output, and none is 
 prompt.
 
 Every match of a search is marked, and the one which was last gone to is marked apart from the
-others, since the embedded pager shows no cursor. Its style is `Cmd2Style.PAGER_SEARCH_CURRENT`,
-which a [theme](./theme.md#customizing-the-embedded-pager) can change. A match is in one line, so
+others, since the built-in pager shows no cursor. Its style is `Cmd2Style.PAGER_SEARCH_CURRENT`,
+which a [theme](./theme.md#customizing-the-built-in-pager) can change. A match is in one line, so
 only the first line of text pasted into a search is searched for.
 
 The keys which scroll count rows of the screen, and a wrapped line takes more than one. `Down` moves
@@ -91,7 +91,7 @@ shows.
 
 Passing `chop=True` truncates lines longer than the screen width instead of wrapping them, and the
 hidden columns remain reachable with the left and right arrow keys. Unlike the default external
-pager on Windows (`more`), the embedded pager supports chopping on every platform.
+pager on Windows (`more`), the built-in pager supports chopping on every platform.
 
 A truncated line has a `>` in the last column for as long as more of it is to the right, as in
 `less`:
@@ -106,13 +106,13 @@ A line which just fits has no mark. Spaces at the end of a line count as more of
 padded with them can have the mark with nothing to read to the right. The character under the mark
 is shown once the output is scrolled. A search scrolls far enough to show its match beside the mark
 and not under it, and a click on the mark does nothing. The style of the mark is
-`Cmd2Style.PAGER_LINE_CONTINUES`, which a [theme](./theme.md#customizing-the-embedded-pager) can
+`Cmd2Style.PAGER_LINE_CONTINUES`, which a [theme](./theme.md#customizing-the-built-in-pager) can
 change.
 
 Rich styles in the paged output are preserved: colors are rendered while scrolling and searching,
 and the visible text of a hyperlink is shown without its escape sequence metadata.
 
-The embedded pager keeps the last column of each row free, as a place for its cursor at the end of a
+The built-in pager keeps the last column of each row free, as a place for its cursor at the end of a
 line. So `ppaged()` renders for one column less than the pager's window has, and a table or rule
 which Rich makes as wide as the terminal is a column or two narrower there than `poutput()` prints
 it. That holds for short output which is printed without paging too. Only a line too long for the
@@ -159,13 +159,13 @@ Applications whose users are affected can use an [external pager](#external-page
 ### External pagers
 
 Set `self.use_builtin_pager = False` to always use the external commands configured in `self.pager`
-and `self.pager_chop`. This is the opt-out for applications which need `less` features the embedded
+and `self.pager_chop`. This is the opt-out for applications which need `less` features the built-in
 pager does not provide. External pagers temporarily hide the toolbar and restore it on exit.
 
-The setting only ever turns the embedded pager off. Because the embedded pager shares the toolbar's
+The setting only ever turns the built-in pager off. Because the built-in pager shares the toolbar's
 display, it is unavailable anywhere a toolbar is not running, such as a command invoked outside the
 command loop, and `ppaged()` uses the external pager there regardless of this setting. For the same
-reason, the embedded pager closes if the toolbar stops while output is being paged, which is what an
+reason, the built-in pager closes if the toolbar stops while output is being paged, which is what an
 exception from `get_bottom_toolbar()` does. `ppaged()` then shows that output with the external
 pager, so none of it is lost.
 
@@ -173,7 +173,7 @@ The external pager is the command in `self.pager`, or `self.pager_chop` when cho
 `less` on POSIX systems and `more` on Windows by default. If that program cannot be run, for example
 because it is not installed, the output is printed without paging. A pager command which could not
 be run is not tried again while the application is running. `self.pager` and `self.pager_chop` are
-separate commands, so the shell may report each of them once. The embedded pager runs no program, so
+separate commands, so the shell may report each of them once. The built-in pager runs no program, so
 none of this affects it.
 
 Alternatively, a terminal pager can be invoked directly using the ability to run shell commands with
