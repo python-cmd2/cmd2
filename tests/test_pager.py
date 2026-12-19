@@ -603,6 +603,8 @@ class PagerKeys:
         self.pager = pager
         self.presses = 0
         self.states = []
+        # The size of the terminal which the last frame was drawn for.
+        self.size = None
         self.updated = threading.Condition()
         ui = app.main_session.app
         ui.key_processor.after_key_press += self._count
@@ -612,12 +614,13 @@ class PagerKeys:
         with self.updated:
             self.presses += 1
 
-    def _record(self, _) -> None:
+    def _record(self, ui) -> None:
         # Read the pager's own buffer, not the focused one, which is the search field
         # while a search is being typed. Read it after rendering, because
         # prompt-toolkit settles the window's scroll offsets while it draws.
         with self.updated:
             window = self.pager.text.window
+            self.size = ui.renderer._last_size
             self.states.append(
                 (
                     self.presses,
@@ -629,11 +632,23 @@ class PagerKeys:
             self.updated.notify_all()
 
     def shown(self) -> list[str]:
-        """Return the rows of the pager's window as the last frame drew them, without the space after their text."""
-        renderer = self.app.main_session.app.renderer
-        screen, columns = renderer._last_screen, renderer._last_size.columns
-        height = self.pager.text.window.render_info.window_height
-        return ["".join(screen.data_buffer[row][column].char for column in range(columns)).rstrip() for row in range(height)]
+        """Return the rows of the pager's window as the last frame drew them, without the space after their text.
+
+        They are read on the display's own thread, which is between two frames then. The renderer forgets its last
+        screen while it draws another after the terminal's size has changed, and prompt-toolkit looks for such a
+        change by itself twice a second, so a frame can be in progress whenever this is called after a resize.
+        """
+        ui = self.app.main_session.app
+
+        async def read() -> list[str]:
+            renderer = ui.renderer
+            screen, columns = renderer._last_screen, renderer._last_size.columns
+            height = self.pager.text.window.render_info.window_height
+            return [
+                "".join(screen.data_buffer[row][column].char for column in range(columns)).rstrip() for row in range(height)
+            ]
+
+        return asyncio.run_coroutine_threadsafe(read(), ui.loop).result(timeout=10)
 
     def press(self, keys, row=None, column=0, *, top=None) -> None:
         """Send keys and wait for a drawn frame that shows the expected position.
@@ -1234,22 +1249,24 @@ def rows_of(lines, columns) -> list[str]:
 
 
 def resize(keys, *, rows, columns) -> None:
-    """Give the terminal another size, and wait for the pager to be drawn at it."""
+    """Give the terminal another size, and wait for the pager to be drawn at it.
+
+    A frame which was begun for the old size can be finished after the new one is set, so the wait is for a frame
+    drawn for the new one, and not for the next frame.
+    """
     ui = keys.app.main_session.app
-    window = keys.pager.text.window
+    size = Size(rows=rows, columns=columns)
 
     def drawn(seconds: float) -> bool:
-        info = window.render_info
-        if len(keys.states) > frames and info is not None and info.window_width == columns:
+        if keys.size == size:
             return True
         keys.updated.wait(seconds)
         return False
 
     with keys.updated:
-        frames = len(keys.states)
-        keys.app.main_session.output.size = Size(rows=rows, columns=columns)
+        keys.app.main_session.output.size = size
         ui.invalidate()
-        assert wait_while_running(drawn) or drawn(0), f"no frame at {columns} columns: {keys.states[-3:]}"
+        assert wait_while_running(drawn) or drawn(0), f"no frame at {columns} columns by {rows} rows: {keys.states[-3:]}"
 
 
 def test_pager_stops_scrolling_with_the_end_of_wrapped_text_at_the_bottom_of_the_window(toolbar_app) -> None:
