@@ -330,8 +330,8 @@ def short_pipe_start_wait(monkeypatch) -> None:
     )
 
 
-@pytest.fixture
-def toolbar_app():
+def terminal_app(**session_kwargs):
+    """Yield an application on a terminal of its own, the pipe which is that terminal's input, and what is written to it."""
     app = cmd2.Cmd(allow_cli_args=False)
     output = Terminal()
     app.stdout = output
@@ -341,16 +341,22 @@ def toolbar_app():
         # builds a real one on demand for calls such as patch_stdout() in
         # _read_raw_input(), which needs a console that Windows CI does not provide.
         with create_app_session(input=pipe, output=terminal):
-            app.main_session = PromptSession(
-                input=pipe,
-                output=terminal,
-                bottom_toolbar="STATUS",
-                refresh_interval=0.01,
-            )
+            app.main_session = PromptSession(input=pipe, output=terminal, **session_kwargs)
             # How long an Escape is held to see whether it begins another key, which is half a second otherwise. All of
             # a key is written to the pipe at once here.
             app.main_session.app.ttimeoutlen = 0.01
             yield app, pipe, output
+
+
+@pytest.fixture
+def toolbar_app():
+    yield from terminal_app(bottom_toolbar="STATUS", refresh_interval=0.01)
+
+
+@pytest.fixture
+def plain_app():
+    """An application on a terminal of its own which has no bottom toolbar."""
+    yield from terminal_app()
 
 
 class SessionServer:

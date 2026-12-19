@@ -669,9 +669,12 @@ class Cmd:
             if callargs:
                 self._startup_commands.extend(callargs)
 
-        # The built-in pager shares the main toolbar. Applications can opt back
-        # into their configured external pager by setting this to False.
-        self.use_builtin_pager = enable_bottom_toolbar
+        # Whether ppaged() uses the built-in pager, which keeps the bottom toolbar visible, and not the external
+        # pager commands below. The external pager of Windows always wraps, and can lose text which is not ASCII.
+        self.use_builtin_pager = enable_bottom_toolbar or sys.platform.startswith("win")
+
+        # Set once the built-in pager could not be given a display of its own, which is then not tried again.
+        self._pager_display_disabled = False
 
         # Set the pager(s) for use when displaying output using a pager
         if sys.platform.startswith("win"):
@@ -2055,13 +2058,18 @@ class Cmd:
         A pager is not used inside a script (Python or text) or when output is
         redirected or piped, and in these cases, output is sent to `poutput`.
 
-        While the bottom toolbar is running, the built-in pager keeps it visible and refreshing.
-        Set ``use_builtin_pager=False`` to use the configured external ``pager`` or ``pager_chop``
-        command instead; external pagers temporarily hide the toolbar. Where no toolbar is
-        running, such as outside the command loop, the external pager is used regardless. That
-        includes the rest of a command whose toolbar stopped after an error: if that happens while
-        the built-in pager is open, the output is paged again with the external pager, as it was
-        rendered for the built-in one.
+        The built-in pager is used where ``use_builtin_pager`` is True, which it is by default if
+        the bottom toolbar is enabled, and on Windows. While the bottom toolbar is running, the
+        built-in pager keeps it visible and refreshing. Where none is running, such as in an
+        application without one or outside the command loop, the pager is given a display of its
+        own for as long as it is open. Set ``use_builtin_pager=False`` to use the configured
+        external ``pager`` or ``pager_chop`` command instead; external pagers temporarily hide the
+        toolbar.
+
+        The external pager is also used where the built-in one cannot have a display: while the
+        toolbar is suspended, while a prompt has the terminal, and for the rest of a command whose
+        toolbar stopped after an error. If that happens while the built-in pager is open, the
+        output is paged again with the external pager, as it was rendered for the built-in one.
 
         The built-in pager keeps the last column of each row free, so output is rendered for one
         column less than its window has. A ``width`` in ``rich_print_kwargs`` narrower than that
@@ -2099,11 +2107,30 @@ class Cmd:
 
         pager = self.pager_chop if chop else self.pager
 
-        # Page inside the toolbar's display only when the command loop is already
-        # running one. Starting one here would seize the terminal for commands run
-        # outside that loop, which the toolbar is documented not to do.
+        # The built-in pager draws on the display of the bottom toolbar, where the command loop is running one.
         toolbar = self._command_toolbar
         builtin_pager = toolbar if self.use_builtin_pager and toolbar is not None and toolbar.is_active else None
+
+        # Where there is no such display, the pager is given one for as long as it is open, as an external pager is
+        # given the terminal. A toolbar which has stepped aside, or has stopped after an error, is a display which
+        # something else has the terminal of, and the external pager is used as it is with use_builtin_pager off.
+        own_display: command_toolbar.CommandToolbar | None = None
+        if (
+            self.use_builtin_pager
+            and toolbar is None
+            and functional_terminal
+            and can_block
+            and not self._pager_display_disabled
+            and self._is_tty_session(self.main_session)
+            and not self.main_session.app.is_running
+        ):
+            try:
+                own_display = command_toolbar.CommandToolbar(self)
+            except Exception as exc:  # noqa: BLE001
+                # As for the toolbar: a display which cannot be made is no reason for the command to fail.
+                self._disable_pager_display(exc)
+            else:
+                builtin_pager = own_display
 
         # Check if we are outputting to a pager. An external one which the shell could not run is not tried again,
         # which is no reason to go without the built-in pager.
@@ -2138,11 +2165,15 @@ class Cmd:
                 )
             output = capture.get()
 
-            if builtin_pager is not None and builtin_pager.page(output, chop=chop):
+            if own_display is not None:
+                if self._page_on_own_display(own_display, output, chop=chop):
+                    return
+            elif builtin_pager is not None and builtin_pager.page(output, chop=chop):
                 return
-            # Either no toolbar is running, or it stopped after an error while its pager was open, and the pager
-            # with it. That command carries on without a toolbar, so its output is paged the way that is done where
-            # none is running. It is not rendered again for that: what it was rendered from may not give it twice.
+            # Either the built-in pager is not used, or its display could not start, or stopped after an error while
+            # the pager was open, and the pager with it. A command whose toolbar stopped carries on without one, so
+            # its output is paged with the external pager. It is not rendered again for that: what it was rendered
+            # from may not give it twice.
 
             if console.legacy_windows:
                 # A legacy Windows console prints ANSI style sequences as text when an external pager writes them.
@@ -2312,6 +2343,38 @@ class Cmd:
         else:
             with self._command_toolbar.suspend():
                 yield
+
+    def _disable_pager_display(self, error: BaseException) -> None:
+        """Say once why the built-in pager has no display of its own, and do not try to give it one again."""
+        self._pager_display_disabled = True
+        self.perror(f"Using the external pager, since the built-in pager could not start: {error!r}")
+
+    def _page_on_own_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
+        """Show text in the built-in pager on a display which is started for it, and stopped when the pager closes.
+
+        :param display: a display which has not been started
+        :param text: what to show, rendered for a terminal of as many columns as display.pager_columns() returns
+        :param chop: True to cut lines off at the edge of the screen, False to wrap them
+        :return: False if the display could not start, or the text was not shown for a reason which
+                 CommandToolbar.page() gives; True otherwise
+        """
+        try:
+            with self.sigint_protection:
+                display.start()
+        except Exception as exc:  # noqa: BLE001
+            self._disable_pager_display(exc)
+            return False
+
+        # For as long as it runs, this is the display whose loop draws on the terminal, as the toolbar's is.
+        self._command_toolbar = display
+        try:
+            return display.page(text, chop=chop)
+        finally:
+            with self.sigint_protection:
+                try:
+                    display.stop()
+                finally:
+                    self._command_toolbar = None
 
     @contextlib.contextmanager
     def _command_toolbar_context(self) -> Generator[None]:

@@ -202,4 +202,5 @@ ended there, so whatever comes next starts on a new line.
 
 The command toolbar is used by the interactive command loop, including startup commands and scripts
 launched from that loop. It is disabled for non-interactive input. Calls to `onecmd_plus_hooks()`
-outside the command loop do not start a toolbar.
+outside the command loop do not start a toolbar. The one exception is the built-in pager, which
+shows the toolbar for as long as it is open, there as anywhere.

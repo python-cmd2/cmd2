@@ -19,11 +19,12 @@
           the terminal in the new `Cmd.suspend_bottom_toolbar()` context manager.
         - A line of output left unfinished when a command ends is ended there, so the next prompt
           starts on a new line.
-    - **Built-in pager.** While the bottom toolbar is running, `Cmd.ppaged()` now shows long output
-      in a pager built into cmd2, so the toolbar stays visible and refreshing instead of the
-      terminal being handed to an external pager. See the
-      [Built-in pager](docs/features/os.md#built-in-pager) documentation for its keys and known
-      limits.
+    - **Built-in pager.** `Cmd.ppaged()` can now show long output in a pager built into cmd2 instead
+      of handing the terminal to an external pager. It is the default in an application which
+      enables the bottom toolbar, where the toolbar now stays visible and refreshing while output is
+      paged, and on Windows, where the external pager (`more`) always wraps and can lose text which
+      is not ASCII. See the [Built-in pager](docs/features/os.md#built-in-pager) documentation for
+      its keys and known limits.
         - It scrolls and searches with the keys of `less`, such as `Space`/`b`, `j`/`k`, `g`/`G`,
           `/`, `?`, `n`/`N`, and `q` to close. A search finds plain text as it is typed, and has no
           regular expressions.
@@ -33,9 +34,10 @@
         - Output which already fits on the screen is printed directly rather than paged.
         - The pager takes over the whole screen, so unlike the default `less -RXF`, it leaves none
           of the output in the terminal's scrollback once it is closed.
-        - Set `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop`
-          commands. Applications which do not enable the bottom toolbar are not affected, and use
-          the external pager as before.
+        - `self.use_builtin_pager` chooses the pager. Set it to `False` to keep using the external
+          `pager`/`pager_chop` commands, or to `True` to use the built-in pager on any platform. An
+          application on macOS or Linux which does not enable the bottom toolbar is not affected,
+          and uses the external pager as before.
         - A theme can change two new styles: `Cmd2Style.PAGER_SEARCH_CURRENT`, for the search match
           the pager last went to, and `Cmd2Style.PAGER_LINE_CONTINUES`, for the `>` on a chopped
           line.

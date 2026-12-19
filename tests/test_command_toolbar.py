@@ -1461,20 +1461,208 @@ def test_builtin_pager_writes_output_which_fits_as_the_terminal_can_show_it(outp
     assert lines == [written]
 
 
-def test_builtin_pager_needs_an_already_running_toolbar(toolbar_app, monkeypatch) -> None:
-    app, _, _ = toolbar_app
-    app.use_builtin_pager = True
+def test_builtin_pager_is_the_default_with_a_toolbar_and_on_windows() -> None:
+    """The external pager of Windows always wraps, and can lose text which is not ASCII, so the built-in one is used there."""
+    assert Cmd(allow_cli_args=False, enable_bottom_toolbar=True).use_builtin_pager is True
+    assert Cmd(allow_cli_args=False).use_builtin_pager is sys.platform.startswith("win")
+
+
+def page_alone(app, pipe, monkeypatch, *objects, keys="q", **kwargs) -> list[bool]:
+    """Call ppaged() where no toolbar is displayed, and type keys once the built-in pager has opened.
+
+    :return: for each frame the pager drew, whether the display it drew on was the application's toolbar display then
+    """
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
-    # Outside the command loop there is no toolbar to page inside. Starting one here
-    # would wrap the terminal streams and enter raw mode where the docs promise not to.
+    entered = threading.Event()
+    frames = []
+
+    def observe(ui):
+        if ui.full_screen:
+            frames.append(app._command_toolbar is not None and app._command_toolbar.app is ui)
+            entered.set()
+
+    def interact():
+        if entered.wait(2):
+            send_keys(app, pipe, keys)
+
+    app.main_session.app.after_render += observe
+    try:
+        with ThreadPoolExecutor() as executor:
+            interaction = executor.submit(interact)
+            try:
+                app.ppaged(*objects, **kwargs)
+            finally:
+                # Whatever did not open the pager is not waited for.
+                entered.set()
+            interaction.result(timeout=2)
+    finally:
+        app.main_session.app.after_render -= observe
+    return frames
+
+
+LONG_OUTPUT = "\n".join(f"row {number:03d}" for number in range(100))
+
+
+@pytest.mark.parametrize("quit_key", ["q", "\x03"])
+def test_builtin_pager_pages_where_no_toolbar_is_enabled(plain_app, monkeypatch, quit_key) -> None:
+    """With no toolbar to share a display with, the pager is given one for as long as it is open."""
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    session = app.main_session
+    before = (session.app.layout, session.app.key_bindings, session.app.erase_when_done)
+    with mock.patch("subprocess.Popen") as external:
+        frames = page_alone(app, pipe, monkeypatch, LONG_OUTPUT, keys=quit_key)
+        external.assert_not_called()
+    assert frames
+    assert all(frames)
+    # Nothing of the display outlives the pager.
+    assert app._command_toolbar is None
+    assert app.stdout is output
+    assert (session.app.layout, session.app.key_bindings, session.app.erase_when_done) == before
+    assert not session.app.full_screen
+    assert not session.app.renderer.full_screen
+    assert not session.app.is_running
+    assert get_typeahead(pipe) == []
+    # And it can be opened again.
+    assert all(page_alone(app, pipe, monkeypatch, LONG_OUTPUT))
+
+
+def test_builtin_pager_with_a_display_of_its_own_keeps_what_is_typed_after_it_closes(plain_app, monkeypatch) -> None:
+    app, pipe, _ = plain_app
+    app.use_builtin_pager = True
+    assert page_alone(app, pipe, monkeypatch, LONG_OUTPUT, keys="qnext")
+    assert [press.key for press in get_typeahead(pipe)] == list("next")
+
+
+def test_builtin_pager_with_a_display_of_its_own_writes_output_which_fits(plain_app, monkeypatch) -> None:
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    with mock.patch("subprocess.Popen") as external, mock.patch("cmd2.command_toolbar.Pager") as pager:
+        assert page_alone(app, pipe, monkeypatch, "short output") == []
+        external.assert_not_called()
+        pager.assert_not_called()
+    assert "short output\n" in output.getvalue()
+    assert app._command_toolbar is None
+    assert app.stdout is output
+
+
+def test_builtin_pager_shows_the_toolbar_where_the_command_loop_is_not_displaying_it(toolbar_app, monkeypatch) -> None:
+    """A command run outside the command loop has no toolbar, and its pager is given a display which draws one."""
+    app, pipe, _ = toolbar_app
+    app.use_builtin_pager = True
+    bottoms = []
+
+    def observe(ui):
+        if ui.full_screen:
+            screen, size = ui.renderer._last_screen, ui.renderer._last_size
+            bottoms.append("".join(screen.data_buffer[size.rows - 1][column].char for column in range(6)))
+
+    app.main_session.app.after_render += observe
+    with mock.patch("subprocess.Popen") as external:
+        assert all(page_alone(app, pipe, monkeypatch, LONG_OUTPUT))
+        external.assert_not_called()
+    assert bottoms
+    assert set(bottoms) == {"STATUS"}
+    assert app._command_toolbar is None
+
+
+@TERMINAL_WIDTHS
+def test_builtin_pager_with_a_display_of_its_own_is_given_output_rendered_for_the_columns_it_shows(
+    plain_app, monkeypatch, legacy, rich_columns, pager_columns
+) -> None:
+    app, _, _ = plain_app
+    page_full_width_table(app, monkeypatch, legacy=legacy, rich_columns=rich_columns, pager_columns=pager_columns)
+    with mock.patch.object(command_toolbar.CommandToolbar, "page") as page:
+        app.ppaged(full_width_table(100))
+    page.assert_called_once()
+    lines = su.strip_style(page.call_args.args[0]).splitlines()
+    assert {su.str_width(line) for line in lines} == {pager_columns - 1}
+
+
+def external_pager_only(app, monkeypatch) -> None:
+    """Page long output where the built-in pager is asked for, and require that only the external one is started."""
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
     with (
         mock.patch.object(command_toolbar.CommandToolbar, "start") as start,
         mock.patch("subprocess.Popen") as external,
     ):
-        app.ppaged("row\n" * 200)
+        app.ppaged(LONG_OUTPUT)
     start.assert_not_called()
     external.assert_called_once()
+
+
+def test_builtin_pager_is_given_no_display_when_it_is_turned_off(plain_app, monkeypatch) -> None:
+    app, _, _ = plain_app
+    app.use_builtin_pager = False
+    external_pager_only(app, monkeypatch)
+
+
+def test_builtin_pager_is_given_no_display_without_a_terminal_to_read_keys_from(monkeypatch) -> None:
+    """A session which reads no terminal, as one whose input is redirected does, has nothing to close a pager with."""
+    app = Cmd(allow_cli_args=False)
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdout", Terminal())
+    assert not app._is_tty_session(app.main_session)
+    external_pager_only(app, monkeypatch)
+
+
+def test_builtin_pager_is_given_no_display_while_the_prompt_has_the_terminal(plain_app, monkeypatch) -> None:
+    """Output paged from another thread while the prompt is waiting cannot have the prompt's own application."""
+    app, _, _ = plain_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(type(app.main_session.app), "is_running", mock.PropertyMock(return_value=True))
+    external_pager_only(app, monkeypatch)
+
+
+def test_builtin_pager_is_given_no_display_while_the_toolbar_is_suspended(toolbar_app, monkeypatch) -> None:
+    """A command which has the toolbar step aside has the terminal for something else, and pages as before."""
+    app, _, _ = toolbar_app
+    app.use_builtin_pager = True
+    with app._command_toolbar_context(), app.suspend_bottom_toolbar():
+        start = mock.patch.object(command_toolbar.CommandToolbar, "start")
+        monkeypatch.setattr(app, "stdin", Terminal())
+        monkeypatch.setenv("TERM", "xterm")
+        with start as started, mock.patch("subprocess.Popen") as external:
+            app.ppaged(LONG_OUTPUT)
+        started.assert_not_called()
+        external.assert_called_once()
+
+
+@pytest.mark.parametrize("fails", ["__init__", "start"])
+def test_builtin_pager_gives_way_when_its_display_cannot_start(plain_app, monkeypatch, capsys, fails) -> None:
+    """The output is paged with the external pager, the reason is given once, and the display is not tried again."""
+    app, _, _ = plain_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    with (
+        mock.patch.object(command_toolbar.CommandToolbar, fails, side_effect=RuntimeError("no display")) as failed,
+        mock.patch("subprocess.Popen") as external,
+    ):
+        app.ppaged(LONG_OUTPUT)
+        app.ppaged(LONG_OUTPUT)
+    failed.assert_called_once()
+    assert external.call_count == 2
+    assert capsys.readouterr().err.count("no display") == 1
+    assert app._command_toolbar is None
+    assert not app.main_session.app.is_running
+
+
+def test_builtin_pager_with_a_display_of_its_own_gives_the_terminal_back_when_interrupted(plain_app, monkeypatch) -> None:
+    app, _, output = plain_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    with (
+        mock.patch.object(command_toolbar.CommandToolbar, "page", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        app.ppaged(LONG_OUTPUT)
+    assert app._command_toolbar is None
+    assert app.stdout is output
+    assert not app.main_session.app.is_running
 
 
 def test_builtin_pager_is_used_after_the_external_pager_could_not_be_run(toolbar_app, monkeypatch) -> None:
