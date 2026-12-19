@@ -190,6 +190,15 @@ with self.suspend_bottom_toolbar():
     answer = input("Continue? ")
 ```
 
+Use this context even if your application has no toolbar. If the built-in pager is opening or using
+a display of its own on another thread, `suspend_bottom_toolbar()` waits for that display to close
+before your code runs. If the pager has yet to show the text, cmd2 prints it before handing over the
+terminal. Leaving the context does not reopen the pager.
+
+Calls to `ppaged()` during the suspension use the [external pager](./os.md#external-pagers). If
+suspensions nest or overlap, the built-in pager can open its own display again only after all
+suspensions end.
+
 Suspending matters for subprocesses even when they only print. While the toolbar is displayed, the
 terminal is in raw mode, so the kernel generates no signals from keystrokes. cmd2 sends `Ctrl-C` on
 to its own process group, which reaches a subprocess your command started and waits on, but `Ctrl-\`
@@ -202,7 +211,8 @@ ended there, so whatever comes next starts on a new line.
 
 The command toolbar is used by the interactive command loop, including startup commands and scripts
 launched from that loop. It is disabled for non-interactive input. Calls to `onecmd_plus_hooks()`
-outside the command loop do not start a toolbar.
+outside the command loop do not start a toolbar. The one exception is the built-in pager, which
+shows the toolbar there too, for as long as it is open.
 
 In a terminal whose `TERM` is `dumb` or `unknown`, such as the shell mode of Emacs, `prompt-toolkit`
 draws a plain prompt without the toolbar, since such a terminal cannot move its cursor. `cmd2` then

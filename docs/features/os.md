@@ -48,12 +48,26 @@ is redirected or piped, `ppaged()` falls back to `poutput()`.
 
 ### Built-in pager
 
-While the [bottom toolbar](./prompt.md#bottom-toolbar) is running, `ppaged()` displays its output in
-a built-in pager rather than handing the terminal to an external program. The toolbar stays visible
-and keeps refreshing beneath the paged output, and `cmd2` never gives up control of the terminal.
+Where `self.use_builtin_pager` is `True`, `ppaged()` displays its output in a built-in pager rather
+than handing the terminal to an external program. That is the default in two cases:
 
-Output which already fits in the space above the toolbar is printed directly, so there is no pager
-to dismiss.
+- **The application enables the [bottom toolbar](./prompt.md#bottom-toolbar).** The toolbar stays
+  visible and keeps refreshing beneath the paged output, and `cmd2` never gives up control of the
+  terminal.
+- **On Windows.** Its own pager, `more`, always wraps, and can lose text which is not ASCII.
+
+Everywhere else it is `False`, and `ppaged()` uses an [external pager](#external-pagers). An
+application can set it to `True` to use the built-in pager on any platform, with or without a
+toolbar.
+
+When the output fits on the screen, `ppaged()` prints it directly, above the toolbar if there is
+one. Without a toolbar, short output needs no temporary display. The following calls print
+`firstsecond` on one line when the text fits.
+
+```py
+self.ppaged("first", end="")
+self.poutput("second")
+```
 
 The built-in pager takes over the whole screen while it is open, and the terminal shows what it
 showed before once the pager is closed. So none of the paged output is left on the screen or in the
@@ -162,13 +176,25 @@ Set `self.use_builtin_pager = False` to always use the external commands configu
 and `self.pager_chop`. This is the opt-out for applications which need `less` features the built-in
 pager does not provide. External pagers temporarily hide the toolbar and restore it on exit.
 
-The setting only ever turns the built-in pager off. Because the built-in pager shares the toolbar's
-display, it is unavailable anywhere a toolbar is not running, such as a command invoked outside the
-command loop or a [dumb terminal](./prompt.md#commands-that-take-over-the-terminal), and `ppaged()`
-uses the external pager there regardless of this setting. For the same reason, the built-in pager
-closes if the toolbar stops while output is being paged, which is what an exception from
-`get_bottom_toolbar()` does. `ppaged()` then shows that output with the external pager, so none of
-it is lost.
+The built-in pager shares the command toolbar's display. When the command toolbar is absent, the
+pager opens its own display as needed and shows the toolbar if enabled. Even with
+`self.use_builtin_pager = True`, `ppaged()` uses the external pager in the following cases.
+
+- **A prompt is waiting for input.** This applies when another thread calls `ppaged()` during the
+  main prompt, `read_input()`, `read_secret()`, or `select()`.
+- **The application has suspended the toolbar.** [cmd2.Cmd.suspend_bottom_toolbar][] also prevents
+  the built-in pager from opening its own display, even without a toolbar.
+- **The terminal uses a [plain prompt](./prompt.md#commands-that-take-over-the-terminal).** This
+  includes terminals where `prompt-toolkit` treats `TERM=dumb` or `TERM=unknown` as a signal to
+  avoid cursor movement.
+- **The display cannot start.** If the command toolbar fails to start, `ppaged()` leaves it
+  disabled. If the pager cannot measure its own display or start it, `cmd2` reports the error once
+  and skips that display for the rest of the session.
+- **The toolbar fails after startup.** If `get_bottom_toolbar()` raises an exception while the
+  built-in pager is open, the pager closes and `ppaged()` sends the same output to the external
+  pager. Later calls to `ppaged()` in that command also use the external pager. This applies even
+  when `onecmd_plus_hooks()` runs the command outside the command loop. The next command can use the
+  built-in pager again.
 
 The external pager is the command in `self.pager`, or `self.pager_chop` when chopping long lines:
 `less` on POSIX systems and `more` on Windows by default. If that program cannot be run, for example
