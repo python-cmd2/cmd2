@@ -192,7 +192,8 @@ with self.suspend_bottom_toolbar():
 
 Use this context even if your application has no toolbar. If the built-in pager is opening or using
 a display of its own on another thread, `suspend_bottom_toolbar()` waits for that display to close
-before your code runs. Leaving the context does not reopen the pager.
+before your code runs. If the pager has yet to show the text, cmd2 prints it before handing over the
+terminal. Leaving the context does not reopen the pager.
 
 Calls to `ppaged()` during the suspension use the [external pager](./os.md#external-pagers). If
 suspensions nest or overlap, the built-in pager can open its own display again only after all

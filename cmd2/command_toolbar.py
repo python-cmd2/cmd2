@@ -754,13 +754,25 @@ class CommandToolbar:
         """Return how many columns of a line page() shows on a row, which is the width to render text for it at."""
         return text_columns(self.app.output.get_size().columns)
 
+    def pager_size(self) -> Size | None:
+        """Measure the terminal, giving up a standalone display if its size is unavailable."""
+        try:
+            return self.app.output.get_size()
+        except Exception as exc:
+            if self.cmd._pager_display is not self:
+                raise
+            self.cmd._disable_pager_display(exc)
+            return None
+
+    def write_output(self, text: str) -> None:
+        """Write the captured text safely, stripping styles on legacy consoles."""
+        self.cmd._write_pager_output(writable(text, styled=not is_legacy_console(self.app.output)))
+
     def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
         """Write text directly if it fits above the toolbar, or on the whole screen where there is none."""
         if not output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
             return False
-        # A legacy console shows escape sequences as text when written directly.
-        self.cmd.stdout.write(writable(text, styled=not is_legacy_console(self.app.output)))
-        self.cmd.stdout.flush()
+        self.write_output(text)
         return True
 
     def page(self, text: str, *, chop: bool) -> bool:
@@ -772,8 +784,11 @@ class CommandToolbar:
                  open, or stops because the terminal's input ended before the pager opened, which leaves the
                  text to be shown some other way; True otherwise
         """
+        size = self.pager_size()
+        if size is None:
+            return False
         try:
-            self._page(text, chop=chop)
+            self._page(text, size, chop=chop)
         except (EOFError, _NotRunningError):
             # The terminal's input ended before the pager opened, which ends the display as an ordinary shutdown
             # and not as a failure for the command to hear about. That can be before the pager was asked for, while
@@ -793,9 +808,8 @@ class CommandToolbar:
             return False
         return True
 
-    def _page(self, text: str, *, chop: bool) -> None:
+    def _page(self, text: str, size: Size, *, chop: bool) -> None:
         """Write the text if it fits on the screen, and show it in a pager until that is closed if not."""
-        size = self.app.output.get_size()
 
         def measure_toolbar() -> int:
             if not self.app.renderer.height_is_known:

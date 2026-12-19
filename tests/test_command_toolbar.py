@@ -1657,6 +1657,48 @@ def test_standalone_pager_preserves_an_unfinished_line(plain_app, monkeypatch) -
     assert output.getvalue() == "firstsecond\n"
 
 
+def test_standalone_pager_escapes_only_unencodable_characters(plain_app, monkeypatch) -> None:
+    app, pipe, _ = plain_app
+    app.use_builtin_pager = True
+    with io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="") as stream:
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+        monkeypatch.setattr(app, "stdout", stream)
+        with mock.patch("subprocess.Popen") as external:
+            assert page_alone(app, pipe, monkeypatch, "café 漢🙂 end") == []
+        external.assert_not_called()
+        assert stream.buffer.getvalue() == b"caf\xe9 \\u6f22\\U0001f642 end\n"
+
+
+def test_standalone_pager_loses_the_terminal_size_after_startup(plain_app, monkeypatch, capsys) -> None:
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    start = command_toolbar.CommandToolbar.start
+    get_size = app.main_session.output.get_size
+    owner = threading.current_thread()
+
+    def lose_size():
+        if threading.current_thread() is owner:
+            raise OSError("lost terminal size")
+        return get_size()
+
+    def start_display(display):
+        start(display)
+        monkeypatch.setattr(display.app.output, "get_size", lose_size)
+
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "start", start_display)
+    with mock.patch("subprocess.Popen") as external:
+        page_alone(app, pipe, monkeypatch, LONG_OUTPUT)
+        assert app.stdout is output
+        assert not app.main_session.app.is_running
+        monkeypatch.setattr(app.main_session.output, "get_size", get_size)
+        app.ppaged("second")
+    assert external.return_value.communicate.call_args_list == [
+        mock.call((LONG_OUTPUT + "\n").encode()),
+        mock.call(b"second\n"),
+    ]
+    assert capsys.readouterr().err.count("lost terminal size") == 1
+
+
 def test_standalone_pager_loses_the_terminal_size_after_rendering(plain_app, monkeypatch, capsys) -> None:
     """The width was available to Rich, but the pager can no longer tell whether the output fits."""
     app, _, _ = plain_app
@@ -1714,28 +1756,52 @@ def test_standalone_pager_stays_closed_after_suspension(plain_app, monkeypatch) 
     assert app._read_raw_input("Next: ", app.main_session, pre_run=lambda: pipe.send_text("answer\n")) == "answer"
 
 
-def test_standalone_pager_startup_excludes_suspension(plain_app, monkeypatch) -> None:
+@pytest.mark.parametrize("handoff", ["suspension", "command"])
+def test_standalone_pager_startup_hands_over_the_terminal(toolbar_app, monkeypatch, handoff) -> None:
     """Hold start() just before it returns, while another thread asks for the terminal."""
-    app, pipe, _ = plain_app
+    app, pipe, output = toolbar_app
     app.use_builtin_pager = True
     started = threading.Event()
     start = command_toolbar.CommandToolbar.start
 
     def hold_start(display):
+        assert not display.app.is_running
         start(display)
-        started.set()
-        display.pager_close_requested.wait(5)
+        if not started.is_set():
+            started.set()
+            display.pager_close_requested.wait(5)
 
     monkeypatch.setattr(command_toolbar.CommandToolbar, "start", hold_start)
     with mock.patch("subprocess.Popen") as external, ThreadPoolExecutor() as executor:
         paging = executor.submit(page_alone, app, pipe, monkeypatch, LONG_OUTPUT)
         assert started.wait(5)
-        with app.suspend_bottom_toolbar():
-            assert not app.main_session.app.is_running
-            assert app._command_toolbar is None
-        # A pager that never opened must still deliver its output.
-        assert paging.result(timeout=5) == []
-        external.assert_called_once()
+        with app.suspend_bottom_toolbar() if handoff == "suspension" else app._command_toolbar_context():
+            assert app.main_session.app.is_running is (handoff == "command")
+            assert (app._command_toolbar is not None) is (handoff == "command")
+            # Deliver the text before handing over the terminal, without starting another input reader.
+            assert paging.result(timeout=5) == []
+            assert LONG_OUTPUT + "\n" in output.getvalue()
+            external.assert_not_called()
+    assert not app._command_toolbar_disabled
+    assert not app.main_session.app.is_running
+
+
+def test_standalone_pager_cannot_start_while_command_toolbar_is_starting(toolbar_app, monkeypatch) -> None:
+    app, _, _ = toolbar_app
+    display = command_toolbar.CommandToolbar(app)
+    start = command_toolbar.CommandToolbar.start
+    results = []
+
+    def start_toolbar(toolbar):
+        if toolbar is not display:
+            with ThreadPoolExecutor() as executor:
+                results.append(executor.submit(app._page_on_own_display, display, "short", chop=False).result(timeout=5))
+        start(toolbar)
+
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "start", start_toolbar)
+    with app._command_toolbar_context():
+        assert results == [False]
+        assert app.main_session.app.is_running
 
 
 def test_standalone_pager_failure_lasts_for_one_command(toolbar_app, monkeypatch, capsys) -> None:
@@ -1922,16 +1988,19 @@ def test_builtin_pager_gives_way_when_its_display_cannot_start(plain_app, monkey
     assert not app.main_session.app.is_running
 
 
-def test_builtin_pager_with_a_display_of_its_own_gives_the_terminal_back_when_interrupted(plain_app, monkeypatch) -> None:
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+def test_standalone_pager_restores_the_terminal_and_propagates_unrelated_errors(plain_app, monkeypatch, error) -> None:
     app, _, output = plain_app
     app.use_builtin_pager = True
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
     with (
-        mock.patch.object(command_toolbar.CommandToolbar, "page", side_effect=KeyboardInterrupt),
-        pytest.raises(KeyboardInterrupt),
+        mock.patch.object(command_toolbar.CommandToolbar, "_page", side_effect=error),
+        mock.patch("subprocess.Popen") as external,
+        pytest.raises(error),
     ):
         app.ppaged(LONG_OUTPUT)
+    external.assert_not_called()
     assert app._command_toolbar is None
     assert app.stdout is output
     assert not app.main_session.app.is_running

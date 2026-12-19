@@ -586,6 +586,7 @@ class Cmd:
         # A temporary display reserves the terminal from before start() until stop() has restored it.
         self._pager_condition = threading.Condition()
         self._pager_display: command_toolbar.CommandToolbar | None = None
+        self._command_toolbar_starting = False
         self._toolbar_suspensions = 0
         # Set once a toolbar fails to start, so the failure is reported only once
         self._command_toolbar_disabled = False
@@ -2041,6 +2042,15 @@ class Cmd:
         # What a POSIX shell exits with for a command it cannot find, or cannot execute.
         return returncode in (126, 127)
 
+    def _write_pager_output(self, output: str) -> None:
+        """Print captured pager output, escaping characters the terminal cannot encode."""
+        try:
+            self.stdout.write(output)
+        except UnicodeEncodeError:
+            encoding = getattr(self.stdout, "encoding", None) or "ascii"
+            self.stdout.write(output.encode(encoding, errors="backslashreplace").decode(encoding))
+        self.stdout.flush()
+
     def ppaged(
         self,
         *objects: Any,
@@ -2181,20 +2191,11 @@ class Cmd:
                 # A legacy Windows console prints ANSI style sequences as text when an external pager writes them.
                 output = su.strip_style(output)
 
-            def write_output() -> None:
-                """Write the output as it was rendered, where nothing is there to page it."""
-                try:
-                    self.stdout.write(output)
-                except UnicodeEncodeError:
-                    encoding = getattr(self.stdout, "encoding", None) or "ascii"
-                    self.stdout.write(output.encode(encoding, errors="backslashreplace").decode(encoding))
-                self.stdout.flush()
-
             windows_more = sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"}
             if (windows_more and not output.isascii()) or pager in self._unrunnable_pagers:
                 # Windows more can silently drop Unicode text while returning exit code 0. A pager which could not
                 # be run is only got this far with by the built-in pager giving way, and is not tried again.
-                write_output()
+                self._write_pager_output(output)
                 return
 
             # As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 while it runs.
@@ -2239,7 +2240,7 @@ class Cmd:
             if builtin_pager is not None:
                 # The built-in pager gave way to a pager which has shown nothing. What it was showing is not
                 # rendered again for that either.
-                write_output()
+                self._write_pager_output(output)
                 return
             # Nothing has been shown, so this once the objects are rendered a second time below.
 
@@ -2342,7 +2343,8 @@ class Cmd:
 
         If the built-in pager is opening or using its own display on another thread, entering
         this context closes that display and waits for the terminal to be restored. The pager
-        stays closed on exit. Until all suspensions end, ``ppaged()`` uses the external pager.
+        prints any text it has yet to show before handing over the terminal and stays closed
+        on exit. Until all suspensions end, ``ppaged()`` uses the external pager.
         """
         # Secondary prompts use this context too. They share the main prompt's terminal, but run
         # their own applications, so the main application's is_running flag cannot detect them.
@@ -2350,11 +2352,8 @@ class Cmd:
             self._toolbar_suspensions += 1
         try:
             with self._pager_condition:
-                # A temporary display ends with the pager. Let its owner restore the application
-                # and streams before handing over the terminal. There is nothing to resume.
-                if self._pager_display is not None:
-                    self._pager_display.pager_close_requested.set()
-                    self._pager_condition.wait_for(lambda: self._pager_display is None)
+                self._pager_condition.wait_for(lambda: not self._command_toolbar_starting)
+                self._close_pager_display()
                 toolbar = self._command_toolbar
             with toolbar.suspend() if toolbar is not None else contextlib.nullcontext():
                 yield
@@ -2362,10 +2361,17 @@ class Cmd:
             with self._pager_condition:
                 self._toolbar_suspensions -= 1
 
+    def _close_pager_display(self) -> None:
+        """With the condition held, ask a temporary display's owner to restore the application and streams."""
+        if self._pager_display is not None:
+            self._pager_display.pager_close_requested.set()
+            self._pager_condition.wait_for(lambda: self._pager_display is None)
+
     def _can_start_pager_display(self) -> bool:
         """Whether the built-in pager can borrow the main prompt's terminal for a display of its own."""
         return (
             self._command_toolbar is None
+            and not self._command_toolbar_starting
             and self._pager_display is None
             and not self._toolbar_suspensions
             and not self._command_toolbar_disabled
@@ -2397,30 +2403,14 @@ class Cmd:
                 return False
             self._pager_display = display
         try:
-            # The toolbar's output proxy ends an unfinished line when the display stops. Write
-            # directly when no toolbar needs measuring and the output needs no pager.
-            if self.main_session.bottom_toolbar is None:
-                try:
-                    size = display.app.output.get_size()
-                except Exception as exc:  # noqa: BLE001
-                    self._disable_pager_display(exc)
-                    return False
-                if display.write_if_fits(text, size, chop=chop):
-                    return True
-
-            try:
-                with self.sigint_protection:
-                    display.start()
-            except Exception as exc:  # noqa: BLE001
-                self._disable_pager_display(exc)
-                return False
-
-            self._command_toolbar = display
-            try:
-                return display.page(text, chop=chop)
-            finally:
-                with self.sigint_protection:
-                    display.stop()
+            if self._run_pager_display(display, text, chop=chop):
+                return True
+            if display.pager_close_requested.is_set():
+                # The next reader is waiting. Deliver the text before releasing the terminal,
+                # since an external pager would compete with that reader for keystrokes.
+                display.write_output(text)
+                return True
+            return False
         finally:
             with self._pager_condition:
                 if display.failed and self._pager_failed_in_command is not None:
@@ -2430,20 +2420,48 @@ class Cmd:
                 self._pager_display = None
                 self._pager_condition.notify_all()
 
-    @contextlib.contextmanager
-    def _command_toolbar_context(self) -> Generator[None]:
-        """Display the toolbar around commands launched by the interactive command loop."""
-        if (
-            self._command_toolbar is not None
-            or self._command_toolbar_disabled
-            or self.main_session.bottom_toolbar is None
-            or not self._is_tty_session(self.main_session)
-            or self._is_dumb_terminal_session(self.main_session)
-        ):
-            yield
-            return
+    def _run_pager_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
+        """Use the reserved terminal and restore it before falling back to another output method."""
+        # The toolbar's output proxy ends an unfinished line when the display stops. Write
+        # directly when no toolbar needs measuring and the output needs no pager.
+        if self.main_session.bottom_toolbar is None:
+            size = display.pager_size()
+            if size is None:
+                return False
+            if display.write_if_fits(text, size, chop=chop):
+                return True
 
         try:
+            with self.sigint_protection:
+                display.start()
+        except Exception as exc:  # noqa: BLE001
+            self._disable_pager_display(exc)
+            return False
+
+        self._command_toolbar = display
+        try:
+            return display.page(text, chop=chop)
+        finally:
+            with self.sigint_protection:
+                display.stop()
+
+    def _start_command_toolbar(self) -> command_toolbar.CommandToolbar | None:
+        """Reserve the main application before starting the command toolbar's input reader."""
+        with self._pager_condition:
+            if (
+                self._command_toolbar_starting
+                or (self._command_toolbar is not None and self._command_toolbar is not self._pager_display)
+                or self._toolbar_suspensions
+                or self._command_toolbar_disabled
+                or self.main_session.bottom_toolbar is None
+                or not self._is_tty_session(self.main_session)
+                or self._is_dumb_terminal_session(self.main_session)
+            ):
+                return None
+            self._command_toolbar_starting = True
+        try:
+            with self._pager_condition:
+                self._close_pager_display()
             with self.sigint_protection:
                 toolbar = command_toolbar.CommandToolbar(self)
                 toolbar.start()
@@ -2454,6 +2472,18 @@ class Cmd:
             # installed. Report it once and run without it for the rest of the session.
             self._command_toolbar_disabled = True
             self.perror(f"Disabling the bottom toolbar during commands: {exc!r}")
+            return None
+        finally:
+            with self._pager_condition:
+                self._command_toolbar_starting = False
+                self._pager_condition.notify_all()
+        return toolbar
+
+    @contextlib.contextmanager
+    def _command_toolbar_context(self) -> Generator[None]:
+        """Display the toolbar around commands launched by the interactive command loop."""
+        toolbar = self._start_command_toolbar()
+        if toolbar is None:
             yield
             return
 

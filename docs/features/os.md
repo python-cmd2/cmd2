@@ -188,8 +188,8 @@ pager opens its own display as needed and shows the toolbar if enabled. Even wit
   includes terminals where `prompt-toolkit` treats `TERM=dumb` or `TERM=unknown` as a signal to
   avoid cursor movement.
 - **The display cannot start.** If the command toolbar fails to start, `ppaged()` leaves it
-  disabled. If the pager cannot determine the width of its own display or start it, `cmd2` reports
-  the error once and skips that display for the rest of the session.
+  disabled. If the pager cannot measure its own display or start it, `cmd2` reports the error once
+  and skips that display for the rest of the session.
 - **The toolbar fails after startup.** If `get_bottom_toolbar()` raises an exception while the
   built-in pager is open, the pager closes and `ppaged()` sends the same output to the external
   pager. Later calls to `ppaged()` in that command also use the external pager. This applies even
