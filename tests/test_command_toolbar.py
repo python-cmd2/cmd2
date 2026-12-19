@@ -209,11 +209,15 @@ def test_command_toolbar_redirection_survives_suspension(toolbar_app, tmp_path) 
     assert app.stdout is output
 
 
+# Uppercase the ASCII heading without decoding UTF-8 box drawing using the child process's locale.
+UPPERCASE_HELP = f'help | "{sys.executable}" -c "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().upper())"'
+
+
 @pytest.mark.usefixtures("short_pipe_start_wait")
 def test_command_toolbar_pipe_output(toolbar_app) -> None:
     app, _, output = toolbar_app
     with app._command_toolbar_context():
-        app.onecmd_plus_hooks(f'help | "{sys.executable}" -c "import sys; print(sys.stdin.read().upper())"')
+        app.onecmd_plus_hooks(UPPERCASE_HELP)
     assert "CMD2 COMMANDS" in output.getvalue()
 
 
@@ -1822,7 +1826,7 @@ def test_pipeline_restores_stdout_after_closing_standalone_pager(plain_app, monk
         terminal = FileTerminal(handle)
         app.stdout = terminal
         with background_pager(app, pipe, monkeypatch) as paging:
-            app.onecmd_plus_hooks(f'help | "{sys.executable}" -c "import sys; print(sys.stdin.read().upper())"')
+            app.onecmd_plus_hooks(UPPERCASE_HELP)
             paging.result(timeout=5)
         assert app.stdout is terminal
         assert app._command_toolbar is None
