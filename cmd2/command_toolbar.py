@@ -191,6 +191,10 @@ def pipe_target(stream: Any) -> Any:
     return stream
 
 
+# Set while output is written above the toolbar, for which the display keeps the terminal raw.
+_writing_above_toolbar: contextvars.ContextVar[bool] = contextvars.ContextVar("_writing_above_toolbar", default=False)
+
+
 class _ContextStdoutProxy(StdoutProxy):
     """Print above the toolbar from its isolated application session, keeping unfinished lines.
 
@@ -248,7 +252,17 @@ class _ContextStdoutProxy(StdoutProxy):
         if loop is None:
             write_and_flush()
         else:
-            loop.call_soon_threadsafe(lambda: run_in_terminal(write_and_flush, in_executor=False))
+            loop.call_soon_threadsafe(self._write_in_terminal, write_and_flush)
+
+    @staticmethod
+    def _write_in_terminal(write: Callable[[], None]) -> None:
+        """Run write in the terminal as run_in_terminal() does, but with the terminal left raw while it writes."""
+        # run_in_terminal() runs it in a task, which starts with a copy of this context.
+        token = _writing_above_toolbar.set(True)
+        try:
+            run_in_terminal(write, in_executor=False)
+        finally:
+            _writing_above_toolbar.reset(token)
 
     @staticmethod
     def _last_line(text: str) -> str:
@@ -509,6 +523,7 @@ class CommandToolbar:
             setattr(self.app, name, value)
         self.app.after_render += self._after_render
         stack.callback(self.app.after_render.remove_handler, self._after_render)
+        self._keep_terminal_raw_while_writing(stack)
         context = contextvars.copy_context()
 
         def run() -> None:
@@ -536,6 +551,28 @@ class CommandToolbar:
             self._proxy = proxy
             for stream in self._streams:
                 stream.proxy = proxy
+
+    def _keep_terminal_raw_while_writing(self, stack: contextlib.ExitStack) -> None:
+        """Leave the terminal raw while output is written above the toolbar, until the stack closes.
+
+        Output goes above the toolbar through run_in_terminal(), which hands the terminal over in cooked mode, as to a
+        program which reads lines from it. Writing needs no such thing. In cooked mode the terminal driver itself would act
+        on a Ctrl-Z or Ctrl-C typed meanwhile, and echo what is typed. Ctrl-Z would then stop the job at once, where the
+        display's own stop waits for the replies to its cursor position requests, and a reply still on its way would go to
+        the shell. Ctrl-Z itself still hands the terminal over in cooked mode, for a shell which does not set its own.
+        """
+        terminal_input = self.app.input
+        own = vars(terminal_input).get("cooked_mode")
+        cooked_mode = terminal_input.cooked_mode
+
+        def cooked_mode_unless_writing() -> contextlib.AbstractContextManager[None]:
+            return contextlib.nullcontext() if _writing_above_toolbar.get() else cooked_mode()
+
+        cast("Any", terminal_input).cooked_mode = cooked_mode_unless_writing
+        if own is None:
+            stack.callback(vars(terminal_input).pop, "cooked_mode", None)
+        else:
+            stack.callback(setattr, terminal_input, "cooked_mode", own)
 
     def _handle_loop_errors(self) -> None:
         """Stop the display on the first unhandled error in its event loop.
