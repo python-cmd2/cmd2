@@ -1649,6 +1649,17 @@ def test_builtin_pager_with_a_display_of_its_own_writes_output_which_fits(plain_
     assert app.stdout is output
 
 
+@pytest.mark.parametrize(("lines", "end", "paged"), [(23, "\n", False), (24, "\n", True), (24, "", False)])
+def test_standalone_pager_leaves_room_for_the_cursor(plain_app, monkeypatch, lines, end, paged) -> None:
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    text = "\n".join(["row"] * lines)
+    frames = page_alone(app, pipe, monkeypatch, text, end=end)
+    assert bool(frames) is paged
+    if not paged:
+        assert output.getvalue() == text + end
+
+
 def test_standalone_pager_preserves_an_unfinished_line(plain_app, monkeypatch) -> None:
     app, pipe, output = plain_app
     app.use_builtin_pager = True
@@ -1740,9 +1751,9 @@ def test_standalone_pager_loses_the_terminal_size_after_rendering(plain_app, mon
     assert app._command_toolbar is None
 
 
-def test_standalone_pager_stays_closed_after_suspension(plain_app, monkeypatch) -> None:
-    """The temporary display must give the next prompt its application and input back."""
-    app, pipe, output = plain_app
+@contextlib.contextmanager
+def background_pager(app, pipe, monkeypatch, *, before_render=False):
+    """Yield once the pager has installed its layout or drawn its first frame."""
     app.use_builtin_pager = True
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
@@ -1753,7 +1764,19 @@ def test_standalone_pager_stays_closed_after_suspension(plain_app, monkeypatch) 
         if application.full_screen:
             opened.set()
 
-    ui.after_render += observe
+    if before_render:
+        # Hold the first redraw until suspension has taken the terminal.
+        invalidate = ui.invalidate
+
+        def delay_frame():
+            if ui.full_screen:
+                opened.set()
+            else:
+                invalidate()
+
+        monkeypatch.setattr(ui, "invalidate", delay_frame)
+    else:
+        ui.after_render += observe
     try:
         with ThreadPoolExecutor() as executor:
             paging = executor.submit(app.ppaged, LONG_OUTPUT)
@@ -1761,20 +1784,49 @@ def test_standalone_pager_stays_closed_after_suspension(plain_app, monkeypatch) 
             try:
                 assert opened.wait(5)
                 display = app._command_toolbar
-                with app.suspend_bottom_toolbar():
-                    assert app._command_toolbar is None
-                    assert not ui.is_running
-                    paging.result(timeout=5)
-                assert not ui.is_running
-                assert app.stdout is output
+                yield paging
             finally:
                 if not paging.done():
                     send_keys(app, pipe, "q")
                 elif display is not None and ui.is_running:
                     display.stop()
     finally:
-        ui.after_render -= observe
+        if not before_render:
+            ui.after_render -= observe
+
+
+@pytest.mark.parametrize("before_render", [True, False])
+def test_standalone_pager_stays_closed_after_suspension(plain_app, monkeypatch, before_render) -> None:
+    """The temporary display must give the next prompt its application and input back."""
+    app, pipe, output = plain_app
+    with (
+        mock.patch("subprocess.Popen") as external,
+        background_pager(app, pipe, monkeypatch, before_render=before_render) as paging,
+    ):
+        with app.suspend_bottom_toolbar():
+            assert app._command_toolbar is None
+            assert not app.main_session.app.is_running
+            assert output.getvalue().count(LONG_OUTPUT + "\n") == int(before_render)
+            paging.result(timeout=5)
+        external.assert_not_called()
+        assert not app.main_session.app.is_running
+        assert app.stdout is output
     assert app._read_raw_input("Next: ", app.main_session, pre_run=lambda: pipe.send_text("answer\n")) == "answer"
+
+
+@pytest.mark.usefixtures("short_pipe_start_wait")
+def test_pipeline_restores_stdout_after_closing_standalone_pager(plain_app, monkeypatch, tmp_path) -> None:
+    app, pipe, _ = plain_app
+    destination = tmp_path / "terminal.txt"
+    with destination.open("w+") as handle:
+        terminal = FileTerminal(handle)
+        app.stdout = terminal
+        with background_pager(app, pipe, monkeypatch) as paging:
+            app.onecmd_plus_hooks(f'help | "{sys.executable}" -c "import sys; print(sys.stdin.read().upper())"')
+            paging.result(timeout=5)
+        assert app.stdout is terminal
+        assert app._command_toolbar is None
+    assert "CMD2 COMMANDS" in destination.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("handoff", ["suspension", "command"])

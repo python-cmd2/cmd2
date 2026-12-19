@@ -769,8 +769,10 @@ class CommandToolbar:
         self.cmd._write_pager_output(writable(text, styled=not is_legacy_console(self.app.output)))
 
     def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
-        """Write text directly if it fits above the toolbar, or on the whole screen where there is none."""
-        if not output_fits(text, size.columns, max(0, size.rows - toolbar_height), chop=chop):
+        """Write text directly if it fits with room for the toolbar and cursor."""
+        # output_fits() drops the final newline. The cursor can share the first toolbar row.
+        reserved_rows = toolbar_height or int(text.endswith("\n"))
+        if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop):
             return False
         self.write_output(text)
         return True
@@ -780,9 +782,8 @@ class CommandToolbar:
 
         :param text: what to show, rendered for a terminal of pager_columns() columns
         :param chop: True to cut lines off at the edge of the screen, False to wrap them
-        :return: False if the display has stopped after an error, or stops after one while the pager is
-                 open, or stops because the terminal's input ended before the pager opened, which leaves the
-                 text to be shown some other way; True otherwise
+        :return: False if the display failed or gave up the terminal before showing the text.
+                 The caller then needs to deliver the text another way. True otherwise.
         """
         size = self.pager_size()
         if size is None:
@@ -790,9 +791,7 @@ class CommandToolbar:
         try:
             self._page(text, size, chop=chop)
         except (EOFError, _NotRunningError):
-            # The terminal's input ended before the pager opened, which ends the display as an ordinary shutdown
-            # and not as a failure for the command to hear about. That can be before the pager was asked for, while
-            # the command was rendering the text, which leaves no display to ask. The text has not been shown.
+            # Input ended or another reader requested the terminal before the pager could show the text.
             return False
         except BaseException as exc:
             if exc is not self._error:
@@ -912,6 +911,11 @@ class CommandToolbar:
                 self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
                 self.app.renderer.full_screen = self.app.full_screen
                 self._forget_merged_bindings()
+
+        # Check after leaving the layout so a pending redraw cannot race this decision.
+        # Each pager has a fresh window whose render_info is unset until it is drawn.
+        if self.pager_close_requested.is_set() and pager.text.window.render_info is None:
+            raise _NotRunningError("The terminal was requested before the pager was drawn")
 
     def _forget_merged_bindings(self) -> None:
         """Have prompt-toolkit let go of the key bindings it has merged, once a pager's are among them.

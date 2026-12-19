@@ -3773,6 +3773,8 @@ class Cmd:
                 # back.
                 if pipe_stdout is not None or pipe_stderr is not None:
                     pipe_stack.enter_context(self.suspend_bottom_toolbar())
+                    # Suspension can close a standalone pager and remove its temporary stdout wrapper.
+                    redir_saved_state.saved_self_stdout = self.stdout
 
                 # The console stays UTF-8 from before the pipe process starts, since a program may read the code page once as
                 # it starts, until _restore_output() has reaped it.
