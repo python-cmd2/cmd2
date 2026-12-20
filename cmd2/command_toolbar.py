@@ -493,6 +493,12 @@ class CommandToolbar:
         """Return how many rows the toolbar took when it was last drawn."""
         return self._toolbar_height
 
+    def toolbar_rows_to_leave(self) -> int:
+        """Return how many rows to leave for the toolbar without measuring it: as many as it last took, at least one."""
+        if self.cmd.main_session.bottom_toolbar is None:
+            return 0
+        return max(1, self._toolbar_rows())
+
     def start(self) -> None:
         """Start rendering and protect terminal output."""
         stack = contextlib.ExitStack()
@@ -705,7 +711,7 @@ class CommandToolbar:
                 self._stack = None
         if self._pending_output is not None:
             text, self._pending_output = self._pending_output, None
-            self.cmd._write_pager_output(text)
+            self.cmd._write_pager_output(text, self.cmd.stdout)
 
     @property
     def is_active(self) -> bool:
@@ -796,7 +802,7 @@ class CommandToolbar:
 
     def write_output(self, text: str) -> None:
         """Write the captured text safely, stripping styles on legacy consoles."""
-        self.cmd._write_pager_output(self._direct_output(text))
+        self.cmd._write_pager_output(self._direct_output(text), self.cmd.stdout)
 
     def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
         """Write text directly if it fits with room for the toolbar and cursor."""
@@ -806,11 +812,12 @@ class CommandToolbar:
         if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop):
             return False
         if self._stack is not None and self.cmd._pager_display is self:
-            # A temporary display was started, to measure its toolbar or since the terminal grew while it started. Wait
-            # for stop() to restore stdout, so that the display's proxy cannot end an unfinished line as it stops.
+            # A temporary display was started for the pager, and the text fits after all: the toolbar is shorter than
+            # when it was last drawn, or the terminal grew. Wait for stop() to restore stdout, so that the display's
+            # proxy cannot end an unfinished line as it stops.
             self._pending_output = text
         else:
-            self.cmd._write_pager_output(text)
+            self.cmd._write_pager_output(text, self.cmd.stdout)
         return True
 
     def page(self, text: str, *, chop: bool) -> bool:

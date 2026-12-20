@@ -586,7 +586,10 @@ class Cmd:
         # A temporary display reserves the terminal from before start() until stop() has restored it.
         self._pager_condition = threading.Condition()
         self._pager_display: command_toolbar.CommandToolbar | None = None
-        self._command_toolbar_starting = False
+        # The thread which reserved that display, and the one starting the command toolbar while it does. Each can reach
+        # suspend_bottom_toolbar() before it gives its reservation up, such as through a stream it writes to.
+        self._pager_display_owner: int | None = None
+        self._command_toolbar_starting: int | None = None
         self._toolbar_suspensions = 0
         # Set once a toolbar fails to start, so the failure is reported only once
         self._command_toolbar_disabled = False
@@ -2042,14 +2045,14 @@ class Cmd:
         # What a POSIX shell exits with for a command it cannot find, or cannot execute.
         return returncode in (126, 127)
 
-    def _write_pager_output(self, output: str) -> None:
+    def _write_pager_output(self, output: str, stream: IO[str]) -> None:
         """Print captured pager output, escaping characters the terminal cannot encode."""
         try:
-            self.stdout.write(output)
+            stream.write(output)
         except UnicodeEncodeError:
-            encoding = getattr(self.stdout, "encoding", None) or "ascii"
-            self.stdout.write(output.encode(encoding, errors="backslashreplace").decode(encoding))
-        self.stdout.flush()
+            encoding = getattr(stream, "encoding", None) or "ascii"
+            stream.write(output.encode(encoding, errors="backslashreplace").decode(encoding))
+        stream.flush()
 
     def ppaged(
         self,
@@ -2114,12 +2117,14 @@ class Cmd:
 
         For details on the other parameters, refer to the `print_to` method documentation.
         """
+        # Another thread can redirect self.stdout while the output is rendered. The external pager and the writes
+        # below still send the output to the stream it was meant for.
+        stdout = self.stdout
+
         # Detect if we are running within an interactive terminal.
         # Don't try to use the pager when being run by a continuous integration system like Jenkins + pexpect.
         functional_terminal = (
-            self.stdin.isatty()
-            and self.stdout.isatty()
-            and (sys.platform.startswith("win") or os.environ.get("TERM") is not None)
+            self.stdin.isatty() and stdout.isatty() and (sys.platform.startswith("win") or os.environ.get("TERM") is not None)
         )
 
         # A pager application blocks, so only run one if not redirecting or running a script (either text or Python).
@@ -2159,7 +2164,7 @@ class Cmd:
 
             # Generate the bytes to send to the pager
             console = self._get_core_print_console(
-                file=self.stdout,
+                file=stdout,
                 emoji=emoji,
                 markup=markup,
                 highlight=highlight,
@@ -2195,7 +2200,7 @@ class Cmd:
             if (windows_more and not output.isascii()) or pager in self._unrunnable_pagers:
                 # Windows more can silently drop Unicode text while returning exit code 0. A pager which could not
                 # be run is only got this far with by the built-in pager giving way, and is not tried again.
-                self._write_pager_output(output)
+                self._write_pager_output(output, stdout)
                 return
 
             # As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 while it runs.
@@ -2210,7 +2215,7 @@ class Cmd:
                     pager,
                     shell=True,
                     stdin=subprocess.PIPE,
-                    stdout=self.stdout,
+                    stdout=stdout,
                 )
                 pipe_proc.communicate(output_bytes)
 
@@ -2240,12 +2245,13 @@ class Cmd:
             if builtin_pager is not None:
                 # The built-in pager gave way to a pager which has shown nothing. What it was showing is not
                 # rendered again for that either.
-                self._write_pager_output(output)
+                self._write_pager_output(output, stdout)
                 return
             # Nothing has been shown, so this once the objects are rendered a second time below.
 
         # Nothing is paging the output, so print it.
-        self.poutput(
+        self.print_to(
+            stdout,
             *objects,
             sep=sep,
             end=end,
@@ -2370,8 +2376,13 @@ class Cmd:
             self._toolbar_suspensions += 1
         try:
             with self._pager_condition:
-                self._pager_condition.wait_for(lambda: not self._command_toolbar_starting)
-                self._close_pager_display()
+                # A thread holding either reservation can get here through a stream it writes to. It must wait for
+                # neither: not for itself, nor for a thread starting the command toolbar, which waits for this thread's
+                # display to close. Such a thread writes only while its display is not running, and no other display
+                # can start until it gives its reservation up.
+                if threading.get_ident() not in (self._pager_display_owner, self._command_toolbar_starting):
+                    self._pager_condition.wait_for(lambda: self._command_toolbar_starting is None)
+                    self._close_pager_display()
             yield
         finally:
             with self._pager_condition:
@@ -2387,7 +2398,7 @@ class Cmd:
         """Whether the built-in pager can borrow the main prompt's terminal for a display of its own."""
         return (
             self._command_toolbar is None
-            and not self._command_toolbar_starting
+            and self._command_toolbar_starting is None
             and self._pager_display is None
             and not self._toolbar_suspensions
             and not self._redirecting
@@ -2419,6 +2430,7 @@ class Cmd:
             if not self._can_start_pager_display():
                 return False
             self._pager_display = display
+            self._pager_display_owner = threading.get_ident()
         try:
             if self._run_pager_display(display, text, chop=chop):
                 return True
@@ -2435,18 +2447,19 @@ class Cmd:
                 if self._command_toolbar is display:
                     self._command_toolbar = None
                 self._pager_display = None
+                self._pager_display_owner = None
                 self._pager_condition.notify_all()
 
     def _run_pager_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
         """Use the reserved terminal and restore it before falling back to another output method."""
-        # The toolbar's output proxy ends an unfinished line when the display stops. Write
-        # directly when no toolbar needs measuring and the output needs no pager.
-        if self.main_session.bottom_toolbar is None:
-            size = display.pager_size()
-            if size is None:
-                return False
-            if display.write_if_fits(text, size, chop=chop):
-                return True
+        # A display goes back to the first column of the cursor's row as it draws, and erases from there as it stops,
+        # taking with it a line which earlier output left unfinished. So it is started only for the pager. Output which
+        # fits is written directly, with room for the toolbar to take as many rows as it did when it was last drawn.
+        size = display.pager_size()
+        if size is None:
+            return False
+        if display.write_if_fits(text, size, chop=chop, toolbar_height=display.toolbar_rows_to_leave()):
+            return True
 
         try:
             with self.sigint_protection:
@@ -2466,7 +2479,7 @@ class Cmd:
         """Reserve the main application before starting the command toolbar's input reader."""
         with self._pager_condition:
             if (
-                self._command_toolbar_starting
+                self._command_toolbar_starting is not None
                 or (self._command_toolbar is not None and self._command_toolbar is not self._pager_display)
                 or self._toolbar_suspensions
                 or self._command_toolbar_disabled
@@ -2475,7 +2488,7 @@ class Cmd:
                 or self._is_dumb_terminal_session(self.main_session)
             ):
                 return None
-            self._command_toolbar_starting = True
+            self._command_toolbar_starting = threading.get_ident()
         try:
             with self._pager_condition:
                 self._close_pager_display()
@@ -2492,7 +2505,7 @@ class Cmd:
             return None
         finally:
             with self._pager_condition:
-                self._command_toolbar_starting = False
+                self._command_toolbar_starting = None
                 self._pager_condition.notify_all()
         return toolbar
 

@@ -3,6 +3,7 @@
 import contextlib
 import gc
 import io
+import re
 import sys
 import threading
 import time
@@ -1676,8 +1677,13 @@ def test_standalone_pager_preserves_an_unfinished_line(plain_app, monkeypatch) -
     assert output.getvalue() == "firstsecond\n"
 
 
-def test_standalone_pager_preserves_an_unfinished_line_after_resize(plain_app, monkeypatch) -> None:
-    app, pipe, output = plain_app
+@pytest.mark.parametrize("app_fixture", ["plain_app", "toolbar_app"])
+def test_standalone_pager_preserves_an_unfinished_line_after_resize(request, monkeypatch, app_fixture) -> None:
+    """The terminal grows while a display starts for the pager. The text then fits, and waits for the display to stop.
+
+    The display's stdout proxy would end its line otherwise.
+    """
+    app, pipe, output = request.getfixturevalue(app_fixture)
     app.use_builtin_pager = True
     terminal = app.main_session.output
     terminal.size = Size(rows=24, columns=30)
@@ -1695,15 +1701,79 @@ def test_standalone_pager_preserves_an_unfinished_line_after_resize(plain_app, m
     assert app.stdout is output
 
 
-def test_temporary_toolbar_display_preserves_an_unfinished_line(toolbar_app, monkeypatch) -> None:
-    """Outside the command loop, a display which draws the toolbar is started to measure it, and stopped again."""
+class EmulatedTerminal(Terminal):
+    """A terminal which keeps a screen, and answers a request for where its cursor is as a real one does."""
+
+    def __init__(self, pipe, size: Size) -> None:
+        import pyte
+
+        super().__init__()
+        self.screen = pyte.Screen(size.columns, size.rows)
+        self._stream = pyte.Stream(self.screen)
+        self._pipe = pipe
+        self._lock = threading.Lock()
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            super().write(text)
+            for part in re.split(r"(\x1b\[6n)", text):
+                if part == "\x1b[6n":
+                    self._pipe.send_text(f"\x1b[{self.screen.cursor.y + 1};{self.screen.cursor.x + 1}R")
+                else:
+                    self._stream.feed(part)
+        return len(text)
+
+
+@pytest.mark.parametrize("unfinished_by", ["ppaged", "poutput"])
+def test_short_output_beside_a_toolbar_leaves_the_line_it_continues_on_the_screen(monkeypatch, unfinished_by) -> None:
+    """Outside the command loop, output which fits needs no display, which would draw from the start of the cursor's row.
+
+    A display erases from there when it stops, and with it a line which earlier output left unfinished.
+    """
+    size = Size(rows=24, columns=80)
+    with create_pipe_input() as pipe:
+        terminal = EmulatedTerminal(pipe, size)
+        output = Vt100_Output(terminal, lambda: size)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = terminal
+            app.use_builtin_pager = True
+            monkeypatch.setattr(app, "stdin", Terminal())
+            monkeypatch.setenv("TERM", "xterm")
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar="STATUS")
+            start = command_toolbar.CommandToolbar.start
+            with mock.patch.object(command_toolbar.CommandToolbar, "start", autospec=True, side_effect=start) as started:
+                getattr(app, unfinished_by)("first", end="")
+                app.ppaged("second")
+    # Whether a display draws the toolbar, and erases from the first column as it stops, depends on whether the
+    # terminal has answered by then.
+    assert output.responds_to_cpr
+    started.assert_not_called()
+    assert [row.rstrip() for row in terminal.screen.display[:2]] == ["firstsecond", ""]
+
+
+@pytest.mark.parametrize(
+    ("toolbar", "drawn", "lines", "paged"),
+    [
+        ("STATUS", False, 23, False),
+        ("STATUS", False, 24, True),
+        ("STATUS\nMORE", True, 22, False),
+        ("STATUS\nMORE", True, 23, True),
+    ],
+)
+def test_short_output_beside_a_toolbar_leaves_it_the_rows_it_took_when_last_drawn(
+    toolbar_app, monkeypatch, toolbar, drawn, lines, paged
+) -> None:
+    """Without a display to measure the toolbar on, ppaged() leaves it as many rows as it last took, and one before then."""
     app, pipe, output = toolbar_app
     app.use_builtin_pager = True
-    assert page_alone(app, pipe, monkeypatch, "first", end="") == []
-    app.poutput("second")
-    assert output.getvalue().endswith("firstsecond\n")
-    assert app.stdout is output
-    assert not app.main_session.app.is_running
+    app.main_session.bottom_toolbar = toolbar
+    if drawn:
+        with app._command_toolbar_context():
+            pass
+    text = "\n".join(["row"] * lines)
+    assert bool(page_alone(app, pipe, monkeypatch, text, end="")) is paged
+    assert (text in output.getvalue()) is not paged
 
 
 def test_command_toolbar_continues_an_unfinished_line_of_short_output(toolbar_app, monkeypatch) -> None:
@@ -2076,7 +2146,7 @@ def test_display_thread_is_known_in_what_other_threads_ask_of_it(toolbar_app) ->
         assert not command_toolbar.on_display_thread()
 
 
-@pytest.mark.parametrize("display", ["command toolbar", "short output", "long output"])
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
 def test_toolbar_callback_can_run_a_command_while_its_display_runs(toolbar_app, monkeypatch, display) -> None:
     """The callback runs on the display's own thread, which has to keep running for the display to start or close."""
     app, pipe, output = toolbar_app
@@ -2098,7 +2168,7 @@ def test_toolbar_callback_can_run_a_command_while_its_display_runs(toolbar_app, 
             with app._command_toolbar_context():
                 app.poutput("in command")
         else:
-            app.ppaged(LONG_OUTPUT if display == "long output" else "short")
+            app.ppaged(LONG_OUTPUT)
 
     app.main_session.bottom_toolbar = toolbar_text
     app.main_session.app.after_render += quit_pager
@@ -2254,21 +2324,57 @@ def test_builtin_pager_checks_for_suspension_again_after_rendering(plain_app, mo
     external.return_value.communicate.assert_called_once_with(b"already rendered\n")
 
 
-def test_builtin_pager_checks_for_redirection_again_after_rendering(plain_app, monkeypatch) -> None:
-    """A redirection holds off a display only while it is set up, and then keeps it off the terminal with _redirecting."""
-    app, _, _ = plain_app
-    app.use_builtin_pager = True
+@pytest.mark.parametrize(
+    ("builtin", "pager"), [(True, "runs"), (True, "known not to run"), (True, "fails to start"), (False, "fails to start")]
+)
+def test_paged_output_keeps_its_stream_when_another_command_redirects_while_it_renders(
+    plain_app, monkeypatch, tmp_path, builtin, pager
+) -> None:
+    """A redirection which begins while ppaged() renders gets none of its output, and keeps the pager's display away."""
+    app, _, output = plain_app
+    app.use_builtin_pager = builtin
+    app.pager = "cmd2-no-such-pager-program"
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
+    if pager == "known not to run":
+        app._unrunnable_pagers.add(app.pager)
+    rendering, redirected, paged = threading.Event(), threading.Event(), threading.Event()
 
-    class RedirectWhileRendering:
+    class RenderedWhileRedirecting:
         def __rich_console__(self, console, options):
-            monkeypatch.setattr(app, "_redirecting", True)
-            yield "already rendered"
+            rendering.set()
+            assert redirected.wait(5)
+            yield "paged"
 
+    def do_hold(_) -> None:
+        app.poutput("redirected")
+        redirected.set()
+        assert paged.wait(5)
+
+    def page() -> None:
+        try:
+            app.ppaged(RenderedWhileRedirecting())
+        finally:
+            paged.set()
+
+    monkeypatch.setattr(app, "do_hold", do_hold, raising=False)
+    redirection = tmp_path / "redirected.txt"
     with mock.patch("subprocess.Popen") as external:
-        app.ppaged(RedirectWhileRendering())
-    external.return_value.communicate.assert_called_once_with(b"already rendered\n")
+        external.return_value.returncode = 0 if pager == "runs" else 127
+        pager_thread = threading.Thread(target=page)
+        pager_thread.start()
+        # ppaged() was called before the redirection was set up.
+        assert rendering.wait(5)
+        app.onecmd_plus_hooks(f"hold > {redirection}")
+        pager_thread.join(5)
+    assert redirection.read_text() == "redirected\n"
+    assert app.stdout is output
+    if pager == "known not to run":
+        external.assert_not_called()
+    else:
+        assert external.call_args.kwargs["stdout"] is output
+        external.return_value.communicate.assert_called_once_with(b"paged\n")
+    assert output.getvalue() == ("" if pager == "runs" else "paged\n")
 
 
 def test_builtin_pager_is_given_no_display_in_a_dumb_terminal(plain_app, monkeypatch) -> None:
@@ -2317,6 +2423,98 @@ def test_command_toolbar_does_not_start_while_the_terminal_is_lent_out(toolbar_a
     start.assert_not_called()
     assert not app._command_toolbar_starting
     assert not app._command_toolbar_disabled
+
+
+class SuspendingTerminal(Terminal):
+    """A terminal stream which has the toolbar step aside for each write, as one which shares the terminal with other UI might."""
+
+    def __init__(self, app: Cmd) -> None:
+        super().__init__()
+        self.app = app
+
+    def write(self, text: str) -> int:
+        with self.app.suspend_bottom_toolbar():
+            return super().write(text)
+
+
+@pytest.mark.parametrize(("app_fixture", "grows"), [("plain_app", False), ("toolbar_app", False), ("toolbar_app", True)])
+def test_builtin_pager_writes_to_a_stream_which_suspends_the_toolbar(request, monkeypatch, app_fixture, grows) -> None:
+    """The thread which reserved the terminal for a display of its own cannot wait for itself to give it up.
+
+    It writes output which fits at once, or when the display it started for the pager stops, if the terminal grew.
+    """
+    app, _, _ = request.getfixturevalue(app_fixture)
+    app.use_builtin_pager = True
+    stream = SuspendingTerminal(app)
+    app.stdout = stream
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    text = "x" * 40 if grows else "short"
+    if grows:
+        terminal = app.main_session.output
+        terminal.size = Size(rows=24, columns=30)
+        start = command_toolbar.CommandToolbar.start
+
+        def widen(display):
+            start(display)
+            terminal.size = Size(rows=24, columns=80)
+
+        monkeypatch.setattr(command_toolbar.CommandToolbar, "start", widen)
+    assert returns_within(5, lambda: app.ppaged(text, chop=True))
+    assert stream.getvalue() == text + "\n"
+    assert app._pager_display is None
+
+
+def test_command_toolbar_reports_its_failure_to_a_stream_which_suspends_it(toolbar_app, monkeypatch) -> None:
+    """The thread starting the command toolbar holds the terminal while it reports why the toolbar could not start."""
+    app, _, _ = toolbar_app
+    stream = SuspendingTerminal(app)
+    monkeypatch.setattr(sys, "stderr", stream)
+    with mock.patch.object(command_toolbar.CommandToolbar, "start", side_effect=RuntimeError("no display")):
+        assert returns_within(5, app._start_command_toolbar)
+    assert "Disabling the bottom toolbar during commands" in stream.getvalue()
+    assert not app._command_toolbar_starting
+
+
+def test_thread_which_paged_on_a_display_of_its_own_waits_for_the_command_toolbar_to_start(toolbar_app, monkeypatch) -> None:
+    """A thread holds a display's reservation until the display closes, and then waits for the terminal as any other."""
+    app, pipe, _ = toolbar_app
+    app.use_builtin_pager = True
+    assert page_alone(app, pipe, monkeypatch, LONG_OUTPUT)
+    holding, release, done = threading.Event(), threading.Event(), threading.Event()
+    start = command_toolbar.CommandToolbar.start
+
+    def hold_start(toolbar):
+        holding.set()
+        assert release.wait(5)
+        start(toolbar)
+
+    def run_command() -> None:
+        with app._command_toolbar_context():
+            assert done.wait(5)
+
+    def release_once_suspending() -> None:
+        deadline = time.monotonic() + 5
+        while not app._toolbar_suspensions and time.monotonic() < deadline:
+            time.sleep(0.001)
+        # Long enough for a suspension which does not wait to have taken the terminal by then.
+        time.sleep(0.05)
+        release.set()
+
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "start", hold_start)
+    with ThreadPoolExecutor() as executor:
+        command = executor.submit(run_command)
+        try:
+            assert holding.wait(5)
+            executor.submit(release_once_suspending)
+            with app._suspend_pager_display():
+                assert app._command_toolbar_starting is None
+                assert app._command_toolbar is not None
+        finally:
+            release.set()
+            done.set()
+            command.result(timeout=5)
+    assert app._command_toolbar is None
 
 
 def test_builtin_pager_is_given_no_display_while_the_toolbar_is_suspended(toolbar_app, monkeypatch) -> None:
