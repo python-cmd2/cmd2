@@ -8,7 +8,7 @@ import threading
 import time
 import tracemalloc
 import weakref
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -2484,12 +2484,22 @@ def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for(mo
     # Little room is as good as much to tell, and is filled much sooner.
     monkeypatch.setattr(pager_module, "_PARSED_SIZE", 1 << 16)
     line = "\x1b[31ma\x1b[0mb" * 50
-    pager = Pager("\n".join([line] * 30), chop=False)
+    text = "\n".join([line] * 30)
+
+    def show_every_line(pager: Pager) -> None:
+        get_line = line_getter(pager)
+        for number in range(30):
+            get_line(number)
+
+    # Only what the pager keeps is counted. Code which runs for the first time keeps memory of its own, and so does a
+    # coverage tool as it first sees each function, by hundreds of kilobytes at once when one of its tables grows. So the
+    # same lines are shown on another pager first.
+    show_every_line(Pager(text, chop=False))
+    pager = Pager(text, chop=False)
     get_line = line_getter(pager)
     tracemalloc.start()
     try:
-        for number in range(30):
-            get_line(number)
+        show_every_line(pager)
         kept = tracemalloc.get_traced_memory()[0]
     finally:
         tracemalloc.stop()
@@ -2500,12 +2510,19 @@ def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for(mo
 
 def test_pager_keeps_the_rows_of_wrapped_lines_for_no_width_but_the_last() -> None:
     """A window which is resized by dragging it has many widths, and the rows for each were kept until the pager closed."""
+
+    def drag(pager: Pager) -> Sequence[int]:
+        for width in range(80, 19, -10):
+            rows = pager._control.row_starts(0, width)
+        return rows
+
+    # As in the test above, only what the pager keeps is counted, so the same is done on another pager first.
+    drag(Pager("\u754c" * 5000, chop=False))
     pager = Pager("\u754c" * 5000, chop=False)
     control = pager._control
     tracemalloc.start()
     try:
-        for width in range(80, 19, -10):
-            rows = control.row_starts(0, width)
+        rows = drag(pager)
         kept = tracemalloc.get_traced_memory()[0]
     finally:
         tracemalloc.stop()
