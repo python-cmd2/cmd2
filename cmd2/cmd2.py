@@ -2080,10 +2080,11 @@ class Cmd:
 
         The built-in pager is used where ``use_builtin_pager`` is True, which it is by default if
         the bottom toolbar is enabled, and on Windows. While the bottom toolbar is running, the
-        built-in pager keeps it visible and refreshing. Otherwise the pager opens its own display
-        as needed. Without a toolbar, output that fits on the screen is written directly, preserving
-        ``end``. Set ``use_builtin_pager=False`` to use the configured external ``pager`` or ``pager_chop``
-        command. External pagers temporarily hide the toolbar.
+        built-in pager keeps it visible and refreshing. Otherwise the pager opens a display of its
+        own on the terminal's alternate screen as needed, which leaves the screen as it was,
+        including a line that earlier output left unfinished. Output that fits on the screen is
+        written directly, preserving ``end``. Set ``use_builtin_pager=False`` to use the configured
+        external ``pager`` or ``pager_chop`` command. External pagers temporarily hide the toolbar.
 
         The external pager is also used inside ``suspend_bottom_toolbar()``, while the main prompt,
         ``read_input()``, ``read_secret()`` or ``select()`` waits for input, and where prompt-toolkit
@@ -2249,20 +2250,23 @@ class Cmd:
                 return
             # Nothing has been shown, so this once the objects are rendered a second time below.
 
-        # Nothing is paging the output, so print it.
-        self.print_to(
-            stdout,
-            *objects,
-            sep=sep,
-            end=end,
-            style=style,
-            soft_wrap=soft_wrap,
-            justify=justify,
-            emoji=emoji,
-            markup=markup,
-            highlight=highlight,
-            rich_print_kwargs=rich_print_kwargs,
-        )
+        # Nothing is paging the output, so print it with poutput(), which an application can override. If another thread
+        # has redirected self.stdout since, the output still goes to the stream it was meant for.
+        unpaged_kwargs: dict[str, Any] = {
+            "sep": sep,
+            "end": end,
+            "style": style,
+            "soft_wrap": soft_wrap,
+            "justify": justify,
+            "emoji": emoji,
+            "markup": markup,
+            "highlight": highlight,
+            "rich_print_kwargs": rich_print_kwargs,
+        }
+        if self.stdout is stdout:
+            self.poutput(*objects, **unpaged_kwargs)
+        else:
+            self.print_to(stdout, *objects, **unpaged_kwargs)
 
     def ppretty(
         self,
@@ -2452,9 +2456,8 @@ class Cmd:
 
     def _run_pager_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
         """Use the reserved terminal and restore it before falling back to another output method."""
-        # A display goes back to the first column of the cursor's row as it draws, and erases from there as it stops,
-        # taking with it a line which earlier output left unfinished. So it is started only for the pager. Output which
-        # fits is written directly, with room for the toolbar to take as many rows as it did when it was last drawn.
+        # Output which fits is written directly, since a display would take the whole screen for it. It leaves room for
+        # the toolbar to take as many rows as it did when it was last drawn.
         size = display.pager_size()
         if size is None:
             return False

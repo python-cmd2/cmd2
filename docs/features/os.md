@@ -61,11 +61,11 @@ application can set it to `True` to use the built-in pager on any platform, with
 toolbar.
 
 When the output fits on the screen, `ppaged()` prints it directly, above the toolbar if there is
-one. Where the command toolbar is not running, short output needs no temporary display, which would
-erase a line that earlier output left unfinished. `ppaged()` leaves the toolbar as many rows as it
-took when it was last drawn, or one row before it has been drawn. A final newline moves the cursor
-to the next row, so on a 24-row terminal without a toolbar, 23 rows of text fit and 24 open the
-pager. If the text ends without a newline, it can use all 24 rows.
+one. Where the command toolbar is not running, short output needs no display of its own. `ppaged()`
+leaves the toolbar as many rows as it took when it was last drawn, or one row before it has been
+drawn. A final newline moves the cursor to the next row, so on a 24-row terminal without a toolbar,
+23 rows of text fit and 24 open the pager. If the text ends without a newline, it can use all 24
+rows.
 
 The following calls print `firstsecond` on one line when the text fits.
 
@@ -75,9 +75,10 @@ self.poutput("second")
 ```
 
 The built-in pager takes over the whole screen while it is open, and the terminal shows what it
-showed before once the pager is closed. So none of the paged output is left on the screen or in the
-terminal's scrollback to read or copy afterwards. The default external pager on POSIX systems,
-`less -RXF`, leaves the last page it showed. Applications whose users rely on that can set
+showed before once the pager is closed, down to a line which earlier output left unfinished and
+later output continues. So none of the paged output is left on the screen or in the terminal's
+scrollback to read or copy afterwards. The default external pager on POSIX systems, `less -RXF`,
+leaves the last page it showed. Applications whose users rely on that can set
 `self.use_builtin_pager = False`, as [External pagers](#external-pagers) describes.
 
 | Keys                               | Action                                            |

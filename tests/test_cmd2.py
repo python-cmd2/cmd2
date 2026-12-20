@@ -4657,6 +4657,28 @@ def test_ppaged_no_pager(outsim_app) -> None:
     assert out == msg + end
 
 
+@pytest.mark.parametrize("pager", ["none needed", "cannot be run"])
+def test_ppaged_prints_through_an_override_of_poutput_when_nothing_pages(request, monkeypatch, pager) -> None:
+    """An application which formats or captures its output in poutput() still gets what ppaged() prints unpaged."""
+    if pager == "none needed":
+        app = request.getfixturevalue("outsim_app")
+        shown = app.stdout.getvalue
+    else:
+        app, shown = request.getfixturevalue("paging_app")
+        app.pager = "cmd2-no-such-pager-program"
+    poutput = app.poutput
+    printed = []
+
+    def capture(*objects, **kwargs) -> None:
+        printed.append(objects)
+        poutput(*objects, **kwargs)
+
+    monkeypatch.setattr(app, "poutput", capture)
+    app.ppaged("testing...")
+    assert printed == [("testing...",)]
+    assert shown() == "testing...\n"
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
 @pytest.mark.parametrize("has_tcsetpgrp", [True, False])
 def test_ppaged_terminal_restoration(outsim_app, monkeypatch, has_tcsetpgrp) -> None:

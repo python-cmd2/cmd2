@@ -1,6 +1,7 @@
 """Command toolbar lifecycle and terminal integration tests."""
 
 import contextlib
+import copy
 import gc
 import io
 import re
@@ -21,6 +22,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.input.typeahead import get_typeahead
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
+from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.shortcuts import PromptSession
@@ -1589,6 +1591,14 @@ def test_builtin_pager_is_the_default_with_a_toolbar_and_on_windows() -> None:
     assert Cmd(allow_cli_args=False).use_builtin_pager is sys.platform.startswith("win")
 
 
+def shows_pager(ui) -> bool:
+    """Whether an application's last frame showed a pager, which has the focus on its text.
+
+    A display started for the pager is drawn full-screen before the pager opens and after it closes as well.
+    """
+    return ui.full_screen and isinstance(ui.layout.current_control, BufferControl)
+
+
 def page_alone(app, pipe, monkeypatch, *objects, keys="q", **kwargs) -> list[bool]:
     """Call ppaged() where no toolbar is displayed, and type keys once the built-in pager has opened.
 
@@ -1599,7 +1609,7 @@ def page_alone(app, pipe, monkeypatch, *objects, keys="q", **kwargs) -> list[boo
     frames = []
 
     def observe(ui):
-        if ui.full_screen:
+        if shows_pager(ui):
             if not frames:
                 send_keys(app, pipe, keys)
             frames.append(app._command_toolbar is not None and app._command_toolbar.app is ui)
@@ -1702,23 +1712,39 @@ def test_standalone_pager_preserves_an_unfinished_line_after_resize(request, mon
 
 
 class EmulatedTerminal(Terminal):
-    """A terminal which keeps a screen, and answers a request for where its cursor is as a real one does."""
+    """A terminal which keeps a screen, and answers a request for where its cursor is as a real one does.
+
+    It has an alternate screen, which it puts back the screen and the cursor from as it leaves.
+    """
 
     def __init__(self, pipe, size: Size) -> None:
         import pyte
 
         super().__init__()
         self.screen = pyte.Screen(size.columns, size.rows)
+        # The terminal driver writes a line feed as a carriage return and a line feed.
+        self.screen.set_mode(pyte.modes.LNM)
         self._stream = pyte.Stream(self.screen)
         self._pipe = pipe
         self._lock = threading.Lock()
+        self._left = None
 
     def write(self, text: str) -> int:
         with self._lock:
             super().write(text)
-            for part in re.split(r"(\x1b\[6n)", text):
+            for part in re.split(r"(\x1b\[6n|\x1b\[\?1049[hl])", text):
                 if part == "\x1b[6n":
                     self._pipe.send_text(f"\x1b[{self.screen.cursor.y + 1};{self.screen.cursor.x + 1}R")
+                elif part == "\x1b[?1049h":
+                    if self._left is None:
+                        self._left = (copy.deepcopy(self.screen.buffer), copy.copy(self.screen.cursor))
+                    self.screen.erase_in_display(2)
+                elif part == "\x1b[?1049l":
+                    if self._left is not None:
+                        buffer, self.screen.cursor = self._left
+                        self._left = None
+                        self.screen.buffer.clear()
+                        self.screen.buffer.update(buffer)
                 else:
                     self._stream.feed(part)
         return len(text)
@@ -1750,6 +1776,66 @@ def test_short_output_beside_a_toolbar_leaves_the_line_it_continues_on_the_scree
     assert output.responds_to_cpr
     started.assert_not_called()
     assert [row.rstrip() for row in terminal.screen.display[:2]] == ["firstsecond", ""]
+
+
+def draw_where_the_cursor_is_known(display: command_toolbar.CommandToolbar) -> None:
+    """Wait for a display to draw a frame once it knows how many rows the terminal has below the cursor."""
+    drawn = threading.Event()
+
+    def note(ui) -> None:
+        if ui.renderer.height_is_known:
+            drawn.set()
+
+    display.app.after_render += note
+    try:
+        deadline = time.monotonic() + 5
+        while not drawn.wait(0.01):
+            assert time.monotonic() < deadline
+            display.app.invalidate()
+    finally:
+        display.app.after_render -= note
+
+
+@pytest.mark.parametrize("toolbar", [None, "STATUS"])
+@pytest.mark.parametrize("drawn", ["before the pager opens", "after it closes"])
+def test_long_output_leaves_the_line_it_continues_on_the_screen(monkeypatch, toolbar, drawn) -> None:
+    """A display which starts for the pager draws on the alternate screen from its start to its stop.
+
+    On the screen the pager was opened from, it would draw from the first column of the cursor's row once the terminal
+    had said where the cursor is, and erase from there as the pager opened or the display stopped. That would take with
+    it a line which earlier output left unfinished.
+    """
+    size = Size(rows=24, columns=80)
+    with create_pipe_input() as pipe:
+        terminal = EmulatedTerminal(pipe, size)
+        output = Vt100_Output(terminal, lambda: size)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = terminal
+            app.use_builtin_pager = True
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar=toolbar)
+            start, stop = command_toolbar.CommandToolbar.start, command_toolbar.CommandToolbar.stop
+
+            def start_and_draw(display) -> None:
+                start(display)
+                if drawn == "before the pager opens":
+                    draw_where_the_cursor_is_known(display)
+
+            def draw_and_stop(display) -> None:
+                if drawn == "after it closes":
+                    draw_where_the_cursor_is_known(display)
+                stop(display)
+
+            monkeypatch.setattr(command_toolbar.CommandToolbar, "start", start_and_draw)
+            monkeypatch.setattr(command_toolbar.CommandToolbar, "stop", draw_and_stop)
+            app.poutput("before")
+            app.poutput("first", end="")
+            assert page_alone(app, pipe, monkeypatch, LONG_OUTPUT)
+            app.poutput("second")
+    assert [row.rstrip() for row in terminal.screen.display[:3]] == ["before", "firstsecond", ""]
+    # The pager opens and closes on the display's screen, which is left only as the display stops.
+    written = terminal.getvalue()
+    assert written.count("\x1b[?1049h") == written.count("\x1b[?1049l") == 1
 
 
 @pytest.mark.parametrize(
@@ -1923,7 +2009,7 @@ def background_pager(app, pipe, monkeypatch, *, before_render=False):
     opened = threading.Event()
 
     def observe(application):
-        if application.full_screen:
+        if shows_pager(application):
             opened.set()
 
     if before_render:
@@ -1931,7 +2017,7 @@ def background_pager(app, pipe, monkeypatch, *, before_render=False):
         invalidate = ui.invalidate
 
         def delay_frame():
-            if ui.full_screen:
+            if shows_pager(ui):
                 opened.set()
             else:
                 invalidate()
@@ -2160,7 +2246,7 @@ def test_toolbar_callback_can_run_a_command_while_its_display_runs(toolbar_app, 
         return "STATUS"
 
     def quit_pager(ui):
-        if ui.full_screen:
+        if shows_pager(ui):
             send_keys(app, pipe, "q")
 
     def run():
@@ -2191,7 +2277,7 @@ def test_standalone_pager_failure_lasts_for_one_command(toolbar_app, monkeypatch
     monkeypatch.setenv("TERM", "xterm")
 
     def toolbar_text():
-        if app.main_session.app.full_screen:
+        if shows_pager(app.main_session.app):
             raise ValueError("broken toolbar")
         return "STATUS"
 
@@ -2218,7 +2304,7 @@ def test_builtin_pager_shows_the_toolbar_where_the_command_loop_is_not_displayin
     bottoms = []
 
     def observe(ui):
-        if ui.full_screen:
+        if shows_pager(ui):
             screen, size = ui.renderer._last_screen, ui.renderer._last_size
             bottoms.append("".join(screen.data_buffer[size.rows - 1][column].char for column in range(6)))
 
@@ -3116,8 +3202,12 @@ def test_external_pager_suspends_shared_application(toolbar_app, monkeypatch) ->
         assert app._command_toolbar.is_active
 
 
-def written_by_resized_pager(monkeypatch) -> tuple[str, str, Vt100_Output]:
-    """Return what a pager 24 rows high writes to its own screen, before and after one resize, and the output it writes to."""
+def written_by_resized_pager(monkeypatch, display: str = "command toolbar") -> tuple[str, str, Vt100_Output]:
+    """Return what a pager 24 rows high writes to its own screen, before and after one resize, and the output it writes to.
+
+    :param display: "command toolbar" to page on the command toolbar's display, or "pager" to page on a display started
+                    for the pager, whose own frames are drawn on the pager's screen as well
+    """
     stream = Terminal()
     before_resize: list[str] = []
     entered, resized = threading.Event(), threading.Event()
@@ -3139,40 +3229,46 @@ def written_by_resized_pager(monkeypatch) -> tuple[str, str, Vt100_Output]:
 
             def interact() -> None:
                 try:
-                    assert entered.wait(2)
+                    assert entered.wait(5)
                     ui.loop.call_soon_threadsafe(resize)
-                    assert resized.wait(2)
+                    assert resized.wait(5)
                 finally:
                     pipe.send_text("q")
 
-            ui.after_render += lambda _: entered.set() if ui.full_screen else None
+            ui.after_render += lambda _: entered.set() if shows_pager(ui) else None
+            context = app._command_toolbar_context() if display == "command toolbar" else contextlib.nullcontext()
             with ThreadPoolExecutor() as executor:
                 interaction = executor.submit(interact)
-                with app._command_toolbar_context():
+                with context:
                     app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
-                    interaction.result(timeout=2)
+                    interaction.result(timeout=5)
 
     written = stream.getvalue()
     begin, resize_at = written.index("\x1b[?1049h"), len(before_resize[0])
     return written[begin:resize_at], written[resize_at : written.rindex("\x1b[?1049l")], terminal
 
 
-def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> None:
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch, display) -> None:
     """iTerm2 keeps a screen which is erased from its top-left corner, and so each page so erased.
 
     A renderer erases its screen that way when it is reset, which it is when the pager closes
-    and each time the terminal is resized.
+    and each time the terminal is resized. A display started for the pager is reset as it stops.
     """
-    before, after, terminal = written_by_resized_pager(monkeypatch)
+    before, after, terminal = written_by_resized_pager(monkeypatch, display)
     paged = before + after
     # Once for the pager's first frame, once for the resize, once for the frame after it, once to close.
     assert paged.count("\x1b[J") >= 4
     assert paged.count("\x1b[J") == paged.count(command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN)
+    # The screen is not left until the pager closes, or the display started for it stops.
+    assert paged.count("\x1b[?1049h") == 1
+    assert "\x1b[?1049l" not in paged
     # The terminal's own way of erasing is back once the pager has closed.
     assert "erase_down" not in vars(terminal)
 
 
-def test_builtin_pager_scrolls_nothing_off_a_terminal_which_became_shorter(monkeypatch) -> None:
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_builtin_pager_scrolls_nothing_off_a_terminal_which_became_shorter(monkeypatch, display) -> None:
     """iTerm2 keeps what scrolls off the top of the alternate screen, and so the top of a page drawn as it shrinks.
 
     The size is read before a frame is drawn, so while a window is dragged smaller a frame can have more
@@ -3180,7 +3276,7 @@ def test_builtin_pager_scrolls_nothing_off_a_terminal_which_became_shorter(monke
     """
     import pyte
 
-    before, after, terminal = written_by_resized_pager(monkeypatch)
+    before, after, terminal = written_by_resized_pager(monkeypatch, display)
     screen = pyte.HistoryScreen(80, 15)
     pyte.Stream(screen).feed(before + after)
     assert list(screen.history.top) == []

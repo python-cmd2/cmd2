@@ -122,11 +122,8 @@ def erasing_from_the_second_column(renderer: Renderer) -> Generator[None]:
         corner = "\x1b[H" if _on_own_screen(renderer) else ""
         output.write_raw(corner + ERASE_DOWN_FROM_FIRST_COLUMN)
 
-    vars(output)["erase_down"] = erase_down
-    try:
+    with _replacing(output, "erase_down", erase_down):
         yield
-    finally:
-        vars(output).pop("erase_down", None)
 
 
 @contextlib.contextmanager
@@ -157,11 +154,23 @@ def moving_down_without_line_breaks(renderer: Renderer) -> Generator[None]:
         else:
             write(data)
 
-    vars(output)["write"] = write_or_move_down
+    with _replacing(output, "write", write_or_move_down):
+        yield
+
+
+@contextlib.contextmanager
+def _replacing(output: Output, name: str, method: Callable[..., None]) -> Generator[None]:
+    """Replace a method of one output, and put back whatever it had before, which may be an earlier replacement."""
+    own = vars(output)
+    earlier = own.get(name)
+    own[name] = method
     try:
         yield
     finally:
-        vars(output).pop("write", None)
+        if earlier is None:
+            own.pop(name, None)
+        else:
+            own[name] = earlier
 
 
 def is_legacy_console(output: Output) -> bool:
@@ -537,9 +546,27 @@ class CommandToolbar:
         # window, application bindings included, and does not notice this attribute being
         # reassigned, so reusing a window with different bindings would keep the old ones.
         # This layout, the main prompt's, and each pager's all have windows of their own.
-        for name, value in (("layout", self._layout), ("key_bindings", self._bindings), ("erase_when_done", True)):
+        settings: list[tuple[str, object]] = [
+            ("layout", self._layout),
+            ("key_bindings", self._bindings),
+            ("erase_when_done", True),
+        ]
+        # A display started for the pager draws on the terminal's alternate screen from its start to its stop. On the
+        # screen the pager was opened from, it would draw from the first column of the cursor's row and erase from there
+        # as it stopped, taking with it a line which earlier output left unfinished. Leaving the alternate screen puts
+        # back that screen and the cursor as they were, and output written meanwhile goes there as it does for the pager.
+        own_screen = self.cmd._pager_display is self
+        if own_screen:
+            settings.append(("full_screen", True))
+        for name, value in settings:
             stack.callback(setattr, self.app, name, getattr(self.app, name))
             setattr(self.app, name, value)
+        if own_screen:
+            renderer = self.app.renderer
+            stack.callback(setattr, renderer, "full_screen", renderer.full_screen)
+            renderer.full_screen = True
+            stack.enter_context(erasing_from_the_second_column(renderer))
+            stack.enter_context(moving_down_without_line_breaks(renderer))
         self.app.after_render += self._after_render
         stack.callback(self.app.after_render.remove_handler, self._after_render)
         self._keep_terminal_raw_while_writing(stack)
@@ -893,7 +920,8 @@ class CommandToolbar:
             if self.pager_close_requested.is_set():
                 raise _NotRunningError("The terminal was requested before the pager opened")
             entered = True
-            self.app.renderer.erase()
+            # A display started for the pager is on the alternate screen already, and stays there.
+            self.app.renderer.erase(leave_alternate_screen=False)
             own_screen.enter_context(erasing_from_the_second_column(self.app.renderer))
             own_screen.enter_context(moving_down_without_line_breaks(self.app.renderer))
             self.app.layout = layout
@@ -908,7 +936,8 @@ class CommandToolbar:
                 return
             entered = False
             try:
-                self.app.renderer.erase()
+                # Only the command toolbar's display goes back to the screen the pager was opened from.
+                self.app.renderer.erase(leave_alternate_screen=not previous[3])
             finally:
                 own_screen.close()
             self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
