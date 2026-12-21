@@ -49,11 +49,21 @@ def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
 
     def toolbar():
         threads.append(threading.current_thread())
-        if state[0] == "AFTER":
-            refreshed.set()
         return state[0]
 
+    def observe(ui):
+        # A frame writes only the cells which changed, so "AFTER" drawn over "BEFORE" skips the R. The whole word is
+        # written only when the toolbar is drawn again in full, as after output printed above it, and output which is
+        # printed as the display stops is followed by no toolbar. So what the toolbar shows is read from the frame.
+        screen, size = ui.renderer._last_screen, ui.renderer._last_size
+        if screen is None or size is None:
+            return
+        for row in range(screen.height):
+            if "".join(screen.data_buffer[row][column].char for column in range(size.columns)).startswith("AFTER"):
+                refreshed.set()
+
     app.main_session.bottom_toolbar = toolbar
+    app.main_session.app.after_render += observe
     monkeypatch.setattr(sys, "stdout", output)
     original_stderr = sys.stderr
     with app._command_toolbar_context():
@@ -67,7 +77,6 @@ def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
 
     assert "command output\n" in output.getvalue()
     assert "standard output" in output.getvalue()
-    assert "AFTER" in output.getvalue()
     assert all(thread is not threading.main_thread() and not thread.is_alive() for thread in threads)
     assert app.stdout is output
     assert sys.stdout is output
