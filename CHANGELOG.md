@@ -105,6 +105,9 @@
       through `PyBridge`, no longer restores the terminal's initial settings under the prompt. The
       terminal then echoed each key, so a command line appeared twice, and keys such as `Tab` and
       the arrow keys were not handled.
+    - A `cmd2.Cmd` is now freed once nothing refers to it. Since 4.4.4, each one a process made was
+      kept until the process ended, with its parsers, history and prompt session. A program which
+      makes many, such as an application's test suite, uses much less memory.
 
 ## 4.4.5 (2026-12-02)
 
