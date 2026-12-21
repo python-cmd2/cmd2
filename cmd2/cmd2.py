@@ -2337,8 +2337,9 @@ class Cmd:
         while another prompt, external pager, or interactive shell owns the terminal.
 
         Do not run commands from this callback, such as through ``PyBridge`` or ``onecmd_plus_hooks()``.
-        A command finishes by pausing the toolbar and restoring the terminal's settings, which cannot
-        be done from the thread drawing the toolbar.
+        During a command, the two would share the application's state, such as ``self.stdout``, which
+        a command run through ``PyBridge`` replaces while it runs. Output which the other command writes
+        in that time is lost.
 
         If this callback raises an exception during a command, the error is reported once and the
         command carries on without the toolbar.

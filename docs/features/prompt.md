@@ -133,9 +133,9 @@ During command execution, `get_bottom_toolbar()` runs in a background UI thread.
 fast and use a lock when reading state that a command or another thread modifies.
 
 Do not run commands from `get_bottom_toolbar()`, such as through `PyBridge` or
-`onecmd_plus_hooks()`. Each command finishes by pausing the toolbar and, on macOS and Linux,
-restoring the terminal's settings, which the thread drawing the toolbar cannot do. During a command
-the toolbar stops, and at the prompt the terminal echoes what is typed a second time. Have the
+`onecmd_plus_hooks()`. During a command, the callback runs at the same time as that command, and the
+two share the application's state, such as `self.stdout`. A command run through `PyBridge` replaces
+`self.stdout` while it runs, so output which the other command writes in that time is lost. Have the
 callback read state which commands keep up to date instead.
 
 !!! warning
