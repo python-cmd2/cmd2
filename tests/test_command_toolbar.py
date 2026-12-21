@@ -2,6 +2,8 @@
 
 import contextlib
 import gc
+import itertools
+import signal
 import sys
 import threading
 import time
@@ -277,6 +279,143 @@ def test_command_toolbar_binary_output(toolbar_app) -> None:
             app.stdout.buffer.write(bytes([byte]))
         app.stdout.buffer.flush()
     assert "Unicode: 😇\n" in output.getvalue()
+
+
+@pytest.fixture
+def ctrl_c_app(toolbar_app) -> Iterator[tuple[Cmd, Terminal]]:
+    """An app which gets Ctrl-C, as in cmdloop()."""
+    app, _pipe, output = toolbar_app
+    original = signal.signal(signal.SIGINT, app.sigint_handler)
+    yield app, output
+    signal.signal(signal.SIGINT, original)
+
+
+def interrupt_queue(app: Cmd, monkeypatch: pytest.MonkeyPatch, nth: int = 1) -> list[bool]:
+    """Send a Ctrl-C while text is put in the toolbar's queue. Return whether that was still being done as it was acted on."""
+    queue = app.stdout.proxy._flush_queue
+    put, put_locked, interrupt = queue.put, queue._put, app._raise_keyboard_interrupt
+    puts = itertools.count(1)
+    putting = False
+    acted_on_while_putting = []
+
+    def track_put(item: str) -> None:
+        nonlocal putting
+        putting = True
+        try:
+            put(item)
+        finally:
+            putting = False
+
+    def put_and_interrupt(item: str) -> None:
+        # The lock of the queue is held here
+        if next(puts) == nth:
+            signal.raise_signal(signal.SIGINT)
+        put_locked(item)
+
+    def raise_keyboard_interrupt() -> None:
+        acted_on_while_putting.append(putting)
+        if putting:
+            # Output written now would wait for the lock for good
+            raise KeyboardInterrupt
+        interrupt()
+
+    monkeypatch.setattr(queue, "put", track_put)
+    monkeypatch.setattr(queue, "_put", put_and_interrupt)
+    monkeypatch.setattr(app, "_raise_keyboard_interrupt", raise_keyboard_interrupt)
+    return acted_on_while_putting
+
+
+@pytest.mark.parametrize("nth", [1, 2], ids=["write", "flush"])
+def test_ctrl_c_waits_for_a_write_above_the_toolbar(ctrl_c_app, monkeypatch, nth) -> None:
+    """prompt-toolkit queues what goes above the toolbar.
+
+    An exception within queue.put() can leave the lock of the queue held, and output written by the handler waits for that
+    lock. The command hung for good either way.
+    """
+    app, output = ctrl_c_app
+    with app._command_toolbar_context():
+        acted_on_while_putting = interrupt_queue(app, monkeypatch, nth)
+        with pytest.raises(KeyboardInterrupt):
+            app.poutput("written")
+        app.poutput("after")
+
+    # The Ctrl-C was acted on once, and what was being written is there once.
+    assert acted_on_while_putting == [False]
+    assert output.getvalue().count("written") == 1
+    assert "after" in output.getvalue()
+
+
+def test_ctrl_c_during_a_write_above_the_toolbar_can_be_ignored(ctrl_c_app, monkeypatch) -> None:
+    app, output = ctrl_c_app
+    with app._command_toolbar_context():
+        acted_on_while_putting = interrupt_queue(app, monkeypatch)
+        with app.sigint_protection:
+            app.poutput("written")
+        app.poutput("after")
+
+    assert acted_on_while_putting == []
+    assert "written" in output.getvalue()
+    assert "after" in output.getvalue()
+
+
+def test_ctrl_c_does_not_wait_for_a_write_of_another_thread(ctrl_c_app, monkeypatch) -> None:
+    """Nor does that thread act on the Ctrl-C."""
+    app, _output = ctrl_c_app
+    writing, interrupted = threading.Event(), threading.Event()
+    with app._command_toolbar_context():
+        proxy = app.stdout.proxy
+        write = proxy.write
+
+        def slow_write(data: str) -> int:
+            writing.set()
+            assert interrupted.wait(5)
+            return write(data)
+
+        monkeypatch.setattr(proxy, "write", slow_write)
+        with ThreadPoolExecutor(1) as pool:
+            written = pool.submit(app.stdout.write, "written\n")
+            try:
+                assert writing.wait(5)
+                # This writes nothing, as the other thread is still writing
+                app._redirecting = True
+                with pytest.raises(KeyboardInterrupt):
+                    signal.raise_signal(signal.SIGINT)
+            finally:
+                app._redirecting = False
+                interrupted.set()
+            written.result(5)
+
+
+def test_ctrl_c_ends_a_write_to_the_terminal_while_the_toolbar_is_hidden(ctrl_c_app, monkeypatch) -> None:
+    """The terminal may not be able to take the text, so the write must not have to end first."""
+    app, output = ctrl_c_app
+    write = output.write
+
+    def full_terminal(data: str) -> int:
+        if "written" in data:
+            signal.raise_signal(signal.SIGINT)
+        return write(data)
+
+    with app._command_toolbar_context(), app.suspend_bottom_toolbar():
+        monkeypatch.setattr(output, "write", full_terminal)
+        with pytest.raises(KeyboardInterrupt):
+            app.poutput("written")
+    assert "written" not in output.getvalue()
+
+
+def test_ctrl_c_adds_no_blank_line_above_the_toolbar(ctrl_c_app, monkeypatch, tmp_path) -> None:
+    """The terminal shows no ^C while the toolbar is displayed, so a command which wrote nothing there left no line to end."""
+    app, _output = ctrl_c_app
+
+    def do_interrupted(_: object) -> None:
+        signal.raise_signal(signal.SIGINT)
+
+    app.do_interrupted = do_interrupted
+    with app._command_toolbar_context():
+        write = mock.MagicMock(name="write")
+        monkeypatch.setattr(app.stdout.proxy, "write", write)
+        app.onecmd_plus_hooks(f"interrupted > {su.quote(str(tmp_path / 'output.txt'))}")
+    write.assert_not_called()
 
 
 class ProtectionWhichACtrlCFollows(cmd2.utils.ContextFlag):
