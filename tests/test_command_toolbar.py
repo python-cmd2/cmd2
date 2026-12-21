@@ -334,6 +334,112 @@ def test_command_toolbar_is_stopped_whenever_a_ctrl_c_arrives(toolbar_app) -> No
         assert not any(thread.name == "cmd2-toolbar" for thread in threading.enumerate())
 
 
+class ConditionWhichACtrlCFollows(threading.Condition):
+    """A condition which counts the times its thread takes it and gives it up, at one of which a Ctrl-C can arrive.
+
+    Those under signal protection are not counted, since cmd2's handler raises nothing there. A Ctrl-C which arrives as
+    the condition is taken raises KeyboardInterrupt before it is held, and one which arrives as it is given up, after.
+    """
+
+    def __init__(self, app: Cmd) -> None:
+        super().__init__()
+        self.app = app
+        self.thread = threading.get_ident()
+        self.uses = 0
+        self.interrupted_at: int | None = None
+        # How many times Ctrl-C is pressed. A second one arrives at the next use, which can be while the first is dealt with.
+        self.presses = 1
+
+    def _use(self) -> None:
+        if threading.get_ident() == self.thread and not self.app.sigint_protection:
+            self.uses += 1
+            if self.interrupted_at is not None and 0 <= self.uses - self.interrupted_at < self.presses:
+                raise KeyboardInterrupt
+
+    def __enter__(self) -> bool:
+        self._use()
+        return super().__enter__()
+
+    def __exit__(self, *args: object) -> None:
+        super().__exit__(*args)
+        self._use()
+
+
+@pytest.mark.parametrize(
+    "arrives", ["as signal protection ends", "as the condition is taken or given up", "twice, as the condition is"]
+)
+def test_command_toolbar_keeps_no_state_wherever_a_ctrl_c_arrives(toolbar_app, arrives) -> None:
+    """A Ctrl-C can arrive at any statement which signal protection does not cover.
+
+    Wherever one arrives around a command which lends the terminal out, the toolbar is stopped, and nothing is left
+    which would keep the next command's toolbar or the pager's own display from starting: no reservation for a toolbar
+    which is starting, and no count of a suspension which has ended. That holds for a second Ctrl-C which arrives
+    while what the first one found done is undone.
+    """
+    app, _, output = toolbar_app
+    ui = app.main_session.app
+    if arrives == "as signal protection ends":
+        points = app.sigint_protection = ProtectionWhichACtrlCFollows()
+        counter = "ended"
+    else:
+        points = app._pager_condition = ConditionWhichACtrlCFollows(app)
+        points.presses = 2 if arrives.startswith("twice") else 1
+        counter = "uses"
+
+    def run_command() -> None:
+        with app._command_toolbar_context(), app.suspend_bottom_toolbar():
+            pass
+
+    run_command()
+    total = getattr(points, counter)
+    assert total >= 4
+    for at in range(1, total + 1):
+        setattr(points, counter, 0)
+        points.interrupted_at = at
+        with pytest.raises(KeyboardInterrupt):
+            run_command()
+        points.interrupted_at = None
+        state = (ui.is_running, app._command_toolbar, app._command_toolbar_starting, app._toolbar_suspensions)
+        assert (at, *state) == (at, False, None, None, 0)
+        assert app.stdout is output
+        # The next command has its toolbar.
+        with app._command_toolbar_context():
+            assert app._command_toolbar is not None
+
+
+def test_command_toolbar_which_cannot_start_keeps_the_reservation_of_the_thread_which_can(toolbar_app) -> None:
+    """A Ctrl-C which arrives as a toolbar is refused gives up no reservation, which is another thread's."""
+    app, _, _ = toolbar_app
+    protection = app.sigint_protection = ProtectionWhichACtrlCFollows()
+    another_thread = threading.get_ident() + 1
+    app._command_toolbar_starting = another_thread
+    protection.interrupted_at = 1
+    with pytest.raises(KeyboardInterrupt):
+        app._start_command_toolbar()
+    assert app._command_toolbar_starting == another_thread
+    assert app._command_toolbar is None
+
+
+def test_suspension_which_cannot_be_counted_is_not_taken_off_the_count(toolbar_app) -> None:
+    """A suspension is taken off the count only once it is on it."""
+    app, _, _ = toolbar_app
+
+    class UnavailableOnce(threading.Condition):
+        available = False
+
+        def __enter__(self) -> bool:
+            if not self.available:
+                self.available = True
+                raise RuntimeError("cannot be taken")
+            return super().__enter__()
+
+    app._pager_condition = UnavailableOnce()
+    with pytest.raises(RuntimeError, match="cannot be taken"), app.suspend_bottom_toolbar():
+        pytest.fail("The terminal was lent out")
+    assert app._toolbar_suspensions == 0
+    assert not app.sigint_protection
+
+
 def test_command_toolbar_interrupt_uses_signal_handler(toolbar_app) -> None:
     app, pipe, _ = toolbar_app
     interrupted = threading.Event()

@@ -2386,9 +2386,14 @@ class Cmd:
             # start while this one runs.
             yield
             return
-        with self._pager_condition:
-            self._toolbar_suspensions += 1
+        # A Ctrl-C can arrive at any statement which signal protection does not cover. The suspension is counted inside
+        # the try which takes it off the count, and both are done under protection. One left on the count would keep
+        # the toolbar and the pager's own display from starting for as long as the application runs.
+        counted = False
         try:
+            with self.sigint_protection, self._pager_condition:
+                self._toolbar_suspensions += 1
+                counted = True
             with self._pager_condition:
                 # A thread holding either reservation can get here through a stream it writes to. It must wait for
                 # neither: not for itself, nor for a thread starting the command toolbar, which waits for this thread's
@@ -2399,8 +2404,9 @@ class Cmd:
                     self._close_pager_display()
             yield
         finally:
-            with self._pager_condition:
-                self._toolbar_suspensions -= 1
+            if counted:
+                with self.sigint_protection, self._pager_condition:
+                    self._toolbar_suspensions -= 1
 
     def _close_pager_display(self) -> None:
         """With the condition held, ask a temporary display's owner to restore the application and streams."""
@@ -2499,44 +2505,59 @@ class Cmd:
 
     def _start_command_toolbar(self) -> command_toolbar.CommandToolbar | None:
         """Reserve the main application before starting the command toolbar's input reader."""
-        with self._pager_condition:
-            if (
-                self._command_toolbar_starting is not None
-                or (self._command_toolbar is not None and self._command_toolbar is not self._pager_display)
-                or self._toolbar_suspensions
-                or self._command_toolbar_disabled
-                or self.main_session.bottom_toolbar is None
-                or not self._is_tty_session(self.main_session)
-                or self._is_dumb_terminal_session(self.main_session)
-            ):
-                return None
-            self._command_toolbar_starting = threading.get_ident()
         toolbar: command_toolbar.CommandToolbar | None = None
+        error: Exception | None = None
+        reserved = False
+
+        def give_up_reservation() -> None:
+            nonlocal reserved
+            if reserved:
+                with self._pager_condition:
+                    self._command_toolbar_starting = None
+                    self._pager_condition.notify_all()
+                reserved = False
+
+        # A Ctrl-C can arrive at any statement which signal protection does not cover, and it ends the command loop.
+        # The reservation is made under protection, as the toolbar is started and the reservation given up. Whatever a
+        # Ctrl-C finds done is undone before it goes on. A toolbar left running would keep the terminal, and a
+        # reservation left held would keep the toolbar and the pager's own display from starting again.
         try:
+            with self.sigint_protection, self._pager_condition:
+                if (
+                    self._command_toolbar_starting is not None
+                    or (self._command_toolbar is not None and self._command_toolbar is not self._pager_display)
+                    or self._toolbar_suspensions
+                    or self._command_toolbar_disabled
+                    or self.main_session.bottom_toolbar is None
+                    or not self._is_tty_session(self.main_session)
+                    or self._is_dumb_terminal_session(self.main_session)
+                ):
+                    return None
+                self._command_toolbar_starting = threading.get_ident()
+                reserved = True
             with self._pager_condition:
                 self._close_pager_display()
             with self.sigint_protection:
-                starting = command_toolbar.CommandToolbar(self)
-                starting.start()
-                toolbar = self._command_toolbar = starting
-        except Exception as exc:  # noqa: BLE001
+                try:
+                    starting = command_toolbar.CommandToolbar(self)
+                    starting.start()
+                    toolbar = self._command_toolbar = starting
+                except Exception as exc:  # noqa: BLE001
+                    error = exc
+                give_up_reservation()
+        except BaseException:
+            with self.sigint_protection:
+                give_up_reservation()
+                if toolbar is not None:
+                    self._stop_command_toolbar(toolbar)
+            raise
+        if error is not None:
             # The toolbar is cosmetic, so a display that cannot start must not take
             # the command down, nor escape cmdloop() and leave its signal handlers
             # installed. Report it once and run without it for the rest of the session.
             self._command_toolbar_disabled = True
-            self.perror(f"Disabling the bottom toolbar during commands: {exc!r}")
+            self.perror(f"Disabling the bottom toolbar during commands: {error!r}")
             return None
-        except BaseException:
-            # A Ctrl-C can arrive as soon as signal protection ends, which is before the next statement begins. The
-            # caller is not given a toolbar to stop then, so one which has started is stopped here. That Ctrl-C ends
-            # the command loop, and a toolbar left running would keep the terminal after it.
-            if toolbar is not None:
-                self._stop_command_toolbar(toolbar)
-            raise
-        finally:
-            with self._pager_condition:
-                self._command_toolbar_starting = None
-                self._pager_condition.notify_all()
         return toolbar
 
     def _stop_command_toolbar(self, toolbar: command_toolbar.CommandToolbar) -> None:
