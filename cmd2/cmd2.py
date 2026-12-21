@@ -2074,7 +2074,8 @@ class Cmd:
         A pager is used when the terminal is interactive and may exit immediately if the output
         fits on the screen. On Windows, text with non-ASCII characters is printed directly when
         using ``more``, which can silently drop Unicode output. If the output stream rejects a
-        character, it is shown as a backslash escape. A custom pager can still be used.
+        character, it is shown as a backslash escape, in the built-in pager as well. A custom pager
+        can still be used.
         A pager is not used inside a script (Python or text) or when output is
         redirected or piped, and in these cases, output is sent to `poutput`.
 
@@ -2434,16 +2435,18 @@ class Cmd:
         :return: False if the display could not start, or the text was not shown for a reason which
                  CommandToolbar.page() gives; True otherwise
         """
-        # A prompt may have taken the terminal while Rich rendered the output. Reserve it before
-        # starting the UI thread, without holding the condition while waiting for a render.
-        with self._pager_condition:
-            # Another command may have redirected self.stdout meanwhile. One run by a command whose output is redirected
-            # leaves _redirecting false while self.stdout is still that command's file.
-            if not self._can_start_pager_display() or self.stdout is not display.stream:
-                return False
-            self._pager_display = display
-            self._pager_display_owner = threading.get_ident()
+        # A Ctrl-C can arrive at any statement which signal protection does not cover. The reservation is made inside the
+        # try which gives it up, and given up under protection. One left held would keep the next prompt waiting for it.
         try:
+            # A prompt may have taken the terminal while Rich rendered the output. Reserve it before
+            # starting the UI thread, without holding the condition while waiting for a render.
+            with self._pager_condition:
+                # Another command may have redirected self.stdout meanwhile. One run by a command whose output is
+                # redirected leaves _redirecting false while self.stdout is still that command's file.
+                if not self._can_start_pager_display() or self.stdout is not display.stream:
+                    return False
+                self._pager_display = display
+                self._pager_display_owner = threading.get_ident()
             if self._run_pager_display(display, text, chop=chop):
                 return True
             if display.pager_close_requested.is_set():
@@ -2453,14 +2456,15 @@ class Cmd:
                 return True
             return False
         finally:
-            with self._pager_condition:
-                if display.failed and self._pager_failed_in_command is not None:
-                    self._pager_failed_in_command = True
-                if self._command_toolbar is display:
-                    self._command_toolbar = None
-                self._pager_display = None
-                self._pager_display_owner = None
-                self._pager_condition.notify_all()
+            with self.sigint_protection, self._pager_condition:
+                if self._pager_display is display:
+                    if display.failed and self._pager_failed_in_command is not None:
+                        self._pager_failed_in_command = True
+                    if self._command_toolbar is display:
+                        self._command_toolbar = None
+                    self._pager_display = None
+                    self._pager_display_owner = None
+                    self._pager_condition.notify_all()
 
     def _run_pager_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
         """Use the reserved terminal and restore it before falling back to another output method."""
@@ -2472,19 +2476,23 @@ class Cmd:
         if display.write_if_fits(text, size, chop=chop, toolbar_height=display.toolbar_rows_to_leave()):
             return True
 
+        # The display starts inside the try which stops it, so that a Ctrl-C which arrives as the protection it started
+        # under ends finds it stopped too. It would keep the terminal otherwise.
+        started = False
         try:
             with self.sigint_protection:
-                display.start()
-        except Exception as exc:  # noqa: BLE001
-            self._disable_pager_display(exc)
-            return False
-
-        self._command_toolbar = display
-        try:
+                try:
+                    display.start()
+                except Exception as exc:  # noqa: BLE001
+                    self._disable_pager_display(exc)
+                    return False
+                started = True
+                self._command_toolbar = display
             return display.page(text, chop=chop)
         finally:
-            with self.sigint_protection:
-                display.stop()
+            if started:
+                with self.sigint_protection:
+                    display.stop()
 
     def _start_command_toolbar(self) -> command_toolbar.CommandToolbar | None:
         """Reserve the main application before starting the command toolbar's input reader."""

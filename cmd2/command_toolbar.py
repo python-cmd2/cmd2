@@ -727,8 +727,12 @@ class CommandToolbar:
             finally:
                 # The lock is released before joining, since the toolbar thread may be
                 # blocked writing through a stream that is waiting on it.
-                if self.app.is_running and self.app.loop is not None:
-                    self.app.loop.call_soon_threadsafe(self._exit)
+                loop = self.app.loop
+                if self.app.is_running and loop is not None:
+                    # The display can stop on its own once it has been found running here, and a loop which is closed
+                    # takes nothing. It has stopped then, which is all that was to be asked of it.
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._exit)
                 if self._thread is not None:
                     self._thread.join()
                     self._thread = None
@@ -754,17 +758,26 @@ class CommandToolbar:
 
     def stop(self) -> None:
         """Flush output, stop rendering, and restore the terminal and its streams."""
-        try:
-            for stream in self._streams:
-                stream.buffer.finish()
-            self._pause()
-        finally:
+
+        def restore_streams() -> None:
             if self._stack is not None:
                 self._stack.close()
                 self._stack = None
-        if self._pending_output is not None:
-            text, self._pending_output = self._pending_output, None
-            self.cmd._write_pager_output(text, self._direct_stream())
+
+        def write_pending_output() -> None:
+            # The text has been taken as shown, so it is written whatever else failed.
+            if self._pending_output is not None:
+                text, self._pending_output = self._pending_output, None
+                self.cmd._write_pager_output(text, self._direct_stream())
+
+        # Any step can fail, as writing what is left of a stream's output does once the terminal has gone away. Each is
+        # still taken before the error is raised, so the main prompt's application and the streams are given back.
+        with contextlib.ExitStack() as steps:
+            steps.callback(write_pending_output)
+            steps.callback(restore_streams)
+            steps.callback(self._pause)
+            for stream in reversed(self._streams):
+                steps.callback(stream.buffer.finish)
 
     @property
     def is_active(self) -> bool:
@@ -842,7 +855,7 @@ class CommandToolbar:
         return self.cmd.stdout if self.stream is None else self.stream
 
     def _direct_output(self, text: str) -> str:
-        """Prepare the terminal text for both measurement and writing. The pager keeps the original."""
+        """Prepare the terminal text for both measurement and writing. The pager is given _pager_text() instead."""
         text = writable(text, styled=not is_legacy_console(self.app.output))
         stream = self._direct_stream()
         encoding = getattr(stream, "encoding", None)
@@ -857,6 +870,27 @@ class CommandToolbar:
         except UnicodeEncodeError:
             # Match the fallback in _write_pager_output() when the stream rejects the text.
             return text.encode(encoding, errors="backslashreplace").decode(encoding)
+
+    def _pager_text(self, text: str) -> str:
+        """Return the text for the pager to show, with what the display cannot encode as backslash escapes.
+
+        prompt-toolkit writes to a terminal's stream in that stream's encoding, and a character which the encoding lacks
+        as a question mark, which says nothing of what it was. Output written directly has a backslash escape for it. The
+        stream which that goes to need not be the display's, so its encoding is not the one which matters here.
+        """
+        output = self.app.output
+        # A legacy Windows console is written to as UTF-16, whatever its stream's encoding is.
+        if text.isascii() or is_legacy_console(output):
+            return text
+        # An output can have a stream with no encoding, or one which names no codec, which it writes text to as it is.
+        with contextlib.suppress(AttributeError, LookupError):
+            encoding = output.encoding()
+            if isinstance(encoding, str):
+                try:
+                    text.encode(encoding)
+                except UnicodeEncodeError:
+                    return text.encode(encoding, errors="backslashreplace").decode(encoding)
+        return text
 
     def write_output(self, text: str) -> None:
         """Write the captured text safely, stripping styles on legacy consoles."""
@@ -934,7 +968,7 @@ class CommandToolbar:
         if self.write_if_fits(text, size, chop=chop, toolbar_height=toolbar_height):
             return
 
-        pager = Pager(text, chop=chop)
+        pager = Pager(self._pager_text(text), chop=chop)
         # The pager ignores a key it has no use for without waiting to see what follows it. A binding
         # which waited would never be reached.
         pager.bindings.add(

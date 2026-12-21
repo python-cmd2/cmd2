@@ -133,6 +133,9 @@ change.
 Rich styles in the paged output are preserved: colors are rendered while scrolling and searching,
 and the visible text of a hyperlink is shown without its escape sequence metadata.
 
+A character which the terminal's encoding cannot represent is shown as a backslash escape, such as
+`\u6f22`, as it is in output which is printed without paging.
+
 The built-in pager keeps the last column of each row free, as a place for its cursor at the end of a
 line. So `ppaged()` renders for one column less than the pager's window has, and a table or rule
 which Rich makes as wide as the terminal is a column or two narrower there than `poutput()` prints
