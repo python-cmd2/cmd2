@@ -1213,6 +1213,27 @@ def test_pipe_to_shell_error(redirection_app, mocker, capsys, terminal) -> None:
     assert popen.call_args.kwargs["stdin"].closed
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal job control")
+@pytest.mark.parametrize("returncode", [-signal.SIGINT, 128 + signal.SIGINT])
+def test_ctrl_c_while_a_pipe_process_starts_stops_a_script(redirection_app, mocker, capsys, returncode) -> None:
+    """The pipeline has the terminal, so Ctrl-C ends it and not cmd2. That is no failure of the pipe process."""
+    mocker.patch("subprocess.Popen", autospec=True).return_value.returncode = returncode
+    reader = mocker.patch("cmd2.utils.ProcReader").return_value
+    terminal = io.StringIO()
+    mocker.patch.object(terminal, "isatty", return_value=True)
+    mocker.patch.object(terminal, "fileno", return_value=10)
+    redirection_app.stdout = terminal
+    mocker.patch("os.tcgetpgrp", return_value=os.getpgrp())
+    mocker.patch("os.getsid", return_value=os.getpgrp())
+
+    redirection_app.runcmds_plus_hooks(["print_output | cat", "print_output"], stop_on_keyboard_interrupt=True)
+
+    # The line of the ^C is ended, and neither command runs.
+    assert terminal.getvalue() == "\n"
+    assert capsys.readouterr().err.splitlines() == ["Got a keyboard interrupt"]
+    reader.wait.assert_called_once_with()
+
+
 def test_pipe_to_shell_error_keeps_what_the_pipe_process_wrote(redirection_app, mocker) -> None:
     """A pipe process that exits before the command runs may say why, as a shell does for a command it cannot find.
 

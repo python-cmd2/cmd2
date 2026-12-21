@@ -3733,6 +3733,12 @@ class Cmd:
                 # Check if the pipe process already exited. Pass on what it wrote to a pipe, such as why it failed.
                 if proc.returncode is not None:
                     cmd_pipe_proc_reader.wait()
+                    if terminal_fd is not None:
+                        import signal
+
+                        # A Ctrl-C ends the pipeline and not cmd2, as the pipeline has the terminal
+                        if proc.returncode in (-signal.SIGINT, 128 + signal.SIGINT):
+                            self._raise_keyboard_interrupt()
                     raise RedirectionError(f"Pipe process exited with code {proc.returncode} before command could run")
                 redir_saved_state.redirecting = True
 

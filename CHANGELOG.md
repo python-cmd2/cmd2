@@ -57,7 +57,8 @@
 - Bug Fixes
     - Ctrl-C now stops a command which is writing output faster than the terminal, or the program it
       is piped to, can take it. Previously, cmd2 usually reported `RuntimeError: reentrant call`
-      instead, and a script went on to its next command.
+      instead, and a script went on to its next command. A script now also stops if Ctrl-C arrives
+      as a program which a command is piped to starts.
     - After Ctrl-C stops a command whose output is redirected to a file, the next prompt now begins
       on a new line. The line ending was written to the file.
     - Printing text which the output's encoding cannot represent, such as the name of a file which
