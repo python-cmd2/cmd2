@@ -279,6 +279,47 @@ def test_command_toolbar_binary_output(toolbar_app) -> None:
     assert "Unicode: 😇\n" in output.getvalue()
 
 
+class ProtectionWhichACtrlCFollows(cmd2.utils.ContextFlag):
+    """Signal protection which counts the times it ends, at one of which a Ctrl-C can arrive.
+
+    cmd2's handler raises KeyboardInterrupt as soon as the protection is off, which is before __exit__() has returned.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended = 0
+        self.interrupted_at: int | None = None
+
+    def __exit__(self, *args: object) -> None:
+        super().__exit__(*args)
+        if not self:
+            self.ended += 1
+            if self.ended == self.interrupted_at:
+                raise KeyboardInterrupt
+
+
+def test_command_toolbar_is_stopped_whenever_a_ctrl_c_arrives(toolbar_app) -> None:
+    """A Ctrl-C can arrive as soon as signal protection ends, which is before the next statement begins.
+
+    Wherever protection ends around a command, the toolbar is stopped before the KeyboardInterrupt goes on. That ends
+    the command loop, and a toolbar left running would keep the terminal in raw mode after it.
+    """
+    app, _, output = toolbar_app
+    ui = app.main_session.app
+    protection = app.sigint_protection = ProtectionWhichACtrlCFollows()
+    with app._command_toolbar_context():
+        assert app._command_toolbar is not None
+    times = protection.ended
+    assert times >= 2
+    for at in range(1, times + 1):
+        protection.ended, protection.interrupted_at = 0, at
+        with pytest.raises(KeyboardInterrupt), app._command_toolbar_context():
+            pass
+        assert (at, ui.is_running, app._command_toolbar) == (at, False, None)
+        assert app.stdout is output
+        assert not any(thread.name == "cmd2-toolbar" for thread in threading.enumerate())
+
+
 def test_command_toolbar_interrupt_uses_signal_handler(toolbar_app) -> None:
     app, pipe, _ = toolbar_app
     interrupted = threading.Event()

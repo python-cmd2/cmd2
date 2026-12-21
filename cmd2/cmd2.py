@@ -2330,30 +2330,32 @@ class Cmd:
             yield
             return
 
+        # A Ctrl-C can arrive as soon as signal protection ends, which is before the next statement begins. The toolbar
+        # starts inside the try which stops it, so that one which arrives as it has started finds it stopped too. That
+        # Ctrl-C ends the command loop, and a toolbar left running would keep the terminal after it.
+        toolbar: command_toolbar.CommandToolbar | None = None
         try:
-            with self.sigint_protection:
-                toolbar = command_toolbar.CommandToolbar(self)
-                toolbar.start()
-                self._command_toolbar = toolbar
-        except Exception as exc:  # noqa: BLE001
-            # The toolbar is cosmetic, so a display that cannot start must not take
-            # the command down, nor escape cmdloop() and leave its signal handlers
-            # installed. Report it once and run without it for the rest of the session.
-            self._command_toolbar_disabled = True
-            self.perror(f"Disabling the bottom toolbar during commands: {exc!r}")
-            yield
-            return
-
-        try:
+            try:
+                with self.sigint_protection:
+                    starting = command_toolbar.CommandToolbar(self)
+                    starting.start()
+                    toolbar = self._command_toolbar = starting
+            except Exception as exc:  # noqa: BLE001
+                # The toolbar is cosmetic, so a display that cannot start must not take
+                # the command down, nor escape cmdloop() and leave its signal handlers
+                # installed. Report it once and run without it for the rest of the session.
+                self._command_toolbar_disabled = True
+                self.perror(f"Disabling the bottom toolbar during commands: {exc!r}")
             yield
         finally:
-            with self.sigint_protection:
-                try:
-                    toolbar.stop()
-                finally:
-                    # Always forget a toolbar that has been torn down. Keeping a failed
-                    # one would disable the toolbar for the rest of the session.
-                    self._command_toolbar = None
+            if toolbar is not None:
+                with self.sigint_protection:
+                    try:
+                        toolbar.stop()
+                    finally:
+                        # Always forget a toolbar that has been torn down. Keeping a failed
+                        # one would disable the toolbar for the rest of the session.
+                        self._command_toolbar = None
 
     def get_rprompt(self) -> AnyFormattedText:
         """Provide text to populate the prompt-toolkit right prompt.
