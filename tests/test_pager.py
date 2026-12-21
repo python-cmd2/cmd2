@@ -8,7 +8,7 @@ import threading
 import time
 import tracemalloc
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -514,7 +514,7 @@ def test_output_fits_counts_a_row_for_each_line_the_pager_shows_on_one() -> None
 def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> None:
     app, pipe, _ = toolbar_app
     app.main_session.bottom_toolbar = "STATUS ONE\nSTATUS TWO"
-    entered, scrolled, resized = (threading.Event() for _ in range(3))
+    entered, scrolled, resized, returned = (threading.Event() for _ in range(4))
 
     def observe(ui):
         if not ui.full_screen:
@@ -535,7 +535,7 @@ def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> N
 
     def interact():
         try:
-            assert entered.wait(2)
+            assert wait_for_pager(entered, returned.is_set)
             send_keys(app, pipe, "\x1b[C" if chop else " ")
             assert scrolled.wait(2)
             app.main_session.output.size = Size(rows=20, columns=60)
@@ -547,8 +547,11 @@ def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> N
     app.main_session.app.after_render += observe
     with ThreadPoolExecutor() as executor:
         interaction = executor.submit(interact)
-        with app._command_toolbar_context():
-            app._command_toolbar.page("界" * 4000, chop=chop)
+        try:
+            with app._command_toolbar_context():
+                app._command_toolbar.page("界" * 4000, chop=chop)
+        finally:
+            returned.set()
         interaction.result(timeout=2)
     assert app._read_raw_input("Next: ", app.main_session) == "next"
 
@@ -592,6 +595,23 @@ def wait_while_running(wait, seconds: float = 5) -> bool:
             return True
         waited += min(0.1, time.monotonic() - started)
     return False
+
+
+def wait_for_pager(opened: threading.Event, returned: Callable[[], bool]) -> bool:
+    """Wait for the built-in pager to open, for as long as the call which opens it has not returned.
+
+    A busy machine can take seconds to draw the pager's first frame, so no time is set. A key which is to close
+    the pager, sent before it opens, goes to what reads keys until then, and the pager waits for one which never
+    comes. A call which returns without opening the pager ends the wait.
+
+    :param opened: set once the pager is shown
+    :param returned: whether the call which opens the pager has returned
+    :return: whether the pager opened
+    """
+    while not opened.wait(0.05):
+        if returned():
+            return opened.is_set()
+    return True
 
 
 class PagerKeys:
@@ -684,7 +704,7 @@ class PagerKeys:
 def drive_pager(app, pipe, text, *, chop, script) -> None:
     """Page text and run script against its keys while the pager is displayed."""
     created = []
-    entered = threading.Event()
+    entered, returned = threading.Event(), threading.Event()
 
     def make_pager(*args, **kwargs):
         pager = Pager(*args, **kwargs)
@@ -697,7 +717,7 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
 
     def interact():
         try:
-            assert wait_while_running(entered.wait)
+            assert wait_for_pager(entered, returned.is_set)
             script(PagerKeys(app, pipe, created[0]))
         except BaseException:
             # A search which was still being typed would take the key which closes the pager as more to look for.
@@ -709,8 +729,11 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
     app.main_session.app.after_render += observe
     with mock.patch("cmd2.command_toolbar.Pager", side_effect=make_pager), ThreadPoolExecutor() as executor:
         interaction = executor.submit(interact)
-        with app._command_toolbar_context():
-            app._command_toolbar.page(text, chop=chop)
+        try:
+            with app._command_toolbar_context():
+                app._command_toolbar.page(text, chop=chop)
+        finally:
+            returned.set()
         interaction.result(timeout=10)
     assert get_typeahead(pipe) == []
 
@@ -3483,7 +3506,7 @@ def test_pager_close_keys(toolbar_app, monkeypatch, key) -> None:
             entered.set()
 
     def interact() -> None:
-        assert entered.wait(5), "pager never opened"
+        assert wait_for_pager(entered, closed.is_set), "pager never opened"
         # Scroll first, so the pager is known to be reading keys before the close key.
         send_keys(app, pipe, "j")
         send_keys(app, pipe, key)

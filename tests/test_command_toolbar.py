@@ -38,7 +38,7 @@ from cmd2.py_bridge import PyBridge
 
 from .conftest import RecordingOutput, Terminal
 from .test_cmd2 import RendersOnce
-from .test_pager import send_keys
+from .test_pager import send_keys, wait_for_pager
 
 
 def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
@@ -1366,7 +1366,7 @@ def test_builtin_pager_keeps_toolbar_live(toolbar_app, monkeypatch, quit_key) ->
     app.use_builtin_pager = True
     monkeypatch.setattr(app, "stdin", Terminal())
     monkeypatch.setenv("TERM", "xterm")
-    entered, refreshed, moved, found = (threading.Event() for _ in range(4))
+    entered, refreshed, moved, found, returned = (threading.Event() for _ in range(5))
     state = ["BEFORE"]
 
     def toolbar_text():
@@ -1391,7 +1391,7 @@ def test_builtin_pager_keeps_toolbar_live(toolbar_app, monkeypatch, quit_key) ->
 
     def interact():
         try:
-            assert entered.wait(2)
+            assert wait_for_pager(entered, returned.is_set)
             state[0] = "AFTER"
             assert refreshed.wait(2)
             # From the application's thread, not this one: these keys are sent while it is
@@ -1408,7 +1408,10 @@ def test_builtin_pager_keeps_toolbar_live(toolbar_app, monkeypatch, quit_key) ->
         interaction = executor.submit(interact)
         with app._command_toolbar_context():
             thread = app._command_toolbar._thread
-            app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
+            try:
+                app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
+            finally:
+                returned.set()
             assert app._command_toolbar._thread is thread
             assert app._command_toolbar.is_active
             assert not app.main_session.app.full_screen
@@ -2126,7 +2129,7 @@ def background_pager(app, pipe, monkeypatch, *, before_render=False):
             paging = executor.submit(app.ppaged, LONG_OUTPUT)
             display = None
             try:
-                assert opened.wait(5)
+                assert wait_for_pager(opened, paging.done)
                 display = app._command_toolbar
                 yield paging
             finally:
@@ -2331,7 +2334,9 @@ def test_builtin_pager_gets_no_second_display_while_one_starts(plain_app, monkey
             assert not app._can_start_pager_display()
         finally:
             release.set()
-        assert paging.result(timeout=5)
+        # However long the display takes to start, page_alone() closes the pager once it opens. A time limit here would
+        # stop nothing, since leaving the executor waits for it.
+        assert paging.result()
 
 
 def returns_within(seconds: float, func) -> bool:
@@ -3346,7 +3351,7 @@ def written_by_resized_pager(monkeypatch, display: str = "command toolbar") -> t
     """
     stream = Terminal()
     before_resize: list[str] = []
-    entered, resized = threading.Event(), threading.Event()
+    entered, resized, returned = threading.Event(), threading.Event(), threading.Event()
     with create_pipe_input() as pipe:
         terminal = Vt100_Output(stream, lambda: Size(rows=24, columns=80), enable_cpr=False)
         with create_app_session(input=pipe, output=terminal):
@@ -3365,7 +3370,7 @@ def written_by_resized_pager(monkeypatch, display: str = "command toolbar") -> t
 
             def interact() -> None:
                 try:
-                    assert entered.wait(5)
+                    assert wait_for_pager(entered, returned.is_set)
                     ui.loop.call_soon_threadsafe(resize)
                     assert resized.wait(5)
                 finally:
@@ -3376,7 +3381,10 @@ def written_by_resized_pager(monkeypatch, display: str = "command toolbar") -> t
             with ThreadPoolExecutor() as executor:
                 interaction = executor.submit(interact)
                 with context:
-                    app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
+                    try:
+                        app.ppaged("\n".join(f"row {i:03d}" for i in range(100)))
+                    finally:
+                        returned.set()
                     interaction.result(timeout=5)
 
     written = stream.getvalue()
