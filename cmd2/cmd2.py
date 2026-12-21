@@ -2143,7 +2143,7 @@ class Cmd:
                 columns = toolbar.pager_columns()
             elif self._can_start_pager_display():
                 try:
-                    display = command_toolbar.CommandToolbar(self)
+                    display = command_toolbar.CommandToolbar(self, stream=stdout)
                     columns = display.pager_columns()
                 except Exception as exc:  # noqa: BLE001
                     self._disable_pager_display(exc)
@@ -2422,7 +2422,7 @@ class Cmd:
     def _page_on_own_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
         """Show text in the built-in pager on a display which is started for it, and stopped when the pager closes.
 
-        :param display: a display which has not been started
+        :param display: a display which has not been started, and which writes directly to the stream the text is for
         :param text: what to show, rendered for a terminal of as many columns as display.pager_columns() returns
         :param chop: True to cut lines off at the edge of the screen, False to wrap them
         :return: False if the display could not start, or the text was not shown for a reason which
@@ -2431,7 +2431,9 @@ class Cmd:
         # A prompt may have taken the terminal while Rich rendered the output. Reserve it before
         # starting the UI thread, without holding the condition while waiting for a render.
         with self._pager_condition:
-            if not self._can_start_pager_display():
+            # Another command may have redirected self.stdout meanwhile. One run by a command whose output is redirected
+            # leaves _redirecting false while self.stdout is still that command's file.
+            if not self._can_start_pager_display() or self.stdout is not display.stream:
                 return False
             self._pager_display = display
             self._pager_display_owner = threading.get_ident()

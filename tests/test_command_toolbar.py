@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import errno
 import gc
 import io
 import re
@@ -1668,6 +1669,30 @@ def test_builtin_pager_with_a_display_of_its_own_writes_output_which_fits(plain_
     assert app.stdout is output
 
 
+def test_builtin_pager_with_a_display_of_its_own_writes_output_which_fits_to_the_stream_it_is_for(
+    plain_app, monkeypatch
+) -> None:
+    """Output which fits goes to the stream ppaged() was given it for, even if self.stdout is another one by then.
+
+    It is written as that stream can encode it, which another stream's encoding is no guide to.
+    """
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    pager_size = command_toolbar.CommandToolbar.pager_size
+    with io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="") as other:
+        monkeypatch.setattr(other, "isatty", lambda: True)
+
+        def replace_stdout(display):
+            # As an application might from another thread, once the display is the pager's.
+            app.stdout = other
+            return pager_size(display)
+
+        monkeypatch.setattr(command_toolbar.CommandToolbar, "pager_size", replace_stdout)
+        assert page_alone(app, pipe, monkeypatch, "café") == []
+        assert other.buffer.getvalue() == b""
+    assert "café\n" in output.getvalue()
+
+
 @pytest.mark.parametrize(("lines", "end", "paged"), [(23, "\n", False), (24, "\n", True), (24, "", False)])
 def test_standalone_pager_leaves_room_for_the_cursor(plain_app, monkeypatch, lines, end, paged) -> None:
     app, pipe, output = plain_app
@@ -1836,6 +1861,77 @@ def test_long_output_leaves_the_line_it_continues_on_the_screen(monkeypatch, too
     # The pager opens and closes on the display's screen, which is left only as the display stops.
     written = terminal.getvalue()
     assert written.count("\x1b[?1049h") == written.count("\x1b[?1049l") == 1
+
+
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_display_whose_first_frame_fails_leaves_the_terminal_as_it_was(monkeypatch, display) -> None:
+    """prompt-toolkit does not reset its renderer after a failure of its first frame, which can be after it was set up.
+
+    A display started for the pager had its first frame enter the alternate screen and turn on bracketed paste. The
+    output shown without the display would have been hidden behind that screen, once whatever was left unwritten was.
+    """
+    size = Size(rows=24, columns=80)
+
+    def toolbar() -> str:
+        raise ValueError("toolbar")
+
+    with create_pipe_input() as pipe:
+        terminal = EmulatedTerminal(pipe, size)
+        output = Vt100_Output(terminal, lambda: size)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = terminal
+            app.use_builtin_pager = True
+            app.pager = "cmd2-no-such-pager-program"
+            app._unrunnable_pagers.add(app.pager)
+            monkeypatch.setattr(app, "stdin", Terminal())
+            monkeypatch.setenv("TERM", "xterm")
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar=toolbar)
+            with app._command_toolbar_context() if display == "command toolbar" else contextlib.nullcontext():
+                app.ppaged(LONG_OUTPUT)
+            # As the next write through prompt-toolkit does, such as one which sets the window's title.
+            output.flush()
+    written = terminal.getvalue()
+    assert written.count("\x1b[?1049h") == written.count("\x1b[?1049l")
+    assert written.count("\x1b[?2004h") == written.count("\x1b[?2004l")
+    assert terminal.screen.display[-2].rstrip() == "row 099"
+
+
+class FailingTerminal(Terminal):
+    """A terminal which can no longer be written to once it has gone away."""
+
+    gone = False
+
+    def write(self, data: str) -> int:
+        if self.gone:
+            raise OSError(errno.EIO, "Input/output error")
+        return super().write(data)
+
+
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_display_whose_terminal_fails_on_its_first_frame_reports_it_to_the_command(monkeypatch, display) -> None:
+    """Resetting the terminal after a first frame which failed writes to it, which can fail again for the same reason."""
+    escaped: list[BaseException | None] = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: escaped.append(args.exc_value))
+    size = Size(rows=24, columns=80)
+    stream = Terminal()
+    with create_pipe_input() as pipe:
+        terminal = FailingTerminal()
+        output = Vt100_Output(terminal, lambda: size)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = stream
+            app.use_builtin_pager = True
+            app.pager = "cmd2-no-such-pager-program"
+            app._unrunnable_pagers.add(app.pager)
+            monkeypatch.setattr(app, "stdin", Terminal())
+            monkeypatch.setenv("TERM", "xterm")
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar="STATUS")
+            terminal.gone = True
+            with app._command_toolbar_context() if display == "command toolbar" else contextlib.nullcontext():
+                app.ppaged(LONG_OUTPUT)
+    assert escaped == []
+    assert LONG_OUTPUT + "\n" in stream.getvalue()
 
 
 @pytest.mark.parametrize(
@@ -2161,9 +2257,43 @@ def test_standalone_pager_startup_hands_over_the_terminal(toolbar_app, monkeypat
     assert not app.main_session.app.is_running
 
 
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_builtin_pager_gives_way_when_input_ends_before_its_first_frame(monkeypatch, display) -> None:
+    """Input which ends while the pager is open ends the display, and the pager with it, as if a reader had closed it.
+
+    Before the pager is drawn, nothing has been shown, and the text is shown another way.
+    """
+    with create_pipe_input() as pipe:
+        stream = Terminal()
+        output = Vt100_Output(stream, lambda: Size(rows=24, columns=80), enable_cpr=False)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = stream
+            app.use_builtin_pager = True
+            app.pager = "cmd2-no-such-pager-program"
+            app._unrunnable_pagers.add(app.pager)
+            monkeypatch.setattr(app, "stdin", Terminal())
+            monkeypatch.setenv("TERM", "xterm")
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar="STATUS")
+            # A display draws its first frame at once, and every other one no sooner than this after the last.
+            app.main_session.app.min_redraw_interval = 60
+            call_in_ui = command_toolbar.CommandToolbar._call_in_ui
+
+            def end_input_once_the_pager_is_entered(toolbar, func):
+                result = call_in_ui(toolbar, func)
+                if getattr(func, "__name__", None) == "enter":
+                    pipe.close()
+                return result
+
+            monkeypatch.setattr(command_toolbar.CommandToolbar, "_call_in_ui", end_input_once_the_pager_is_entered)
+            with app._command_toolbar_context() if display == "command toolbar" else contextlib.nullcontext():
+                app.ppaged(LONG_OUTPUT)
+    assert LONG_OUTPUT + "\n" in stream.getvalue()
+
+
 def test_standalone_pager_cannot_start_while_command_toolbar_is_starting(toolbar_app, monkeypatch) -> None:
     app, _, _ = toolbar_app
-    display = command_toolbar.CommandToolbar(app)
+    display = command_toolbar.CommandToolbar(app, stream=app.stdout)
     start = command_toolbar.CommandToolbar.start
     results = []
 
@@ -2410,13 +2540,17 @@ def test_builtin_pager_checks_for_suspension_again_after_rendering(plain_app, mo
     external.return_value.communicate.assert_called_once_with(b"already rendered\n")
 
 
+@pytest.mark.parametrize("held_by", ["redirected command", "command it runs"])
 @pytest.mark.parametrize(
     ("builtin", "pager"), [(True, "runs"), (True, "known not to run"), (True, "fails to start"), (False, "fails to start")]
 )
 def test_paged_output_keeps_its_stream_when_another_command_redirects_while_it_renders(
-    plain_app, monkeypatch, tmp_path, builtin, pager
+    plain_app, monkeypatch, tmp_path, builtin, pager, held_by
 ) -> None:
-    """A redirection which begins while ppaged() renders gets none of its output, and keeps the pager's display away."""
+    """A redirection which begins while ppaged() renders gets none of its output, and keeps the pager's display away.
+
+    A command run by the redirected one does not redirect, though its output goes to the same file.
+    """
     app, _, output = plain_app
     app.use_builtin_pager = builtin
     app.pager = "cmd2-no-such-pager-program"
@@ -2444,6 +2578,8 @@ def test_paged_output_keeps_its_stream_when_another_command_redirects_while_it_r
             paged.set()
 
     monkeypatch.setattr(app, "do_hold", do_hold, raising=False)
+    monkeypatch.setattr(app, "do_run_hold", lambda _: app.onecmd_plus_hooks("hold"), raising=False)
+    command = "hold" if held_by == "redirected command" else "run_hold"
     redirection = tmp_path / "redirected.txt"
     with mock.patch("subprocess.Popen") as external:
         external.return_value.returncode = 0 if pager == "runs" else 127
@@ -2451,7 +2587,7 @@ def test_paged_output_keeps_its_stream_when_another_command_redirects_while_it_r
         pager_thread.start()
         # ppaged() was called before the redirection was set up.
         assert rendering.wait(5)
-        app.onecmd_plus_hooks(f"hold > {redirection}")
+        app.onecmd_plus_hooks(f"{command} > {redirection}")
         pager_thread.join(5)
     assert redirection.read_text() == "redirected\n"
     assert app.stdout is output

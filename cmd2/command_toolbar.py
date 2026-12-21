@@ -396,9 +396,16 @@ class CommandToolbar:
     proxy so that it appears above the toolbar.
     """
 
-    def __init__(self, cmd: "Cmd") -> None:
-        """Configure a command display using the main prompt's terminal and settings."""
+    def __init__(self, cmd: "Cmd", *, stream: TextIO | None = None) -> None:
+        """Configure a command display using the main prompt's terminal and settings.
+
+        :param cmd: the application whose main prompt's terminal the display borrows
+        :param stream: where output goes which is written directly instead of being paged, such as output which fits
+                       on the screen. None for whatever cmd.stdout is at the time, as for the command toolbar, whose
+                       output follows a command's redirection.
+        """
         self.cmd = cmd
+        self.stream = stream
         self._stack: contextlib.ExitStack | None = None
         self._pending_output: str | None = None
         self._keys: list[KeyPress] = []
@@ -584,6 +591,12 @@ class CommandToolbar:
                 # consequence of the error already recorded.
                 if self._error is None:
                     self._error = exc
+                # prompt-toolkit resets the renderer as an application stops, but not after a failure of its first
+                # frame. That frame may have entered the alternate screen and turned on bracketed paste, which would
+                # stay so once whatever it left unwritten was written. Resetting leaves them after it. It writes to
+                # the terminal, which may be what failed, and the error is already recorded if so.
+                with contextlib.suppress(Exception):
+                    self.app.renderer.reset()
             finally:
                 self._ready.set()
                 self._app_exited()
@@ -738,7 +751,7 @@ class CommandToolbar:
                 self._stack = None
         if self._pending_output is not None:
             text, self._pending_output = self._pending_output, None
-            self.cmd._write_pager_output(text, self.cmd.stdout)
+            self.cmd._write_pager_output(text, self._direct_stream())
 
     @property
     def is_active(self) -> bool:
@@ -811,16 +824,21 @@ class CommandToolbar:
             self.cmd._disable_pager_display(exc)
             return None
 
+    def _direct_stream(self) -> TextIO:
+        """Return the stream which output written directly instead of being paged goes to."""
+        return self.cmd.stdout if self.stream is None else self.stream
+
     def _direct_output(self, text: str) -> str:
         """Prepare the terminal text for both measurement and writing. The pager keeps the original."""
         text = writable(text, styled=not is_legacy_console(self.app.output))
-        encoding = getattr(self.cmd.stdout, "encoding", None)
+        stream = self._direct_stream()
+        encoding = getattr(stream, "encoding", None)
         if not isinstance(encoding, str) or text.isascii():
             return text
         # UTF-8 can represent everything except surrogate code points, which can occur in filenames.
         if encoding == "utf-8" and not re.search(r"[\ud800-\udfff]", text):
             return text
-        errors = getattr(self.cmd.stdout, "errors", None) or "strict"
+        errors = getattr(stream, "errors", None) or "strict"
         try:
             return text.encode(encoding, errors=errors).decode(encoding, errors=errors)
         except UnicodeEncodeError:
@@ -829,7 +847,7 @@ class CommandToolbar:
 
     def write_output(self, text: str) -> None:
         """Write the captured text safely, stripping styles on legacy consoles."""
-        self.cmd._write_pager_output(self._direct_output(text), self.cmd.stdout)
+        self.cmd._write_pager_output(self._direct_output(text), self._direct_stream())
 
     def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
         """Write text directly if it fits with room for the toolbar and cursor."""
@@ -844,7 +862,7 @@ class CommandToolbar:
             # proxy cannot end an unfinished line as it stops.
             self._pending_output = text
         else:
-            self.cmd._write_pager_output(text, self.cmd.stdout)
+            self.cmd._write_pager_output(text, self._direct_stream())
         return True
 
     def page(self, text: str, *, chop: bool) -> bool:
@@ -953,6 +971,7 @@ class CommandToolbar:
             pager.closed.set()
 
         pager.on_close = close
+        input_ended = False
 
         try:
             self._call_in_ui(enter)
@@ -964,8 +983,9 @@ class CommandToolbar:
             except EOFError:
                 # The terminal's input ended while the pager was open, which ends the display as an ordinary
                 # shutdown. Nothing more can be read of the text, so the pager is as good as closed, and the
-                # command carries on as it does when that happens while no pager is open.
-                pass
+                # command carries on as it does when that happens while no pager is open. That is unless the
+                # pager was never drawn, which is checked below.
+                input_ended = True
         finally:
             stopped = self._thread is None or not self._thread.is_alive()
             if not stopped:
@@ -985,9 +1005,14 @@ class CommandToolbar:
                 self._forget_merged_bindings()
 
         # Check after leaving the layout so a pending redraw cannot race this decision.
-        # Each pager has a fresh window whose render_info is unset until it is drawn.
-        if self.pager_close_requested.is_set() and pager.text.window.render_info is None:
-            raise _NotRunningError("The terminal was requested before the pager was drawn")
+        # Each pager has a fresh window whose render_info is unset until it is drawn. A display whose input ended
+        # erases its screen as it stops rather than drawing it again, so a pager it never drew stays so.
+        if pager.text.window.render_info is None:
+            if self.pager_close_requested.is_set():
+                raise _NotRunningError("The terminal was requested before the pager was drawn")
+            if input_ended:
+                # The text has not been shown, and page() has it delivered another way.
+                raise EOFError
 
     def _forget_merged_bindings(self) -> None:
         """Have prompt-toolkit let go of the key bindings it has merged, once a pager's are among them.
