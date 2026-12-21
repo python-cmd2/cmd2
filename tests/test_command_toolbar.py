@@ -1436,6 +1436,50 @@ def test_builtin_pager_short_output_builds_no_pager(toolbar_app, monkeypatch) ->
     assert "short output\n" in output.getvalue()
 
 
+@pytest.mark.parametrize("use", ["command loop", "command toolbar", "pager"])
+def test_application_which_has_been_used_is_freed(monkeypatch, use) -> None:
+    """Nothing which lives as long as the process keeps an application which has prompted, shown its toolbar, or paged."""
+    monkeypatch.setenv("TERM", "xterm")
+
+    def make_and_use() -> weakref.ref[Cmd]:
+        app = Cmd(allow_cli_args=False)
+        output = Terminal()
+        app.stdout = output
+        app.stdin = Terminal()
+        app.use_builtin_pager = True
+        paged: list[bool] = []
+
+        def close_pager(ui: object) -> None:
+            if app.main_session.app.full_screen and not paged:
+                paged.append(True)
+                send_keys(app, pipe, "q")
+
+        with create_pipe_input() as pipe:
+            terminal = RecordingOutput(output)
+            with create_app_session(input=pipe, output=terminal):
+                app.main_session = PromptSession(input=pipe, output=terminal, bottom_toolbar="STATUS", refresh_interval=0.01)
+                app.main_session.app.ttimeoutlen = 0.01
+                if use == "command loop":
+                    pipe.send_text("help\rquit\r")
+                    app.cmdloop()
+                    assert [item.statement.command for item in app.history] == ["help", "quit"]
+                elif use == "command toolbar":
+                    with app._command_toolbar_context():
+                        app.onecmd_plus_hooks("help")
+                    assert "STATUS" in output.getvalue()
+                else:
+                    app.main_session.app.after_render += close_pager
+                    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+                        app.ppaged("\n".join(f"row {number:03d}" for number in range(100)))
+                    external.assert_not_called()
+                    assert paged
+        return weakref.ref(app)
+
+    freed = make_and_use()
+    gc.collect()
+    assert freed() is None
+
+
 def full_width_table(rows: int) -> Table:
     """Return a table which Rich makes as wide as it is given room for."""
     table = Table("row", "text", expand=True)

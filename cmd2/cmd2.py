@@ -811,9 +811,12 @@ class Cmd:
         def menu_completion() -> bool:
             return self.active_session.complete_style != CompleteStyle.READLINE_LIKE
 
+        # A filter keeps every filter it has been combined with, on its right, for as long as it lives. Those of
+        # prompt-toolkit's own live as long as the process, and menu_completion refers to this application. It goes
+        # first so that it is the one which keeps the other. The other way round, no application would ever be freed.
         @key_bindings.add(
             self.DEFAULT_COMPLETEKEY,
-            filter=(filters.emacs_insert_mode | filters.vi_insert_mode) & menu_completion,
+            filter=menu_completion & (filters.emacs_insert_mode | filters.vi_insert_mode),
         )
         def _complete_or_select_next(event: KeyPressEvent) -> None:  # pragma: no cover
             """Insert the common prefix of the completions, or select the next completion if a menu is open."""
