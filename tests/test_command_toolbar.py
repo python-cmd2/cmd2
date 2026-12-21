@@ -279,6 +279,47 @@ def test_command_toolbar_binary_output(toolbar_app) -> None:
     assert "Unicode: 😇\n" in output.getvalue()
 
 
+class ProtectionWhichACtrlCFollows(cmd2.utils.ContextFlag):
+    """Signal protection which counts the times it ends, at one of which a Ctrl-C can arrive.
+
+    cmd2's handler raises KeyboardInterrupt as soon as the protection is off, which is before __exit__() has returned.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended = 0
+        self.interrupted_at: int | None = None
+
+    def __exit__(self, *args: object) -> None:
+        super().__exit__(*args)
+        if not self:
+            self.ended += 1
+            if self.ended == self.interrupted_at:
+                raise KeyboardInterrupt
+
+
+def test_command_toolbar_is_stopped_whenever_a_ctrl_c_arrives(toolbar_app) -> None:
+    """A Ctrl-C can arrive as soon as signal protection ends, which is before the next statement begins.
+
+    Wherever protection ends around a command, the toolbar is stopped before the KeyboardInterrupt goes on. That ends
+    the command loop, and a toolbar left running would keep the terminal in raw mode after it.
+    """
+    app, _, output = toolbar_app
+    ui = app.main_session.app
+    protection = app.sigint_protection = ProtectionWhichACtrlCFollows()
+    with app._command_toolbar_context():
+        assert app._command_toolbar is not None
+    times = protection.ended
+    assert times >= 2
+    for at in range(1, times + 1):
+        protection.ended, protection.interrupted_at = 0, at
+        with pytest.raises(KeyboardInterrupt), app._command_toolbar_context():
+            pass
+        assert (at, ui.is_running, app._command_toolbar) == (at, False, None)
+        assert app.stdout is output
+        assert not any(thread.name == "cmd2-toolbar" for thread in threading.enumerate())
+
+
 def test_command_toolbar_interrupt_uses_signal_handler(toolbar_app) -> None:
     app, pipe, _ = toolbar_app
     interrupted = threading.Event()
@@ -1434,6 +1475,50 @@ def test_builtin_pager_short_output_builds_no_pager(toolbar_app, monkeypatch) ->
         app.ppaged("short output")
         pager.assert_not_called()
     assert "short output\n" in output.getvalue()
+
+
+@pytest.mark.parametrize("use", ["command loop", "command toolbar", "pager"])
+def test_application_which_has_been_used_is_freed(monkeypatch, use) -> None:
+    """Nothing which lives as long as the process keeps an application which has prompted, shown its toolbar, or paged."""
+    monkeypatch.setenv("TERM", "xterm")
+
+    def make_and_use() -> weakref.ref[Cmd]:
+        app = Cmd(allow_cli_args=False)
+        output = Terminal()
+        app.stdout = output
+        app.stdin = Terminal()
+        app.use_builtin_pager = True
+        paged: list[bool] = []
+
+        def close_pager(ui: object) -> None:
+            if app.main_session.app.full_screen and not paged:
+                paged.append(True)
+                send_keys(app, pipe, "q")
+
+        with create_pipe_input() as pipe:
+            terminal = RecordingOutput(output)
+            with create_app_session(input=pipe, output=terminal):
+                app.main_session = PromptSession(input=pipe, output=terminal, bottom_toolbar="STATUS", refresh_interval=0.01)
+                app.main_session.app.ttimeoutlen = 0.01
+                if use == "command loop":
+                    pipe.send_text("help\rquit\r")
+                    app.cmdloop()
+                    assert [item.statement.command for item in app.history] == ["help", "quit"]
+                elif use == "command toolbar":
+                    with app._command_toolbar_context():
+                        app.onecmd_plus_hooks("help")
+                    assert "STATUS" in output.getvalue()
+                else:
+                    app.main_session.app.after_render += close_pager
+                    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+                        app.ppaged("\n".join(f"row {number:03d}" for number in range(100)))
+                    external.assert_not_called()
+                    assert paged
+        return weakref.ref(app)
+
+    freed = make_and_use()
+    gc.collect()
+    assert freed() is None
 
 
 def full_width_table(rows: int) -> Table:

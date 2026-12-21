@@ -2,6 +2,7 @@
 
 import contextlib
 import datetime as dt
+import gc
 import io
 import itertools
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 from code import InteractiveConsole
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -5678,6 +5680,19 @@ def test_custom_completekey_ctrl_k():
             break
 
     assert found, "Could not find binding for 'c-k' (Keys.ControlK) in session key bindings"
+
+
+def test_application_is_freed_once_nothing_refers_to_it() -> None:
+    """prompt-toolkit keeps every filter which one of its own is combined with, for as long as the process runs.
+
+    A filter of the application's refers to the application. Were it kept, the application would be too, with its
+    parsers, history and session. A process which makes many applications, as the tests do, would only grow.
+    """
+    app = cmd2.Cmd(allow_cli_args=False)
+    freed = weakref.ref(app)
+    del app
+    gc.collect()
+    assert freed() is None
 
 
 def test_completekey_empty_string() -> None:
