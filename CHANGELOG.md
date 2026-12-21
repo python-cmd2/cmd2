@@ -91,6 +91,10 @@
       argument `{1}`. Placeholder text in a supplied argument is also preserved.
     - `history /` and `History.regex_search("/")` now return only history entries containing a
       forward slash. Previously, a lone slash was treated as an empty regex and matched every entry.
+    - A command run while the prompt reads input, such as one which `get_bottom_toolbar()` runs
+      through `PyBridge`, no longer restores the terminal's initial settings under the prompt. The
+      terminal then echoed each key, so a command line appeared twice, and keys such as `Tab` and
+      the arrow keys were not handled.
 
 ## 4.4.5 (2026-12-02)
 
