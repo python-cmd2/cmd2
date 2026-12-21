@@ -396,6 +396,23 @@ def test_pager_display_outside_the_command_loop_is_stopped_whenever_a_ctrl_c_arr
                 thread.join(5)
 
 
+def test_ctrl_c_before_it_is_held_off_leaves_no_protection_behind(plain_app, monkeypatch, default_sigint_handler) -> None:
+    """Python's handler can raise until it has been replaced. Were protection left on, every later Ctrl-C would be ignored."""
+    app, _, _ = plain_app
+    getsignal = signal.getsignal
+
+    def interrupted_getsignal(signum: int) -> object:
+        monkeypatch.setattr(signal, "getsignal", getsignal)
+        signal.raise_signal(signal.SIGINT)
+        return getsignal(signum)
+
+    monkeypatch.setattr(signal, "getsignal", interrupted_getsignal)
+    with pytest.raises(KeyboardInterrupt), app._display_protection:
+        pytest.fail("The work began")
+    assert not app.sigint_protection
+    assert getsignal(signal.SIGINT) is signal.default_int_handler
+
+
 def test_ctrl_c_is_held_off_whichever_handler_it_has(plain_app) -> None:
     """The handler is given it once the work is done, however often it arrived, and is in place again by then."""
     app, _, _ = plain_app
