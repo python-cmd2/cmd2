@@ -503,6 +503,16 @@ def test_row_starts(text, width, starts) -> None:
     assert list(pager_module._row_starts(text, width)) == starts
 
 
+@pytest.mark.parametrize("chop", [False, True])
+def test_output_fits_gives_a_first_line_which_may_continue_another_a_row_to_wrap_onto(chop) -> None:
+    """Whatever column earlier output left the cursor in, a first line which begins there takes one row more at most."""
+    assert output_fits("abc\nd", 10, 2, chop=chop)
+    assert not output_fits("abc\nd", 10, 2, chop=chop, may_continue_a_line=True)
+    assert output_fits("abc\nd", 10, 3, chop=chop, may_continue_a_line=True)
+    # An empty first line, styled or not, continues nothing on the row it would begin on.
+    assert output_fits("\x1b[1m\x1b[0m\nd", 10, 2, chop=chop, may_continue_a_line=True)
+
+
 def test_output_fits_counts_a_row_for_each_line_the_pager_shows_on_one() -> None:
     """Text rendered for the columns the pager shows takes as many rows written to the terminal as in the pager."""
     lines = ["x" * text_columns(80)] * 5

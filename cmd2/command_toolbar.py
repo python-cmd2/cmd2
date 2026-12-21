@@ -583,9 +583,11 @@ class CommandToolbar:
             _display_thread.active = True
             try:
                 self.app.run(pre_run=self._handle_loop_errors, handle_sigint=False, set_exception_handler=False)
-            except EOFError:
-                pass
             except BaseException as exc:  # noqa: BLE001
+                if isinstance(exc, EOFError) and self.app.input.closed:
+                    # The terminal's input ended, which stops the display as an ordinary shutdown and resets the
+                    # renderer. An EOFError from anywhere else, such as the toolbar's callback, is a failure.
+                    return
                 # Propagate startup/render failures to the command thread. Stopping after an
                 # error in the loop draws a last frame, and a failure there is only a
                 # consequence of the error already recorded.
@@ -601,13 +603,18 @@ class CommandToolbar:
                 self._ready.set()
                 self._app_exited()
 
-        self._thread = threading.Thread(target=context.run, args=(run,), name="cmd2-toolbar", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=context.run, args=(run,), name="cmd2-toolbar", daemon=True)
+        # A thread can fail to start, as when the process has as many as it may have. Only one which started is
+        # for _pause() to wait for, which it does before giving the application back.
+        thread.start()
+        self._thread = thread
         self._ready.wait()
-        if self._error is not None:
-            raise self._error
-        proxy = _ContextStdoutProxy(self._toolbar_rows)
         with self._lock:
+            # The display can fail as soon as it has drawn its first frame. It reports that as it stops only once the
+            # streams have a proxy, and this raises it only if it came before, so both decide under the same lock.
+            if self._error is not None:
+                raise self._error
+            proxy = _ContextStdoutProxy(self._toolbar_rows)
             self._proxy = proxy
             for stream in self._streams:
                 stream.proxy = proxy
@@ -701,12 +708,14 @@ class CommandToolbar:
 
     def _pause(self) -> None:
         self._pausing = True
+        started = False
         try:
             try:
                 # Hold off other threads while the proxy drains so their output is never
                 # handed to a proxy whose worker has already stopped. Writes that arrive
                 # after this go straight to the terminal, still in order.
                 with self._lock:
+                    started = self._proxy is not None
                     try:
                         if self._proxy is not None:
                             self._proxy.flush()
@@ -738,6 +747,10 @@ class CommandToolbar:
                 self._keys.clear()
         finally:
             self._pausing = False
+        if started and self._error is not None:
+            # The display stopped after an error of its own, and may have done so once this had begun to pause it. Then
+            # _app_exited() left the streams to this, and the report with them.
+            self._report_failure(self._error)
 
     def stop(self) -> None:
         """Flush output, stop rendering, and restore the terminal and its streams."""
@@ -852,9 +865,10 @@ class CommandToolbar:
     def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
         """Write text directly if it fits with room for the toolbar and cursor."""
         text = self._direct_output(text)
-        # output_fits() drops the final newline. The cursor can share the first toolbar row.
+        # output_fits() drops the final newline. The cursor can share the first toolbar row. Earlier output, which need
+        # not have gone through cmd2, may have left the cursor partway along its row, where the text's first line begins.
         reserved_rows = toolbar_height or int(text.endswith("\n"))
-        if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop):
+        if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop, may_continue_a_line=True):
             return False
         if self._stack is not None and self.cmd._pager_display is self:
             # A temporary display was started for the pager, and the text fits after all: the toolbar is shorter than
@@ -878,21 +892,22 @@ class CommandToolbar:
             return False
         try:
             self._page(text, size, chop=chop)
-        except (EOFError, _NotRunningError):
-            # Input ended or another reader requested the terminal before the pager could show the text.
-            return False
         except BaseException as exc:
-            if exc is not self._error:
-                raise
-            # The display stopped after an error of its own, such as one from the toolbar's callback, and has
-            # reported it. The command carries on without a toolbar, and so without the pager it draws. That
-            # can be before the pager opens: the text was rendered since the toolbar was found running.
-            thread = self._thread
-            if thread is not None:
-                # An error met while the toolbar was measured for the pager ends the display, which takes
-                # a moment more. The terminal is the command's once it has, to show the text some other way.
-                thread.join()
-            return False
+            if exc is self._error:
+                # The display stopped after an error of its own, such as one from the toolbar's callback, and has
+                # reported it. That includes an EOFError which the callback raised. The command carries on without a
+                # toolbar, and so without the pager it draws. That can be before the pager opens: the text was rendered
+                # since the toolbar was found running.
+                thread = self._thread
+                if thread is not None:
+                    # An error met while the toolbar was measured for the pager ends the display, which takes
+                    # a moment more. The terminal is the command's once it has, to show the text some other way.
+                    thread.join()
+                return False
+            if isinstance(exc, (EOFError, _NotRunningError)):
+                # Input ended or another reader requested the terminal before the pager could show the text.
+                return False
+            raise
         return True
 
     def _page(self, text: str, size: Size, *, chop: bool) -> None:
@@ -980,7 +995,10 @@ class CommandToolbar:
                     self._check_running()
                     if self.pager_close_requested.is_set():
                         break
-            except EOFError:
+            except EOFError as exc:
+                if exc is self._error:
+                    # The toolbar's callback raised it, which is a failure like any other.
+                    raise
                 # The terminal's input ended while the pager was open, which ends the display as an ordinary
                 # shutdown. Nothing more can be read of the text, so the pager is as good as closed, and the
                 # command carries on as it does when that happens while no pager is open. That is unless the

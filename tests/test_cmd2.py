@@ -1925,6 +1925,32 @@ def test_restore_termios_settings(base_app, monkeypatch, is_tty, settings_set, r
         termios_mock.tcsetattr.assert_not_called()
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
+def test_restore_termios_settings_is_left_to_a_display_on_its_own_thread(base_app, monkeypatch) -> None:
+    """A command run from the toolbar's callback finishes on the display's own thread, which reads keys in raw mode.
+
+    Restoring the settings there would leave the display a cooked terminal, so the display, which sets the terminal back
+    as it stops, is left to do it.
+    """
+    from cmd2 import command_toolbar
+
+    termios_mock = mock.MagicMock()
+    termios_mock.error = OSError
+    monkeypatch.setitem(sys.modules, "termios", termios_mock)
+    base_app._initial_termios_settings = ["dummy settings"]
+    monkeypatch.setattr(base_app.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(base_app.stdin, "fileno", lambda: 0)
+
+    def run_on_display_thread() -> None:
+        command_toolbar._display_thread.active = True
+        base_app.onecmd_plus_hooks("help")
+
+    thread = threading.Thread(target=run_on_display_thread)
+    thread.start()
+    thread.join()
+    termios_mock.tcsetattr.assert_not_called()
+
+
 def test_sigint_handler(base_app) -> None:
     # No KeyboardInterrupt should be raised when using sigint_protection
     with base_app.sigint_protection:

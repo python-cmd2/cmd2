@@ -63,9 +63,10 @@ toolbar.
 When the output fits on the screen, `ppaged()` prints it directly, above the toolbar if there is
 one. Where the command toolbar is not running, short output needs no display of its own. `ppaged()`
 leaves the toolbar as many rows as it took when it was last drawn, or one row before it has been
-drawn. A final newline moves the cursor to the next row, so on a 24-row terminal without a toolbar,
-23 rows of text fit and 24 open the pager. If the text ends without a newline, it can use all 24
-rows.
+drawn. A final newline moves the cursor to the next row. The first line may continue a line which
+earlier output left unfinished, so unless it is empty, it is given a row more to wrap onto. So on a
+24-row terminal without a toolbar, 22 rows of text fit and 23 open the pager. Text which ends
+without a newline, or begins with one, can use a row more.
 
 The following calls print `firstsecond` on one line when the text fits.
 

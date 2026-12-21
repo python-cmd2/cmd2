@@ -2359,11 +2359,16 @@ class Cmd:
         this context closes that display and waits for the terminal to be restored. The pager
         prints any text it has yet to show before handing over the terminal and stays closed
         on exit. Until all suspensions end, ``ppaged()`` uses the external pager.
+
+        On the thread which draws the toolbar, as in ``get_bottom_toolbar()`` or in a stream which
+        prompt-toolkit draws it on, this context hides nothing. Hiding the toolbar waits for that
+        thread to stop.
         """
         # Secondary prompts use this context too. They share the main prompt's terminal, but run
         # their own applications, so the main application's is_running flag cannot detect them.
         with self._suspend_pager_display():
-            toolbar = self._command_toolbar
+            # Only one display runs at a time, so on a display's own thread the toolbar is that display.
+            toolbar = None if command_toolbar.on_display_thread() else self._command_toolbar
             with toolbar.suspend() if toolbar is not None else contextlib.nullcontext():
                 yield
 
@@ -3536,7 +3541,14 @@ class Cmd:
     @command_toolbar.suspend_toolbar
     def _run_cmdfinalization_hooks(self, stop: bool, statement: Statement | None) -> bool:
         """Run the command finalization hooks."""
-        if not sys.platform.startswith("win") and self._initial_termios_settings is not None and self.stdin.isatty():
+        # A command run on a display's own thread, as from get_bottom_toolbar(), finishes while that display reads keys
+        # with the terminal in raw mode, and the display sets the terminal back as it stops.
+        if (
+            not sys.platform.startswith("win")
+            and self._initial_termios_settings is not None
+            and self.stdin.isatty()
+            and not command_toolbar.on_display_thread()
+        ):
             import io
             import termios
 
