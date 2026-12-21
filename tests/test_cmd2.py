@@ -1876,6 +1876,36 @@ def test_cmdfinalizations_runs(base_app, monkeypatch) -> None:
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
+def test_restore_termios_settings_is_left_to_a_running_application(base_app, monkeypatch) -> None:
+    """A command which get_bottom_toolbar() runs at the prompt finishes while the prompt reads keys in raw mode.
+
+    Restoring the settings there would leave the prompt a cooked terminal, which echoes each key and passes keys on only at
+    Enter. So the prompt, which sets the terminal back as it stops, is left to do it.
+    """
+    import termios
+
+    tcsetattr = mock.Mock()
+    monkeypatch.setattr(termios, "tcsetattr", tcsetattr)
+    base_app._initial_termios_settings = ["dummy settings"]
+    monkeypatch.setattr(base_app.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(base_app.stdin, "fileno", lambda: 0)
+    results = []
+
+    def toolbar() -> str:
+        if not results:
+            results.append(base_app.onecmd_plus_hooks("help"))
+        return "toolbar"
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        # The prompt draws its first frame, toolbar included, before it reads the Enter which ends it.
+        pipe.send_text("\r")
+        PromptSession(bottom_toolbar=toolbar).prompt()
+
+    assert results == [False]
+    tcsetattr.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
 @pytest.mark.parametrize(
     ("is_tty", "settings_set", "raised_exception", "should_call"),
     [

@@ -76,7 +76,7 @@ from prompt_toolkit import (
     filters,
     print_formatted_text,
 )
-from prompt_toolkit.application import Application, AppSession, create_app_session, get_app, get_app_session
+from prompt_toolkit.application import Application, AppSession, create_app_session, get_app, get_app_or_none, get_app_session
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import Completer, DummyCompleter
 from prompt_toolkit.formatted_text import ANSI, AnyFormattedText
@@ -3541,12 +3541,15 @@ class Cmd:
     @command_toolbar.suspend_toolbar
     def _run_cmdfinalization_hooks(self, stop: bool, statement: Statement | None) -> bool:
         """Run the command finalization hooks."""
-        # A command run on a display's own thread, as from get_bottom_toolbar(), finishes while that display reads keys
-        # with the terminal in raw mode, and the display sets the terminal back as it stops.
+        # A command can run while a prompt-toolkit application holds the terminal in raw mode to read keys, as when
+        # get_bottom_toolbar() runs one at the prompt or on a display's own thread. Restoring the settings then would leave
+        # that application a cooked terminal, which echoes each key and passes keys on only at Enter. The application sets
+        # them back as it stops.
         if (
             not sys.platform.startswith("win")
             and self._initial_termios_settings is not None
             and self.stdin.isatty()
+            and get_app_or_none() is None
             and not command_toolbar.on_display_thread()
         ):
             import io
