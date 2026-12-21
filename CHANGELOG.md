@@ -40,9 +40,9 @@
           without a toolbar. Set it to `False` to use the external `pager`/`pager_chop` commands.
           This remains the default on macOS and Linux when the toolbar is disabled.
         - `ppaged()` uses the external pager while a prompt is waiting for input or inside
-          `suspend_bottom_toolbar()`, even without a toolbar. If the built-in pager has its own
-          display, suspension closes it before handing over the terminal. If the first page hasn't
-          appeared yet, cmd2 prints the text directly.
+          `suspend_bottom_toolbar()`, even without a toolbar. If the built-in pager is open on
+          another thread, suspension closes it before handing over the terminal. If the first page
+          hasn't appeared yet, cmd2 prints the text directly.
         - If the built-in pager cannot measure or start its own display, cmd2 reports the error once
           and uses the external pager. If the toolbar fails after startup, cmd2 uses the external
           pager for the rest of that command.

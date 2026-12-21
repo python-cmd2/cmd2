@@ -6,6 +6,7 @@ import errno
 import gc
 import io
 import re
+import signal
 import sys
 import threading
 import time
@@ -39,7 +40,7 @@ from cmd2.py_bridge import PyBridge
 
 from .conftest import RecordingOutput, Terminal
 from .test_cmd2 import RendersOnce
-from .test_pager import send_keys, wait_for_pager
+from .test_pager import send_keys, wait_for_pager, wait_while_running
 
 
 def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
@@ -332,6 +333,121 @@ def test_command_toolbar_is_stopped_whenever_a_ctrl_c_arrives(toolbar_app) -> No
         assert (at, ui.is_running, app._command_toolbar) == (at, False, None)
         assert app.stdout is output
         assert not any(thread.name == "cmd2-toolbar" for thread in threading.enumerate())
+
+
+def until(condition, seconds: float) -> bool:
+    """Wait for a condition which nothing announces, for some seconds at most, and say whether it holds."""
+    deadline = time.monotonic() + seconds
+    while not (holds := condition()) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return holds
+
+
+@pytest.fixture
+def default_sigint_handler() -> Iterator[None]:
+    """Python's own handler for SIGINT, as an application has which does not call cmdloop()."""
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, handler)
+
+
+@pytest.mark.parametrize("arrives", ["as its thread has started", "as its thread ends"])
+def test_pager_display_outside_the_command_loop_is_stopped_whenever_a_ctrl_c_arrives(
+    plain_app, monkeypatch, default_sigint_handler, arrives
+) -> None:
+    """Only cmdloop() has cmd2 handle SIGINT. Python's handler raises wherever the main thread is, and knows no protection."""
+    app, pipe, output = plain_app
+    app.use_builtin_pager = True
+    ui = app.main_session.app
+    before = borrowed_settings(ui)
+    if arrives == "as its thread has started":
+        start = threading.Thread.start
+
+        def start_and_interrupt(thread) -> None:
+            start(thread)
+            if thread.name == "cmd2-toolbar":
+                signal.raise_signal(signal.SIGINT)
+
+        monkeypatch.setattr(threading.Thread, "start", start_and_interrupt)
+    else:
+        join = threading.Thread.join
+
+        def interrupt_and_join(thread, timeout=None) -> None:
+            if thread.name == "cmd2-toolbar":
+                signal.raise_signal(signal.SIGINT)
+            join(thread, timeout)
+
+        monkeypatch.setattr(threading.Thread, "join", interrupt_and_join)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            page_alone(app, pipe, monkeypatch, LONG_OUTPUT)
+        # One which has only just started need not run the application yet.
+        assert not any(thread.name == "cmd2-toolbar" for thread in threading.enumerate())
+        assert borrowed_settings(ui) == before
+        assert app.stdout is output
+        assert app._pager_display is None
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        monkeypatch.undo()
+        for thread in threading.enumerate():
+            if thread.name == "cmd2-toolbar":
+                assert wait_while_running(lambda seconds: until(lambda: ui.is_running, seconds))
+                ui.loop.call_soon_threadsafe(ui.exit)
+                thread.join(5)
+
+
+def test_ctrl_c_is_held_off_whichever_handler_it_has(plain_app) -> None:
+    """The handler is given it once the work is done, however often it arrived, and is in place again by then."""
+    app, _, _ = plain_app
+    calls = []
+
+    def handler(signum, frame) -> None:
+        calls.append((signum, frame is not None, signal.getsignal(signal.SIGINT) is handler, bool(app.sigint_protection)))
+
+    original = signal.signal(signal.SIGINT, handler)
+    try:
+        with app._display_protection:
+            with app._display_protection:
+                signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+            assert app.sigint_protection
+            assert not calls
+        assert calls == [(signal.SIGINT, True, True, False)]
+        with app._display_protection:
+            pass
+        assert len(calls) == 1
+
+        # It is given it as well when the work fails.
+        def fail() -> None:
+            with app._display_protection:
+                signal.raise_signal(signal.SIGINT)
+                raise OSError("gone")
+
+        with pytest.raises(OSError, match="gone"):
+            fail()
+        assert len(calls) == 2
+
+        # cmd2's own handler heeds signal protection by itself, and one which Python does not call can not be held off.
+        for in_place in (app.sigint_handler, signal.SIG_IGN):
+            signal.signal(signal.SIGINT, in_place)
+            with app._display_protection:
+                assert app.sigint_protection
+                assert signal.getsignal(signal.SIGINT) == in_place
+
+        # Nothing which another thread does is interrupted by one, and the main thread is not to miss it.
+        signal.signal(signal.SIGINT, handler)
+        seen = []
+
+        def hold_off() -> None:
+            with app._display_protection:
+                seen.append((bool(app.sigint_protection), signal.getsignal(signal.SIGINT)))
+
+        thread = threading.Thread(target=hold_off)
+        thread.start()
+        thread.join(5)
+        assert seen == [(False, handler)]
+    finally:
+        signal.signal(signal.SIGINT, original)
 
 
 class ConditionWhichACtrlCFollows(threading.Condition):
@@ -2081,6 +2197,42 @@ def test_long_output_leaves_the_line_it_continues_on_the_screen(monkeypatch, too
     assert written.count("\x1b[?1049h") == written.count("\x1b[?1049l") == 1
 
 
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        (["...\n"], ["Working...", "after"]),
+        (["...", "++\n"], ["Working...++", "after"]),
+        (["...", "++"], ["Working...++after", ""]),
+        (["\rDone", "\n"], ["Doneing", "after"]),
+        (["\n", "next"], ["Working", "nextafter"]),
+    ],
+)
+def test_output_beside_a_pager_with_its_own_display_continues_an_unfinished_line(monkeypatch, written, shown) -> None:
+    """The terminal puts the cursor back where the line stopped, and there is no toolbar below to keep it from."""
+    size = Size(rows=24, columns=80)
+    with create_pipe_input() as pipe:
+        terminal = EmulatedTerminal(pipe, size)
+        output = Vt100_Output(terminal, lambda: size)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = terminal
+            app.main_session = PromptSession(input=pipe, output=output)
+            app.poutput("before")
+            app.poutput("Working", end="")
+            with background_pager(app, pipe, monkeypatch) as paging:
+                for text in written:
+                    app.stdout.write(text)
+                    app.stdout.flush()
+                    app._command_toolbar._proxy.flush()
+                    # Each text is written once the one before it has been, and the pager drawn again.
+                    app._command_toolbar._call_in_ui(lambda: None)
+                    assert wait_while_running(lambda seconds, text=text: until(lambda: text in terminal.getvalue(), seconds))
+                send_keys(app, pipe, "q")
+                paging.result(timeout=5)
+            app.poutput("after")
+    assert [row.rstrip() for row in terminal.screen.display[:3]] == ["before", *shown]
+
+
 @pytest.mark.parametrize("error", [ValueError("toolbar"), EOFError()], ids=["ValueError", "EOFError"])
 @pytest.mark.parametrize("display", ["command toolbar", "pager"])
 def test_display_whose_first_frame_fails_leaves_the_terminal_as_it_was(monkeypatch, capsys, display, error) -> None:
@@ -2581,6 +2733,20 @@ def test_standalone_pager_escapes_only_unencodable_characters(plain_app, monkeyp
         assert stream.buffer.getvalue() == expected
 
 
+@pytest.mark.parametrize("attribute", ["encoding", "errors"])
+def test_builtin_pager_writes_output_which_fits_to_a_stream_which_names_no_known_codec(
+    plain_app, monkeypatch, attribute
+) -> None:
+    """Such a stream is given the text as it is, and what it makes of that is up to it."""
+    app, pipe, _ = plain_app
+    app.use_builtin_pager = True
+    codec = {"encoding": "ascii", "errors": "strict"} | {attribute: "cmd2-no-such-codec"}
+    stream = type("OddTerminal", (Terminal,), codec)()
+    app.stdout = stream
+    assert page_alone(app, pipe, monkeypatch, "caf\N{LATIN SMALL LETTER E WITH ACUTE}") == []
+    assert stream.getvalue() == "caf\N{LATIN SMALL LETTER E WITH ACUTE}\n"
+
+
 @pytest.mark.parametrize(("chop", "count"), [(True, 30), (False, 360)])
 def test_standalone_pager_measures_escaped_output_but_pages_original_text(plain_app, monkeypatch, chop, count) -> None:
     """The original fits on the terminal, but its CP1252-safe representation overflows it.
@@ -2769,16 +2935,17 @@ def background_pager(app, pipe, monkeypatch, *, before_render=False):
             opened.set()
 
     if before_render:
-        # Hold the first redraw until suspension has taken the terminal.
-        invalidate = ui.invalidate
+        # Hold the first frame until suspension has taken the terminal, also one which the toolbar's refresh asked for
+        # just before the pager opened.
+        redraw = ui._redraw
 
-        def delay_frame():
+        def delay_frame(render_as_done: bool = False) -> None:
             if shows_pager(ui):
                 opened.set()
             else:
-                invalidate()
+                redraw(render_as_done)
 
-        monkeypatch.setattr(ui, "invalidate", delay_frame)
+        monkeypatch.setattr(ui, "_redraw", delay_frame)
     else:
         ui.after_render += observe
     try:
@@ -2792,11 +2959,330 @@ def background_pager(app, pipe, monkeypatch, *, before_render=False):
             finally:
                 if not paging.done():
                     send_keys(app, pipe, "q")
+                    if display is not None and not wait_while_running(lambda seconds: paging_ends(paging, seconds)):
+                        # The key reaches no pager, whose thread would be waited for without end.
+                        display.pager_close_requested.set()
                 elif display is not None and ui.is_running:
                     display.stop()
     finally:
         if not before_render:
             ui.after_render -= observe
+
+
+def paging_ends(paging: Future, seconds: float) -> bool:
+    """Wait for ppaged() to return on another thread, and say whether it has."""
+    with contextlib.suppress(FutureTimeoutError):
+        paging.exception(timeout=seconds)
+    return paging.done()
+
+
+def run_on_another_thread(func, *args) -> None:
+    """Call func on a thread of its own, and wait for it to return."""
+    with ThreadPoolExecutor() as executor:
+        executor.submit(func, *args).result(timeout=5)
+
+
+@pytest.fixture
+def paging_app(request, display) -> Iterator[tuple]:
+    """An application with a toolbar which the test displays, or with none, so that the pager has a display of its own."""
+    app, pipe, output = request.getfixturevalue("toolbar_app" if display == "command toolbar" else "plain_app")
+    with app._command_toolbar_context() if display == "command toolbar" else contextlib.nullcontext():
+        yield app, pipe, output
+
+
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_command_which_ends_on_another_thread_leaves_the_pager_open(paging_app, monkeypatch) -> None:
+    """What a command does as it ends is no reason to take the terminal from someone who reads another one's output."""
+    app, pipe, _ = paging_app
+    ran = []
+    monkeypatch.setattr(app, "do_quiet", lambda _: ran.append("command"), raising=False)
+    app._cmdfinalization_hooks.append(lambda data: ran.append("hook") or data)
+    restore = mock.patch.object(app, "_restore_terminal_settings")
+    with background_pager(app, pipe, monkeypatch) as paging:
+        with restore as restored:
+            run_on_another_thread(app.onecmd_plus_hooks, "quiet")
+        assert ran == ["command", "hook"]
+        assert shows_pager(app.main_session.app)
+        assert not paging.done()
+        # A display has the terminal in raw mode, to read the pager's keys.
+        restored.assert_not_called()
+        send_keys(app, pipe, "q")
+        paging.result(timeout=5)
+
+
+@pytest.mark.parametrize("display", ["command toolbar"])
+@pytest.mark.parametrize("by", ["PyBridge", "redirection"])
+def test_capture_on_another_thread_leaves_a_pager_in_the_toolbar_open(paging_app, monkeypatch, tmp_path, by) -> None:
+    """Only a display of the pager's own closes for these, as it holds on to the self.stdout which they replace."""
+    app, pipe, _ = paging_app
+    with background_pager(app, pipe, monkeypatch) as paging:
+        if by == "PyBridge":
+            run_on_another_thread(PyBridge(app), "help")
+        else:
+            run_on_another_thread(app.onecmd_plus_hooks, f"help > {tmp_path / 'help.txt'}")
+        assert shows_pager(app.main_session.app)
+        send_keys(app, pipe, "q")
+        paging.result(timeout=5)
+
+
+def test_command_which_ends_on_another_thread_puts_the_terminal_right(plain_app) -> None:
+    """With no display to do it as it stops, the settings are restored as they are on the main thread."""
+    app, _, _ = plain_app
+    with mock.patch.object(app, "_restore_terminal_settings") as restored:
+        run_on_another_thread(app.onecmd_plus_hooks, "set quiet true")
+    restored.assert_called_once_with()
+
+
+def test_command_toolbar_starts_while_a_command_ends_on_another_thread(toolbar_app) -> None:
+    """A finalization hook which takes its time there does not leave the next command without its toolbar."""
+    app, _, _ = toolbar_app
+    in_hook, started = threading.Event(), threading.Event()
+
+    def hook(data):
+        in_hook.set()
+        assert started.wait(5)
+        return data
+
+    app._cmdfinalization_hooks.append(hook)
+    with ThreadPoolExecutor() as executor:
+        command = executor.submit(app.onecmd_plus_hooks, "set quiet true")
+        try:
+            assert in_hook.wait(5)
+            with app._command_toolbar_context():
+                assert app._command_toolbar is not None
+                assert app._command_toolbar.is_active
+        finally:
+            started.set()
+        command.result(timeout=5)
+
+
+@pytest.mark.parametrize("display", ["command toolbar"])
+@pytest.mark.parametrize("before_render", [True, False])
+@pytest.mark.parametrize("lasts", [True, False])
+def test_suspension_closes_a_pager_which_another_thread_opened_in_the_toolbar(
+    paging_app, monkeypatch, before_render, lasts
+) -> None:
+    """The pager's thread would otherwise wait for good, as the toolbar comes back with its own layout and keys.
+
+    That takes a suspension which is over before the thread next looks whether the toolbar runs.
+    """
+    app, pipe, output = paging_app
+    toolbar = app._command_toolbar
+    own = (toolbar._layout, toolbar._bindings)
+    with (
+        mock.patch("subprocess.Popen") as external,
+        background_pager(app, pipe, monkeypatch, before_render=before_render) as paging,
+    ):
+        with app.suspend_bottom_toolbar():
+            assert not toolbar.is_active
+            # What no one has seen is written before the terminal is lent out. No external pager competes for its keys.
+            assert output.getvalue().count(LONG_OUTPUT) == int(before_render)
+            if lasts:
+                paging.result(timeout=5)
+        paging.result(timeout=1)
+        external.assert_not_called()
+        assert toolbar.is_active
+        ui = app.main_session.app
+        assert (ui.layout, ui.key_bindings, ui.full_screen, ui.renderer.full_screen) == (*own, False, False)
+        assert not toolbar._paging
+        assert not toolbar._pausers
+
+
+@pytest.mark.parametrize("display", ["command toolbar"])
+def test_pager_does_not_open_in_a_toolbar_which_is_about_to_be_suspended(paging_app, monkeypatch) -> None:
+    """The text is written instead, since whoever suspends the toolbar has the terminal next."""
+    app, _, output = paging_app
+    toolbar = app._command_toolbar
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    app.use_builtin_pager = True
+    with (
+        mock.patch("subprocess.Popen") as external,
+        mock.patch.object(toolbar, "_show_pager") as shown,
+        toolbar._pagers_closed(),
+    ):
+        run_on_another_thread(app.ppaged, LONG_OUTPUT)
+    shown.assert_not_called()
+    external.assert_not_called()
+    # Suspending the toolbar writes what is on its way to the terminal.
+    with app.suspend_bottom_toolbar():
+        assert output.getvalue().count(LONG_OUTPUT) == 1
+
+
+@pytest.mark.parametrize("display", ["command toolbar"])
+def test_suspension_closes_the_pagers_of_several_threads_from_the_top(paging_app, monkeypatch) -> None:
+    """Each gives the application back the settings it found, which are those of the pager it opened over."""
+    app, pipe, _ = paging_app
+    toolbar = app._command_toolbar
+    ui = app.main_session.app
+    before = (ui.layout, ui.key_bindings, ui.full_screen, ui.renderer.full_screen, ui.editing_mode)
+    with background_pager(app, pipe, monkeypatch) as first, ThreadPoolExecutor() as executor:
+        below = ui.layout
+        second = executor.submit(app.ppaged, LONG_OUTPUT)
+        assert wait_while_running(lambda seconds: until(lambda: ui.layout is not below and shows_pager(ui), seconds))
+        with app.suspend_bottom_toolbar():
+            first.result(timeout=5)
+            second.result(timeout=5)
+        assert toolbar.is_active
+        assert (ui.layout, ui.key_bindings, ui.full_screen, ui.renderer.full_screen, ui.editing_mode) == before
+
+
+def test_suspension_which_outlasts_a_command_leaves_its_toolbar_stopped(toolbar_app) -> None:
+    """The main prompt has its application back once the command has ended, and another thread is not to take it again."""
+    app, _, output = toolbar_app
+    ui = app.main_session.app
+    before = borrowed_settings(ui)
+    suspended, ended = threading.Event(), threading.Event()
+
+    def suspend() -> None:
+        with app.suspend_bottom_toolbar():
+            suspended.set()
+            assert ended.wait(5)
+
+    with ThreadPoolExecutor() as executor:
+        with app._command_toolbar_context():
+            suspension = executor.submit(suspend)
+            assert suspended.wait(5)
+        ended.set()
+        suspension.result(timeout=5)
+    try:
+        assert not ui.is_running
+        assert borrowed_settings(ui) == before
+        assert app.stdout is output
+    finally:
+        if ui.is_running:
+            ui.loop.call_soon_threadsafe(ui.exit)
+
+
+def test_command_which_ends_closes_a_pager_which_another_thread_opened_in_its_toolbar(toolbar_app, monkeypatch) -> None:
+    """The pager gives back the settings it found before the main prompt has its application again, not after."""
+    app, pipe, output = toolbar_app
+    before = borrowed_settings(app.main_session.app)
+    with contextlib.ExitStack() as command:
+        command.enter_context(app._command_toolbar_context())
+        with background_pager(app, pipe, monkeypatch) as paging:
+            command.close()
+            assert borrowed_settings(app.main_session.app)[:5] == before[:5]
+            paging.result(timeout=5)
+            assert borrowed_settings(app.main_session.app)[:5] == before[:5]
+    assert app.stdout is output
+
+
+def test_toolbar_is_not_stopped_while_another_thread_pauses_it(toolbar_app) -> None:
+    app, _, _ = toolbar_app
+    pausing, stopping = threading.Event(), threading.Event()
+    overlapped = []
+
+    def suspend() -> None:
+        with app.suspend_bottom_toolbar():
+            pass
+
+    with ThreadPoolExecutor() as executor, app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        pause = toolbar._pause
+
+        def slow_pause() -> None:
+            if pausing.is_set():
+                stopping.set()
+            else:
+                pausing.set()
+                overlapped.append(stopping.wait(0.05))
+            pause()
+
+        toolbar._pause = slow_pause
+        suspension = executor.submit(suspend)
+        assert pausing.wait(5)
+    suspension.result(timeout=5)
+    assert overlapped == [False]
+    assert not app.main_session.app.is_running
+
+
+def test_thread_does_not_wait_for_a_pager_of_its_own(toolbar_app) -> None:
+    """A signal handler can suspend the toolbar while the thread it interrupts pages."""
+    app, _, _ = toolbar_app
+
+    def suspend_while_paging() -> None:
+        with toolbar._paging_here(), toolbar._pagers_closed():
+            pass
+
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        assert returns_within(5, suspend_while_paging)
+
+
+def test_pager_does_not_open_in_a_toolbar_which_has_been_suspended_since(toolbar_app) -> None:
+    app, _, _ = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        with app.suspend_bottom_toolbar():
+            with pytest.raises(command_toolbar._NotRunningError), toolbar._paging_here():
+                pytest.fail("The pager would change what the main prompt's application shows")
+            assert not toolbar._paging
+
+
+def test_toolbar_comes_back_when_the_last_suspension_ends(toolbar_app) -> None:
+    """Each thread which suspends it has the terminal until it is done, whichever suspended it first."""
+    app, _, _ = toolbar_app
+    suspended, over = threading.Event(), threading.Event()
+
+    def suspend() -> None:
+        with app.suspend_bottom_toolbar():
+            suspended.set()
+            assert over.wait(5)
+
+    with app._command_toolbar_context(), ThreadPoolExecutor() as executor:
+        toolbar = app._command_toolbar
+        with app.suspend_bottom_toolbar():
+            second = executor.submit(suspend)
+            assert suspended.wait(5)
+        try:
+            assert not toolbar.is_active
+        finally:
+            over.set()
+        second.result(timeout=5)
+        assert toolbar.is_active
+
+
+def test_output_goes_above_a_toolbar_which_another_thread_suspended(toolbar_app, monkeypatch) -> None:
+    """The toolbar comes back on the thread whose suspension ends, which has another current application session.
+
+    Its output is not where the toolbar draws. What the command writes from then on is not to go there.
+    """
+    app, _, output = toolbar_app
+    writers = []
+    write = output.write
+
+    def note_writer(text: str) -> int:
+        if "LATER" in text:
+            writers.append(threading.current_thread().name)
+        return write(text)
+
+    monkeypatch.setattr(output, "write", note_writer)
+
+    def suspend() -> None:
+        with app.suspend_bottom_toolbar():
+            pass
+
+    with app._command_toolbar_context():
+        run_on_another_thread(suspend)
+        app.poutput("LATER")
+    assert writers == ["cmd2-toolbar"]
+
+
+def test_suspension_whose_pause_fails_does_not_bring_the_toolbar_back(toolbar_app) -> None:
+    app, _, _ = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        with (
+            mock.patch.object(toolbar, "_pause", side_effect=OSError("gone")),
+            mock.patch.object(toolbar, "_resume") as resume,
+            pytest.raises(OSError, match="gone"),
+            app.suspend_bottom_toolbar(),
+        ):
+            pytest.fail("The terminal was not handed over")
+        resume.assert_not_called()
+        assert not toolbar._suspensions
+        assert not app._toolbar_suspensions
 
 
 @pytest.mark.parametrize("before_render", [True, False])
@@ -3092,6 +3578,35 @@ def test_standalone_pager_failure_lasts_for_one_command(toolbar_app, monkeypatch
     assert page_alone(app, pipe, monkeypatch, LONG_OUTPUT)
 
 
+def test_toolbar_failure_does_not_outlast_its_command_when_another_overlaps_it(plain_app, monkeypatch) -> None:
+    """Whether a command's toolbar failed is that command's own, and is forgotten once no command runs."""
+    app, _, _ = plain_app
+    failed, overlapped, ended = threading.Event(), threading.Event(), threading.Event()
+    can_start = {}
+
+    def do_fail(_) -> None:
+        app._pager_failure.in_command = True
+        can_start["command which failed"] = app._can_start_pager_display()
+        failed.set()
+        assert overlapped.wait(5)
+
+    def do_overlap(_) -> None:
+        can_start["command beside it"] = app._can_start_pager_display()
+        overlapped.set()
+        assert ended.wait(5)
+
+    monkeypatch.setattr(app, "do_fail", do_fail, raising=False)
+    monkeypatch.setattr(app, "do_overlap", do_overlap, raising=False)
+    with ThreadPoolExecutor() as executor:
+        command = executor.submit(app.onecmd_plus_hooks, "fail")
+        command.add_done_callback(lambda _: ended.set())
+        assert failed.wait(5)
+        app.onecmd_plus_hooks("overlap")
+        command.result(timeout=5)
+    assert can_start == {"command which failed": False, "command beside it": True}
+    assert app._can_start_pager_display()
+
+
 def test_builtin_pager_shows_the_toolbar_where_the_command_loop_is_not_displaying_it(toolbar_app, monkeypatch) -> None:
     """A command run outside the command loop has no toolbar, and its pager is given a display which draws one."""
     app, pipe, _ = toolbar_app
@@ -3262,6 +3777,62 @@ def test_paged_output_keeps_its_stream_when_another_command_redirects_while_it_r
         assert external.call_args.kwargs["stdout"] is output
         external.return_value.communicate.assert_called_once_with(b"paged\n")
     assert output.getvalue() == ("" if pager == "runs" else "paged\n")
+
+
+@pytest.mark.parametrize(
+    "unpaged_since",
+    ["windows more", "pager is known not to run", "pager fails to start", "pager fails to start, and no other is used"],
+)
+def test_paged_output_goes_above_a_toolbar_which_started_while_it_rendered(toolbar_app, monkeypatch, unpaged_since) -> None:
+    """The toolbar wraps the stream which ppaged() found. Text written to that one itself would be drawn over."""
+    app, _, output = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    app.pager = "more" if unpaged_since == "windows more" else "cmd2-no-such-pager-program"
+    if unpaged_since == "windows more":
+        monkeypatch.setattr(cmd2.cmd2, "sys", WindowsSys())
+    elif unpaged_since == "pager is known not to run":
+        app._unrunnable_pagers.add(app.pager)
+    if unpaged_since in ("windows more", "pager fails to start, and no other is used"):
+        app.use_builtin_pager = False
+    rendering, started = threading.Event(), threading.Event()
+    writers = []
+    write = output.write
+
+    def note_writer(text: str) -> int:
+        if "caf" in text:
+            writers.append(threading.current_thread())
+        return write(text)
+
+    monkeypatch.setattr(output, "write", note_writer)
+
+    class RenderedAsTheToolbarStarts:
+        def __rich_console__(self, console, options):
+            rendering.set()
+            assert started.wait(5)
+            yield "caf\N{LATIN SMALL LETTER E WITH ACUTE}"
+
+    with mock.patch("subprocess.Popen") as external, ThreadPoolExecutor() as executor:
+        external.return_value.returncode = 127
+        paging = executor.submit(app.ppaged, RenderedAsTheToolbarStarts())
+        assert rendering.wait(5)
+        with app._command_toolbar_context():
+            assert app._command_toolbar is not None
+            started.set()
+            paging.result(timeout=5)
+    # The toolbar's thread writes what goes above it.
+    assert [thread.name for thread in writers] == ["cmd2-toolbar"]
+    assert "caf\N{LATIN SMALL LETTER E WITH ACUTE}\n" in output.getvalue()
+
+
+def test_paged_output_goes_above_a_toolbar_only_on_the_terminal_it_is_for(toolbar_app) -> None:
+    app, _, output = toolbar_app
+    other = Terminal()
+    with app._command_toolbar_context():
+        assert app._beside_toolbar(output) is app.stdout
+        assert app._beside_toolbar(other) is other
+    assert app._beside_toolbar(output) is output
 
 
 def test_builtin_pager_is_given_no_display_in_a_dumb_terminal(plain_app, monkeypatch) -> None:

@@ -4788,7 +4788,7 @@ def test_ppaged_terminal_restoration(outsim_app, monkeypatch, has_tcsetpgrp) -> 
         os.tcsetpgrp.assert_called_once_with(0, 123)
         # SIGTTOU is blocked for this thread alone, not ignored for the whole process.
         signal_mock.pthread_sigmask.assert_any_call(signal_mock.SIG_BLOCK, {signal_mock.SIGTTOU})
-        signal_mock.signal.assert_not_called()
+        assert signal_mock.SIGTTOU not in [call.args[0] for call in signal_mock.signal.call_args_list]
 
     termios_mock.tcsetattr.assert_called_once_with(0, termios_mock.TCSANOW, dummy_settings)
 
