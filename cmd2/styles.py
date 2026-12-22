@@ -61,6 +61,8 @@ class Cmd2Style(StrEnum):
     LEXER_MACRO = "cmd2.lexer.macro"  # Lexer color for macros
     LEXER_FLAG = "cmd2.lexer.flag"  # Lexer color for flags
     LEXER_ARGUMENT = "cmd2.lexer.argument"  # Lexer color for arguments
+    PAGER_LINE_CONTINUES = "cmd2.pager.line.continues"  # Mark on a chopped line which goes on right of the built-in pager
+    PAGER_SEARCH_CURRENT = "cmd2.pager.search.current"  # The search match the built-in pager last went to
     SUCCESS = "cmd2.success"  # Success text (used by psuccess())
     TABLE_BORDER = "cmd2.table_border"  # Applied to cmd2's table borders
     WARNING = "cmd2.warning"  # Warning text (used by pwarning())
@@ -86,6 +88,10 @@ DEFAULT_CMD2_STYLES: dict[str, StyleType] = {
     Cmd2Style.LEXER_MACRO: Style(color=Color.MAGENTA),
     Cmd2Style.LEXER_FLAG: Style(color=Color.RED),
     Cmd2Style.LEXER_ARGUMENT: Style(color=Color.YELLOW),
+    Cmd2Style.PAGER_LINE_CONTINUES: Style(reverse=True),
+    # Every match is black on bright yellow, which is prompt-toolkit's default. The underline tells this one
+    # apart where colors are disabled or hard to tell apart.
+    Cmd2Style.PAGER_SEARCH_CURRENT: Style(color=Color.BLACK, bgcolor=Color.BRIGHT_CYAN, underline=True),
     Cmd2Style.SUCCESS: Style(color=Color.GREEN),
     Cmd2Style.TABLE_BORDER: Style(color=Color.BRIGHT_GREEN),
     Cmd2Style.WARNING: Style(color=Color.BRIGHT_YELLOW),

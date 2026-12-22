@@ -2,6 +2,7 @@
 
 import contextlib
 import datetime as dt
+import gc
 import io
 import itertools
 import os
@@ -10,8 +11,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 from code import InteractiveConsole
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import (
@@ -27,6 +29,7 @@ from prompt_toolkit.application import create_app_session, get_app
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import DummyCompleter
 from prompt_toolkit.input import DummyInput, create_pipe_input
+from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.shortcuts import CompleteStyle, PromptSession
 from rich.style import Style
@@ -48,9 +51,11 @@ from cmd2 import (
 )
 from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
+from cmd2.py_bridge import PyBridge
 
 from .conftest import (
     SHORTCUTS_TXT,
+    interrupt_at,
     normalize,
     odd_file_names,
     run_cmd,
@@ -1210,6 +1215,27 @@ def test_pipe_to_shell_error(redirection_app, mocker, capsys, terminal) -> None:
     assert popen.call_args.kwargs["stdin"].closed
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal job control")
+@pytest.mark.parametrize("returncode", [-signal.SIGINT, 128 + signal.SIGINT])
+def test_ctrl_c_while_a_pipe_process_starts_stops_a_script(redirection_app, mocker, capsys, returncode) -> None:
+    """The pipeline has the terminal, so Ctrl-C ends it and not cmd2. That is no failure of the pipe process."""
+    mocker.patch("subprocess.Popen", autospec=True).return_value.returncode = returncode
+    reader = mocker.patch("cmd2.utils.ProcReader").return_value
+    terminal = io.StringIO()
+    mocker.patch.object(terminal, "isatty", return_value=True)
+    mocker.patch.object(terminal, "fileno", return_value=10)
+    redirection_app.stdout = terminal
+    mocker.patch("os.tcgetpgrp", return_value=os.getpgrp())
+    mocker.patch("os.getsid", return_value=os.getpgrp())
+
+    redirection_app.runcmds_plus_hooks(["print_output | cat", "print_output"], stop_on_keyboard_interrupt=True)
+
+    # The line of the ^C is ended, and neither command runs.
+    assert terminal.getvalue() == "\n"
+    assert capsys.readouterr().err.splitlines() == ["Got a keyboard interrupt"]
+    reader.wait.assert_called_once_with()
+
+
 def test_pipe_to_shell_error_keeps_what_the_pipe_process_wrote(redirection_app, mocker) -> None:
     """A pipe process that exits before the command runs may say why, as a shell does for a command it cannot find.
 
@@ -1482,6 +1508,154 @@ def test_restore_output_restores_stdout_when_ending_the_redirection_fails(base_a
     assert base_app._redirecting is False
 
 
+class QuietApp(cmd2.Cmd):
+    """An app with a command which does nothing, for tests of what happens around a command."""
+
+    def do_quiet(self, _: cmd2.Statement) -> None:
+        """Do nothing."""
+
+
+@pytest.mark.parametrize("handler", ["cmd2", "python"])
+@pytest.mark.parametrize(
+    "flow", ["redirection", "clipboard", "pipe", "PyBridge", "PyBridge with a redirection", "text script", "Python script"]
+)
+def test_ctrl_c_after_a_command_leaves_nothing_changed(flow, handler, tmp_path, monkeypatch, capsys) -> None:
+    """What a command changes for as long as it runs is put back wherever a Ctrl-C arrives after it.
+
+    One can arrive before there is signal protection to hold it off. The output of every later command then went to the
+    file or into the capture, or each later Python script was refused as a recursive one.
+    """
+    app = QuietApp(allow_cli_args=False)
+    script = tmp_path / ("script.py" if flow == "Python script" else "script.txt")
+    script.write_text("app('quiet')" if flow == "Python script" else "quiet")
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "")
+    monkeypatch.setattr(cmd2.cmd2, "write_to_paste_buffer", lambda _: None)
+    pipes = []
+
+    if flow == "pipe":
+        set_up = app._setup_redirection
+        reader: Any = SimpleNamespace(_lend_terminal=contextlib.nullcontext, wait=lambda: None, send_sigint=lambda: None)
+
+        def set_up_pipe(statement: cmd2.Statement) -> utils.RedirectionSavedState:
+            """Redirect to a file, with what a pipe process adds to that."""
+            saved = set_up(statement)
+            pipes.append("open")
+            saved.pipe_context = contextlib.ExitStack()
+            saved.pipe_context.callback(pipes.pop)
+            app._cur_pipe_proc_reader = reader
+            return saved
+
+        monkeypatch.setattr(app, "_setup_redirection", set_up_pipe)
+
+    def run() -> None:
+        if flow.startswith("PyBridge"):
+            PyBridge(app)(f"quiet > {os.devnull}" if "redirection" in flow else "quiet")
+        elif flow.endswith("script"):
+            app.onecmd_plus_hooks(f"{'run_pyscript' if flow == 'Python script' else 'run_script'} {script}")
+        else:
+            app.onecmd_plus_hooks("quiet >" if flow == "clipboard" else f"quiet > {os.devnull}")
+
+    def state() -> dict[str, Any]:
+        return {
+            "stdout": app.stdout,
+            "stderr": sys.stderr,
+            "redirecting": app._redirecting,
+            "pipe": (app._cur_pipe_proc_reader, list(pipes)),
+            "scripts": (app._in_py, list(sys.path), list(app._script_dir)),
+            "Ctrl-C": (bool(app.sigint_protection), signal.getsignal(signal.SIGINT)),
+        }
+
+    # What follows the command within a script is the same as without one
+    after = {"text script": "runcmds_plus_hooks", "Python script": "runcode"}.get(flow, "do_quiet")
+    original = signal.signal(signal.SIGINT, app.sigint_handler if handler == "cmd2" else signal.default_int_handler)
+    try:
+        run()
+        before = state()
+        total = interrupt_at(None, run, after=after)
+        assert total > 50
+        for point in range(1, total + 1):
+            with contextlib.suppress(KeyboardInterrupt):
+                interrupt_at(point, run, after=after)
+            assert (point, state()) == (point, before)
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+@pytest.mark.parametrize("handler", ["cmd2", "python"])
+def test_ctrl_c_while_a_pipe_process_is_waited_for(handler, monkeypatch) -> None:
+    """Python's handler ends the wait for a pipe process, which can take long. cmd2's passes the Ctrl-C on to the process."""
+    app = QuietApp(allow_cli_args=False)
+    output = app.stdout
+    waits = []
+    reader = mock.Mock(_lend_terminal=contextlib.nullcontext)
+
+    def wait() -> None:
+        waits.append("began")
+        signal.raise_signal(signal.SIGINT)
+        waits.append("ended")
+
+    reader.wait = wait
+    monkeypatch.setattr(app, "do_quiet", lambda _: setattr(app, "_cur_pipe_proc_reader", reader))
+    original = signal.signal(signal.SIGINT, app.sigint_handler if handler == "cmd2" else signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt) if handler == "python" else contextlib.nullcontext():
+            app.onecmd_plus_hooks(f"quiet > {os.devnull}", raise_keyboard_interrupt=True)
+        assert waits == (["began"] if handler == "python" else ["began", "ended"])
+        assert reader.send_sigint.call_count == (handler == "cmd2")
+        assert (app.stdout, app._cur_pipe_proc_reader, app._redirecting) == (output, None, False)
+        assert not app.sigint_protection
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+def test_wait_is_interruptible_only_in_its_own_protected_work(base_app) -> None:
+    """A wait within other protected work leaves that uninterrupted, and one without any leaves the handler alone."""
+    protection = base_app._display_protection
+    happened = []
+    original = signal.signal(signal.SIGINT, lambda *_: happened.append("Ctrl-C"))
+    handler = signal.getsignal(signal.SIGINT)
+    try:
+        with protection.interruptible():
+            pass
+        assert signal.getsignal(signal.SIGINT) is handler
+
+        with protection:
+            with protection, protection.interruptible():
+                signal.raise_signal(signal.SIGINT)
+                happened.append("inner wait ends")
+            with protection.interruptible():
+                happened.append("outer wait begins")
+            happened.append("work ends")
+        assert happened == ["inner wait ends", "Ctrl-C", "outer wait begins", "work ends"]
+        assert signal.getsignal(signal.SIGINT) is handler
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+def test_pipe_process_of_another_thread_is_waited_for_under_signal_protection(monkeypatch) -> None:
+    """Ctrl-C is for the pipe process then, whichever thread waits for it."""
+    app = QuietApp(allow_cli_args=False)
+    protected = []
+    reader = SimpleNamespace(_lend_terminal=contextlib.nullcontext, wait=lambda: protected.append(bool(app.sigint_protection)))
+    monkeypatch.setattr(app, "do_quiet", lambda _: setattr(app, "_cur_pipe_proc_reader", reader))
+    with ThreadPoolExecutor() as executor:
+        executor.submit(app.onecmd_plus_hooks, f"quiet > {os.devnull}").result()
+    assert protected == [True]
+    assert not app.sigint_protection
+
+
+def test_pybridge_does_not_keep_the_output_of_finalization_hooks() -> None:
+    """What a PyBridge call returns is the output of the command, and not that of the hooks which run after it."""
+    app = RedirectionApp(allow_cli_args=False)
+
+    def hook(data: plugin.CommandFinalizationData) -> plugin.CommandFinalizationData:
+        app.poutput("from the hook")
+        return data
+
+    app.register_cmdfinalization_hook(hook)
+    assert PyBridge(app)("print_output").stdout == "poutput\n"
+
+
 def test_send_to_paste_buffer(redirection_app: RedirectionApp, capsys: pytest.CaptureFixture[str], mocker) -> None:
     # Exercise cmd2's real clipboard redirection against a private backend, not the
     # shared OS clipboard (which another test run or desktop application can alter).
@@ -1531,6 +1705,31 @@ def test_get_paste_buffer_exception(redirection_app, mocker, capsys) -> None:
     # this just checks that cmd2 is surfacing whatever error gets raised by pyperclip.paste
     assert "ValueError" in err
     assert "foo" in err
+
+
+def test_append_to_paste_buffer_keeps_any_text(redirection_app, monkeypatch, capsys, non_utf8_locale) -> None:
+    """What the clipboard holds is kept whichever encoding the locale has, as on Windows."""
+    written = []
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "漢字\n")
+    monkeypatch.setattr(cmd2.cmd2, "write_to_paste_buffer", written.append)
+
+    redirection_app.onecmd_plus_hooks("print_output >>")
+
+    assert written == ["漢字\npoutput\n"]
+    assert capsys.readouterr().err == ""
+
+
+def test_append_to_paste_buffer_which_fails_does_not_keep_stdout(redirection_app, monkeypatch, capsys) -> None:
+    """The output of later commands is not sent to a temporary file once the clipboard's text could not be written to one."""
+    output = redirection_app.stdout = io.StringIO()
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "half of a pair: \ud83d")
+
+    redirection_app.onecmd_plus_hooks("print_output >>")
+
+    assert "UnicodeEncodeError" in capsys.readouterr().err
+    assert redirection_app.stdout is output
+    redirection_app.onecmd_plus_hooks("print_output")
+    assert output.getvalue() == "poutput\n"
 
 
 def test_allow_clipboard_initializer(redirection_app) -> None:
@@ -1695,17 +1894,24 @@ def test_edit_blank(base_app, monkeypatch) -> None:
     m.assert_called_once()
 
 
+@pytest.fixture(scope="module")
+def recording_editor_program(tmp_path_factory):
+    """Return a program that records its argument. The tests share it, since macOS checks a new program as it first runs."""
+    editor = tmp_path_factory.mktemp("editor") / "fake editor"
+    editor.write_text('#!/bin/sh\nprintf \'%s\' "$1" > "$RECEIVED"\n')
+    editor.chmod(0o755)
+    return editor
+
+
 @pytest.fixture
-def recording_editor(base_app, tmp_path, monkeypatch):
+def recording_editor(base_app, recording_editor_program, tmp_path, monkeypatch):
     """Make the editor a real program that records the file name it is given, and run from an empty directory."""
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     monkeypatch.chdir(work_dir)
     received = tmp_path / "received.txt"
-    editor = tmp_path / "fake editor"
-    editor.write_text(f"#!/bin/sh\nprintf '%s' \"$1\" > '{received}'\n")
-    editor.chmod(0o755)
-    base_app.editor = str(editor)
+    monkeypatch.setenv("RECEIVED", str(received))
+    base_app.editor = str(recording_editor_program)
     return received, work_dir
 
 
@@ -1868,6 +2074,36 @@ def test_cmdfinalizations_runs(base_app, monkeypatch) -> None:
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
+def test_restore_termios_settings_is_left_to_a_running_application(base_app, monkeypatch) -> None:
+    """A command which get_bottom_toolbar() runs at the prompt finishes while the prompt reads keys in raw mode.
+
+    Restoring the settings there would leave the prompt a cooked terminal, which echoes each key and passes keys on only at
+    Enter. So the prompt, which sets the terminal back as it stops, is left to do it.
+    """
+    import termios
+
+    tcsetattr = mock.Mock()
+    monkeypatch.setattr(termios, "tcsetattr", tcsetattr)
+    base_app._initial_termios_settings = ["dummy settings"]
+    monkeypatch.setattr(base_app.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(base_app.stdin, "fileno", lambda: 0)
+    results = []
+
+    def toolbar() -> str:
+        if not results:
+            results.append(base_app.onecmd_plus_hooks("help"))
+        return "toolbar"
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        # The prompt draws its first frame, toolbar included, before it reads the Enter which ends it.
+        pipe.send_text("\r")
+        PromptSession(bottom_toolbar=toolbar).prompt()
+
+    assert results == [False]
+    tcsetattr.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
 @pytest.mark.parametrize(
     ("is_tty", "settings_set", "raised_exception", "should_call"),
     [
@@ -1917,6 +2153,32 @@ def test_restore_termios_settings(base_app, monkeypatch, is_tty, settings_set, r
         termios_mock.tcsetattr.assert_not_called()
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
+def test_restore_termios_settings_is_left_to_a_display_on_its_own_thread(base_app, monkeypatch) -> None:
+    """A command run from the toolbar's callback finishes on the display's own thread, which reads keys in raw mode.
+
+    Restoring the settings there would leave the display a cooked terminal, so the display, which sets the terminal back
+    as it stops, is left to do it.
+    """
+    from cmd2 import command_toolbar
+
+    termios_mock = mock.MagicMock()
+    termios_mock.error = OSError
+    monkeypatch.setitem(sys.modules, "termios", termios_mock)
+    base_app._initial_termios_settings = ["dummy settings"]
+    monkeypatch.setattr(base_app.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(base_app.stdin, "fileno", lambda: 0)
+
+    def run_on_display_thread() -> None:
+        command_toolbar._display_thread.active = True
+        base_app.onecmd_plus_hooks("help")
+
+    thread = threading.Thread(target=run_on_display_thread)
+    thread.start()
+    thread.join()
+    termios_mock.tcsetattr.assert_not_called()
+
+
 def test_sigint_handler(base_app) -> None:
     # No KeyboardInterrupt should be raised when using sigint_protection
     with base_app.sigint_protection:
@@ -1931,6 +2193,134 @@ def test_raise_keyboard_interrupt(base_app) -> None:
     with pytest.raises(KeyboardInterrupt) as excinfo:
         base_app._raise_keyboard_interrupt()
     assert "Got a keyboard interrupt" in str(excinfo.value)
+
+
+class FullTerminal(io.RawIOBase):
+    """A terminal which can't take more output for now. A Ctrl-C arrives while a write to it waits."""
+
+    def __init__(self, interrupts: int = 1) -> None:
+        self.shown = b""
+        self.interrupts = interrupts
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        if self.interrupts:
+            self.interrupts -= 1
+            signal.raise_signal(signal.SIGINT)
+        self.shown += bytes(data)
+        return len(data)
+
+
+class ChattyApp(cmd2.Cmd):
+    """An app whose commands write to a full terminal."""
+
+    def __init__(self, interrupts: int = 1) -> None:
+        super().__init__(allow_cli_args=False)
+        self.terminal = FullTerminal(interrupts)
+        self.stdout = io.TextIOWrapper(io.BufferedWriter(self.terminal), encoding="utf-8", newline="\n")
+
+    def do_chat(self, _: cmd2.Statement) -> None:
+        self.poutput("chat")
+
+    def do_chat_on(self, _: cmd2.Statement) -> None:
+        with contextlib.suppress(KeyboardInterrupt):
+            self.poutput("chat")
+
+    def do_interrupted(self, _: cmd2.Statement) -> None:
+        self.poutput("interrupted")
+        signal.raise_signal(signal.SIGINT)
+
+
+@pytest.fixture
+def ctrl_c_handler() -> Iterator[Callable[[cmd2.Cmd], None]]:
+    """Give Ctrl-C to an app, as cmdloop() does."""
+    original = signal.getsignal(signal.SIGINT)
+    yield lambda app: signal.signal(signal.SIGINT, app.sigint_handler)
+    signal.signal(signal.SIGINT, original)
+
+
+def test_ctrl_c_during_a_write_stops_a_script(ctrl_c_handler, capsys) -> None:
+    """Python lets a signal handler write nothing to a stream which is being written to. Ctrl-C still means Ctrl-C."""
+    app = ChattyApp()
+    ctrl_c_handler(app)
+
+    assert not app.runcmds_plus_hooks(["chat", "chat"], stop_on_keyboard_interrupt=True)
+
+    # What was being written is there once, and its line is ended after the write rather than from the handler.
+    assert app.terminal.shown == b"chat\n\n"
+    assert capsys.readouterr().err.splitlines() == ["Got a keyboard interrupt"]
+
+
+def test_ctrl_c_which_a_command_handles_still_ends_the_line(ctrl_c_handler) -> None:
+    app = ChattyApp()
+    ctrl_c_handler(app)
+
+    app.onecmd_plus_hooks("chat_on")
+    assert app.terminal.shown == b"chat\n\n"
+
+    # That is done once.
+    app.onecmd_plus_hooks("chat")
+    assert app.terminal.shown == b"chat\n\nchat\n"
+
+
+def test_second_ctrl_c_does_not_end_the_command_loop(ctrl_c_handler) -> None:
+    """The terminal is still full as the line is ended. Finalization hooks run whatever happens there."""
+    app = ChattyApp(interrupts=2)
+    ctrl_c_handler(app)
+    finalized = []
+
+    def finalize(data: plugin.CommandFinalizationData) -> plugin.CommandFinalizationData:
+        finalized.append(data.stop)
+        return data
+
+    app.register_cmdfinalization_hook(finalize)
+
+    assert not app.onecmd_plus_hooks("chat")
+    assert finalized == [False]
+
+
+@pytest.mark.parametrize("in_script", [False, True])
+def test_ctrl_c_ends_the_line_on_the_terminal_and_not_in_a_file(ctrl_c_handler, tmp_path, in_script) -> None:
+    """The terminal shows the ^C, wherever the output of the command goes."""
+    app = ChattyApp(interrupts=0)
+    ctrl_c_handler(app)
+    target = tmp_path / "output.txt"
+    command = "interrupted"
+    if in_script:
+        script = tmp_path / "script.txt"
+        script.write_text("interrupted\n")
+        command = f"run_script {su.quote(str(script))}"
+
+    app.onecmd_plus_hooks(f"{command} > {su.quote(str(target))}")
+
+    assert target.read_text() == "interrupted\n"
+    assert app.terminal.shown == b"\n"
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["broken", "closed"])
+def test_ctrl_c_is_raised_although_nothing_can_be_written(base_app, monkeypatch, closed) -> None:
+    stream = mock.MagicMock(spec=io.StringIO)
+    stream.write.side_effect = ValueError("I/O operation on closed file") if closed else OSError(5, "Input/output error")
+    monkeypatch.setattr(base_app, "stdout", stream)
+    with pytest.raises(KeyboardInterrupt):
+        base_app.sigint_handler(signal.SIGINT, None)
+
+
+@pytest.mark.parametrize("name", ["stdout", "stderr"])
+def test_output_which_cannot_be_written_is_not_written_later(base_app, monkeypatch, name) -> None:
+    """Rich keeps what it failed to write, so a console used again would fail for as long as the app runs."""
+    written = io.BytesIO()
+    stream = io.TextIOWrapper(written, encoding="ascii", newline="\n", write_through=True)
+    monkeypatch.setattr(base_app if name == "stdout" else sys, name, stream)
+
+    base_app.print_to(stream, "before")
+    with pytest.raises(UnicodeEncodeError):
+        base_app.print_to(stream, "caf\N{LATIN SMALL LETTER E WITH ACUTE}")
+    base_app.print_to(stream, "after")
+
+    assert written.getvalue() == b"before\nafter\n"
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="SIGTERM only handled on Linux/Mac")
@@ -4649,6 +5039,28 @@ def test_ppaged_no_pager(outsim_app) -> None:
     assert out == msg + end
 
 
+@pytest.mark.parametrize("pager", ["none needed", "cannot be run"])
+def test_ppaged_prints_through_an_override_of_poutput_when_nothing_pages(request, monkeypatch, pager) -> None:
+    """An application which formats or captures its output in poutput() still gets what ppaged() prints unpaged."""
+    if pager == "none needed":
+        app = request.getfixturevalue("outsim_app")
+        shown = app.stdout.getvalue
+    else:
+        app, shown = request.getfixturevalue("paging_app")
+        app.pager = "cmd2-no-such-pager-program"
+    poutput = app.poutput
+    printed = []
+
+    def capture(*objects, **kwargs) -> None:
+        printed.append(objects)
+        poutput(*objects, **kwargs)
+
+    monkeypatch.setattr(app, "poutput", capture)
+    app.ppaged("testing...")
+    assert printed == [("testing...",)]
+    assert shown() == "testing...\n"
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
 @pytest.mark.parametrize("has_tcsetpgrp", [True, False])
 def test_ppaged_terminal_restoration(outsim_app, monkeypatch, has_tcsetpgrp) -> None:
@@ -4700,7 +5112,7 @@ def test_ppaged_terminal_restoration(outsim_app, monkeypatch, has_tcsetpgrp) -> 
         os.tcsetpgrp.assert_called_once_with(0, 123)
         # SIGTTOU is blocked for this thread alone, not ignored for the whole process.
         signal_mock.pthread_sigmask.assert_any_call(signal_mock.SIG_BLOCK, {signal_mock.SIGTTOU})
-        signal_mock.signal.assert_not_called()
+        assert signal_mock.SIGTTOU not in [call.args[0] for call in signal_mock.signal.call_args_list]
 
     termios_mock.tcsetattr.assert_called_once_with(0, termios_mock.TCSANOW, dummy_settings)
 
@@ -5642,6 +6054,19 @@ def test_custom_completekey_ctrl_k():
     assert found, "Could not find binding for 'c-k' (Keys.ControlK) in session key bindings"
 
 
+def test_application_is_freed_once_nothing_refers_to_it() -> None:
+    """prompt-toolkit keeps every filter which one of its own is combined with, for as long as the process runs.
+
+    A filter of the application's refers to the application. Were it kept, the application would be too, with its
+    parsers, history and session. A process which makes many applications, as the tests do, would only grow.
+    """
+    app = cmd2.Cmd(allow_cli_args=False)
+    freed = weakref.ref(app)
+    del app
+    gc.collect()
+    assert freed() is None
+
+
 def test_completekey_empty_string() -> None:
     # Test that an empty string for completekey defaults to DEFAULT_COMPLETEKEY
 
@@ -6180,3 +6605,27 @@ def test_bracketed_paste_multiline_command(multiline_app) -> None:
         assert line1 == "orate line 1\nline 2;"
         line2 = multiline_app._read_command_line("prompt> ")
         assert line2 == "help"
+
+
+@pytest.mark.parametrize(("platform", "read_as"), [("win32", ["\U0001f680"]), ("linux", ["\ud83d", "\ude80"])])
+def test_main_prompt_joins_surrogates_on_windows(base_app, monkeypatch, platform, read_as) -> None:
+    """A Windows console sends an emoji as two halves, which the main prompt's input reads as one character."""
+
+    class ConsoleInput(DummyInput):
+        def read_keys(self) -> list[KeyPress]:
+            return [KeyPress("\ud83d", "\ud83d"), KeyPress("\ude80", "\ude80")]
+
+    for stream in (base_app.stdin, base_app.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+    monkeypatch.setattr("cmd2.cmd2.create_input", lambda stdin: ConsoleInput())
+    with create_app_session(input=ConsoleInput(), output=DummyOutput()):
+        monkeypatch.setattr(sys, "platform", platform)
+        session = base_app._create_main_session(
+            auto_suggest=False,
+            complete_in_thread=False,
+            completekey="tab",
+            enable_bottom_toolbar=False,
+            enable_rprompt=False,
+            refresh_interval=0.0,
+        )
+    assert [press.key for press in session.input.read_keys()] == read_as
