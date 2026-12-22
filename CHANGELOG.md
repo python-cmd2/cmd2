@@ -55,6 +55,17 @@
       itself, shared by every application which has not built the command's parser yet: to change
       one application's parser, change the one which `self.command_parsers.get(func)` returns.
 - Bug Fixes
+    - Ctrl-C now stops a command which is writing output faster than the terminal, or the program it
+      is piped to, can take it. Previously, cmd2 usually reported `RuntimeError: reentrant call`
+      instead, and a script went on to its next command. A script now also stops if Ctrl-C arrives
+      as a program which a command is piped to starts.
+    - After Ctrl-C stops a command whose output is redirected to a file, the next prompt now begins
+      on a new line. The line ending was written to the file.
+    - Printing text which the output's encoding cannot represent, such as the name of a file which
+      is not valid UTF-8, no longer makes everything printed after it fail with the same
+      `UnicodeEncodeError`.
+    - On free-threaded Python, running commands on several threads at once can no longer leave
+      Ctrl-C ignored for the rest of the session.
     - A persistent history file which contains invalid UTF-8 or malformed JSON values no longer
       prevents the application from starting. cmd2 now prints a warning and starts with an empty
       history.
