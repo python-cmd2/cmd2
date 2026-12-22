@@ -51,9 +51,11 @@ from cmd2 import (
 )
 from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
+from cmd2.py_bridge import PyBridge
 
 from .conftest import (
     SHORTCUTS_TXT,
+    interrupt_at,
     normalize,
     odd_file_names,
     run_cmd,
@@ -1506,6 +1508,154 @@ def test_restore_output_restores_stdout_when_ending_the_redirection_fails(base_a
     assert base_app._redirecting is False
 
 
+class QuietApp(cmd2.Cmd):
+    """An app with a command which does nothing, for tests of what happens around a command."""
+
+    def do_quiet(self, _: cmd2.Statement) -> None:
+        """Do nothing."""
+
+
+@pytest.mark.parametrize("handler", ["cmd2", "python"])
+@pytest.mark.parametrize(
+    "flow", ["redirection", "clipboard", "pipe", "PyBridge", "PyBridge with a redirection", "text script", "Python script"]
+)
+def test_ctrl_c_after_a_command_leaves_nothing_changed(flow, handler, tmp_path, monkeypatch, capsys) -> None:
+    """What a command changes for as long as it runs is put back wherever a Ctrl-C arrives after it.
+
+    One can arrive before there is signal protection to hold it off. The output of every later command then went to the
+    file or into the capture, or each later Python script was refused as a recursive one.
+    """
+    app = QuietApp(allow_cli_args=False)
+    script = tmp_path / ("script.py" if flow == "Python script" else "script.txt")
+    script.write_text("app('quiet')" if flow == "Python script" else "quiet")
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "")
+    monkeypatch.setattr(cmd2.cmd2, "write_to_paste_buffer", lambda _: None)
+    pipes = []
+
+    if flow == "pipe":
+        set_up = app._setup_redirection
+        reader: Any = SimpleNamespace(_lend_terminal=contextlib.nullcontext, wait=lambda: None, send_sigint=lambda: None)
+
+        def set_up_pipe(statement: cmd2.Statement) -> utils.RedirectionSavedState:
+            """Redirect to a file, with what a pipe process adds to that."""
+            saved = set_up(statement)
+            pipes.append("open")
+            saved.pipe_context = contextlib.ExitStack()
+            saved.pipe_context.callback(pipes.pop)
+            app._cur_pipe_proc_reader = reader
+            return saved
+
+        monkeypatch.setattr(app, "_setup_redirection", set_up_pipe)
+
+    def run() -> None:
+        if flow.startswith("PyBridge"):
+            PyBridge(app)(f"quiet > {os.devnull}" if "redirection" in flow else "quiet")
+        elif flow.endswith("script"):
+            app.onecmd_plus_hooks(f"{'run_pyscript' if flow == 'Python script' else 'run_script'} {script}")
+        else:
+            app.onecmd_plus_hooks("quiet >" if flow == "clipboard" else f"quiet > {os.devnull}")
+
+    def state() -> dict[str, Any]:
+        return {
+            "stdout": app.stdout,
+            "stderr": sys.stderr,
+            "redirecting": app._redirecting,
+            "pipe": (app._cur_pipe_proc_reader, list(pipes)),
+            "scripts": (app._in_py, list(sys.path), list(app._script_dir)),
+            "Ctrl-C": (bool(app.sigint_protection), signal.getsignal(signal.SIGINT)),
+        }
+
+    # What follows the command within a script is the same as without one
+    after = {"text script": "runcmds_plus_hooks", "Python script": "runcode"}.get(flow, "do_quiet")
+    original = signal.signal(signal.SIGINT, app.sigint_handler if handler == "cmd2" else signal.default_int_handler)
+    try:
+        run()
+        before = state()
+        total = interrupt_at(None, run, after=after)
+        assert total > 50
+        for point in range(1, total + 1):
+            with contextlib.suppress(KeyboardInterrupt):
+                interrupt_at(point, run, after=after)
+            assert (point, state()) == (point, before)
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+@pytest.mark.parametrize("handler", ["cmd2", "python"])
+def test_ctrl_c_while_a_pipe_process_is_waited_for(handler, monkeypatch) -> None:
+    """Python's handler ends the wait for a pipe process, which can take long. cmd2's passes the Ctrl-C on to the process."""
+    app = QuietApp(allow_cli_args=False)
+    output = app.stdout
+    waits = []
+    reader = mock.Mock(_lend_terminal=contextlib.nullcontext)
+
+    def wait() -> None:
+        waits.append("began")
+        signal.raise_signal(signal.SIGINT)
+        waits.append("ended")
+
+    reader.wait = wait
+    monkeypatch.setattr(app, "do_quiet", lambda _: setattr(app, "_cur_pipe_proc_reader", reader))
+    original = signal.signal(signal.SIGINT, app.sigint_handler if handler == "cmd2" else signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt) if handler == "python" else contextlib.nullcontext():
+            app.onecmd_plus_hooks(f"quiet > {os.devnull}", raise_keyboard_interrupt=True)
+        assert waits == (["began"] if handler == "python" else ["began", "ended"])
+        assert reader.send_sigint.call_count == (handler == "cmd2")
+        assert (app.stdout, app._cur_pipe_proc_reader, app._redirecting) == (output, None, False)
+        assert not app.sigint_protection
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+def test_wait_is_interruptible_only_in_its_own_protected_work(base_app) -> None:
+    """A wait within other protected work leaves that uninterrupted, and one without any leaves the handler alone."""
+    protection = base_app._display_protection
+    happened = []
+    original = signal.signal(signal.SIGINT, lambda *_: happened.append("Ctrl-C"))
+    handler = signal.getsignal(signal.SIGINT)
+    try:
+        with protection.interruptible():
+            pass
+        assert signal.getsignal(signal.SIGINT) is handler
+
+        with protection:
+            with protection, protection.interruptible():
+                signal.raise_signal(signal.SIGINT)
+                happened.append("inner wait ends")
+            with protection.interruptible():
+                happened.append("outer wait begins")
+            happened.append("work ends")
+        assert happened == ["inner wait ends", "Ctrl-C", "outer wait begins", "work ends"]
+        assert signal.getsignal(signal.SIGINT) is handler
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+def test_pipe_process_of_another_thread_is_waited_for_under_signal_protection(monkeypatch) -> None:
+    """Ctrl-C is for the pipe process then, whichever thread waits for it."""
+    app = QuietApp(allow_cli_args=False)
+    protected = []
+    reader = SimpleNamespace(_lend_terminal=contextlib.nullcontext, wait=lambda: protected.append(bool(app.sigint_protection)))
+    monkeypatch.setattr(app, "do_quiet", lambda _: setattr(app, "_cur_pipe_proc_reader", reader))
+    with ThreadPoolExecutor() as executor:
+        executor.submit(app.onecmd_plus_hooks, f"quiet > {os.devnull}").result()
+    assert protected == [True]
+    assert not app.sigint_protection
+
+
+def test_pybridge_does_not_keep_the_output_of_finalization_hooks() -> None:
+    """What a PyBridge call returns is the output of the command, and not that of the hooks which run after it."""
+    app = RedirectionApp(allow_cli_args=False)
+
+    def hook(data: plugin.CommandFinalizationData) -> plugin.CommandFinalizationData:
+        app.poutput("from the hook")
+        return data
+
+    app.register_cmdfinalization_hook(hook)
+    assert PyBridge(app)("print_output").stdout == "poutput\n"
+
+
 def test_send_to_paste_buffer(redirection_app: RedirectionApp, capsys: pytest.CaptureFixture[str], mocker) -> None:
     # Exercise cmd2's real clipboard redirection against a private backend, not the
     # shared OS clipboard (which another test run or desktop application can alter).
@@ -1555,6 +1705,31 @@ def test_get_paste_buffer_exception(redirection_app, mocker, capsys) -> None:
     # this just checks that cmd2 is surfacing whatever error gets raised by pyperclip.paste
     assert "ValueError" in err
     assert "foo" in err
+
+
+def test_append_to_paste_buffer_keeps_any_text(redirection_app, monkeypatch, capsys, non_utf8_locale) -> None:
+    """What the clipboard holds is kept whichever encoding the locale has, as on Windows."""
+    written = []
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "漢字\n")
+    monkeypatch.setattr(cmd2.cmd2, "write_to_paste_buffer", written.append)
+
+    redirection_app.onecmd_plus_hooks("print_output >>")
+
+    assert written == ["漢字\npoutput\n"]
+    assert capsys.readouterr().err == ""
+
+
+def test_append_to_paste_buffer_which_fails_does_not_keep_stdout(redirection_app, monkeypatch, capsys) -> None:
+    """The output of later commands is not sent to a temporary file once the clipboard's text could not be written to one."""
+    output = redirection_app.stdout = io.StringIO()
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "half of a pair: \ud83d")
+
+    redirection_app.onecmd_plus_hooks("print_output >>")
+
+    assert "UnicodeEncodeError" in capsys.readouterr().err
+    assert redirection_app.stdout is output
+    redirection_app.onecmd_plus_hooks("print_output")
+    assert output.getvalue() == "poutput\n"
 
 
 def test_allow_clipboard_initializer(redirection_app) -> None:

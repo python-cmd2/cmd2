@@ -365,7 +365,9 @@ class _ConsoleCache(threading.local):
 
 
 class _DisplayProtection:
-    """Keep a Ctrl-C from interrupting work on a display which has to be finished, whichever handler SIGINT has.
+    """Keep a Ctrl-C from interrupting work which has to be finished, whichever handler SIGINT has.
+
+    That is work on a display, and on the streams which a command's output goes to.
 
     Cmd.sigint_protection tells cmd2's own handler to raise nothing, and only cmdloop() installs that one. Where ppaged()
     or a command is called without it, Python's handler raises KeyboardInterrupt wherever the main thread is, which could
@@ -411,6 +413,20 @@ class _DisplayProtection:
         """Return a context manager which takes a step under protection as its block ends. Enter it twice."""
         return _Finishing(self, step)
 
+    def interruptible(self) -> "_Interruptible":
+        """Return a context manager for a part of the work which can take long, such as waiting for a process."""
+        return _Interruptible(self)
+
+    def lift(self) -> None:
+        """Let a handler which is held off act on a Ctrl-C, unless there is other protected work around this."""
+        if threading.get_ident() == self._main_thread and self._depth == 1:
+            self._other_handler.put_back()
+
+    def resume(self) -> None:
+        """Hold the handler off again."""
+        if threading.get_ident() == self._main_thread and self._depth == 1:
+            self._other_handler.hold_off()
+
 
 class _Finishing:
     """Take a step under signal protection as a block ends, wherever a Ctrl-C arrives, one time only.
@@ -433,6 +449,26 @@ class _Finishing:
             if not self._taken:
                 self._taken = True
                 self._step()
+
+
+class _Interruptible:
+    """Let a handler other than cmd2's act on a Ctrl-C within protected work, for a part of it which can take long.
+
+    cmd2's own handler needs no such thing. Under protection it raises nothing, but it does pass a Ctrl-C on to the
+    process which is waited for.
+
+    This is no generator. One which a Ctrl-C keeps from ending would end once it is freed, and hold off the handler then,
+    with nothing left to put it back.
+    """
+
+    def __init__(self, protection: _DisplayProtection) -> None:
+        self._protection = protection
+
+    def __enter__(self) -> None:
+        self._protection.lift()
+
+    def __exit__(self, *args: object) -> None:
+        self._protection.resume()
 
 
 class _PagerFailure(threading.local):
@@ -3683,54 +3719,58 @@ class Cmd:
 
             redir_saved_state: utils.RedirectionSavedState | None = None
 
-            try:
-                # Get sigint protection while we set up redirection. A handler other than cmd2's is held off as well: what
-                # restores self.stdout would be lost if it raised before that has been returned.
-                with self._display_protection:
-                    if py_bridge_call:
-                        # Start saving command's stdout at this point
-                        self.stdout.pause_storage = False  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
-
-                    redir_saved_state = self._redirect_output(statement)
-
-                timestart = dt.datetime.now(tz=dt.timezone.utc)
-
-                # precommand hooks
-                precmd_data = plugin.PrecommandData(statement)
-                for precmd_func in self._precmd_hooks:
-                    precmd_data = precmd_func(precmd_data)
-                statement = precmd_data.statement
-
-                # call precmd() for compatibility with cmd.Cmd
-                statement = self.precmd(statement)
-
-                # go run the command function
-                stop = self.onecmd(statement, add_to_history=add_to_history)
-
-                # postcommand hooks
-                postcmd_data = plugin.PostcommandData(stop, statement)
-                for postcmd_func in self._postcmd_hooks:
-                    postcmd_data = postcmd_func(postcmd_data)
-
-                # retrieve the final value of stop, ignoring any statement modification from the hooks
-                stop = postcmd_data.stop
-
-                # call postcmd() for compatibility with cmd.Cmd
-                stop = self.postcmd(stop, statement)
-
-                if self.timing:
-                    self.perror(f"Elapsed: {dt.datetime.now(tz=dt.timezone.utc) - timestart}", style=None)
-            except ConsoleBrokenPipeError as ex:
-                self._handle_console_broken_pipe(ex)
-            finally:
-                # Get sigint protection while we restore stuff
+            def restore() -> None:
+                # A command on another thread also keeps cmd2's handler from raising while its pipe process ends.
                 with self.sigint_protection:
-                    if redir_saved_state is not None:
+                    if redir_saved_state is not None and statement is not None:
                         self._restore_output(statement, redir_saved_state)
 
                     if py_bridge_call:
                         # Stop saving command's stdout before command finalization hooks run
                         self.stdout.pause_storage = True  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
+
+            # Restore stuff even if a Ctrl-C arrives before there is protection to hold it off
+            restoring = self._display_protection.finishing(restore)
+            with restoring, restoring:
+                try:
+                    # Get sigint protection while we set up redirection. A handler other than cmd2's is held off as well: what
+                    # restores self.stdout would be lost if it raised before that has been returned.
+                    with self._display_protection:
+                        if py_bridge_call:
+                            # Start saving command's stdout at this point
+                            self.stdout.pause_storage = False  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
+
+                        redir_saved_state = self._redirect_output(statement)
+
+                    timestart = dt.datetime.now(tz=dt.timezone.utc)
+
+                    # precommand hooks
+                    precmd_data = plugin.PrecommandData(statement)
+                    for precmd_func in self._precmd_hooks:
+                        precmd_data = precmd_func(precmd_data)
+                    statement = precmd_data.statement
+
+                    # call precmd() for compatibility with cmd.Cmd
+                    statement = self.precmd(statement)
+
+                    # go run the command function
+                    stop = self.onecmd(statement, add_to_history=add_to_history)
+
+                    # postcommand hooks
+                    postcmd_data = plugin.PostcommandData(stop, statement)
+                    for postcmd_func in self._postcmd_hooks:
+                        postcmd_data = postcmd_func(postcmd_data)
+
+                    # retrieve the final value of stop, ignoring any statement modification from the hooks
+                    stop = postcmd_data.stop
+
+                    # call postcmd() for compatibility with cmd.Cmd
+                    stop = self.postcmd(stop, statement)
+
+                    if self.timing:
+                        self.perror(f"Elapsed: {dt.datetime.now(tz=dt.timezone.utc) - timestart}", style=None)
+                except ConsoleBrokenPipeError as ex:
+                    self._handle_console_broken_pipe(ex)
         except (SkipPostcommandHooks, EmptyStatement):
             # Don't do anything, but do allow command finalization hooks to run
             pass
@@ -4199,14 +4239,14 @@ class Cmd:
                 # no point opening up the temporary file
                 current_paste_buffer = get_paste_buffer()
                 # create a temporary file to store output
-                new_stdout = cast(TextIO, tempfile.TemporaryFile(mode="w+"))  # noqa: SIM115
+                new_stdout = cast(TextIO, tempfile.TemporaryFile(mode="w+", encoding="utf-8"))  # noqa: SIM115
+                if statement.redirector == constants.REDIRECTION_APPEND:
+                    # This comes before self.stdout is replaced, since it can fail
+                    new_stdout.write(current_paste_buffer)
+                    new_stdout.flush()
                 redir_saved_state.redirecting = True
 
                 self._replace_stream(self, "stdout", new_stdout)
-
-                if statement.redirector == constants.REDIRECTION_APPEND:
-                    self.stdout.write(current_paste_buffer)
-                    self.stdout.flush()
 
         # These are updated regardless of whether the command redirected
         self._cur_pipe_proc_reader = cmd_pipe_proc_reader
@@ -4236,7 +4276,11 @@ class Cmd:
 
                     # A terminal pipeline has the terminal before its consumer reads EOF, which may set its terminal modes as
                     # it does, and keeps it until it exits. Handing the terminal back then can fail, as after a hangup.
-                    with pipe_proc_reader._lend_terminal() if pipe_proc_reader is not None else contextlib.nullcontext():
+                    # The pipe process can take long to read what is left and to exit.
+                    with (
+                        pipe_proc_reader._lend_terminal() if pipe_proc_reader is not None else contextlib.nullcontext(),
+                        self._display_protection.interruptible(),
+                    ):
                         try:
                             # If we redirected output to the clipboard
                             if (
@@ -6143,10 +6187,11 @@ class Cmd:
                     self.poutput("Now exiting Python shell...")
 
         finally:
-            with self.sigint_protection:
-                if saved_sys_path is not None:
-                    sys.path = saved_sys_path
-                self._in_py = False
+            # Nothing is called here, not even to begin signal protection. That is where Python acts on a Ctrl-C, and one
+            # which came first would keep these from being restored.
+            if saved_sys_path is not None:
+                sys.path = saved_sys_path
+            self._in_py = False
 
         return py_bridge.stop
 
@@ -6703,10 +6748,9 @@ class Cmd:
             self.last_result = True
             return stop
         finally:
-            with self.sigint_protection:
-                # Check if a script dir was added before an exception occurred
-                if orig_script_dir_count != len(self._script_dir):
-                    self._script_dir.pop()
+            # Remove the script dir, if it was added before an exception occurred. Nothing is called here, since that is
+            # where Python acts on a Ctrl-C, which would keep it.
+            del self._script_dir[orig_script_dir_count:]
 
     @classmethod
     def _build__relative_run_script_parser(cls) -> Cmd2ArgumentParser:

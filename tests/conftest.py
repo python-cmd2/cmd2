@@ -3,9 +3,11 @@
 import gc
 import io
 import os
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from collections.abc import (
     Callable,
     Iterable,
@@ -165,7 +167,7 @@ def running_pipe_process(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def non_utf8_locale(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make cmd2's open() and os.fdopen() default to cp1252, as they do on a non-UTF-8 Windows locale."""
+    """Make cmd2's open(), os.fdopen() and TemporaryFile() default to cp1252, as they do on a non-UTF-8 Windows locale."""
     real_open = open
     real_fdopen = os.fdopen
 
@@ -181,6 +183,10 @@ def non_utf8_locale(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cmd2.cmd2, "open", open_cp1252, raising=False)
     monkeypatch.setattr(cmd2.cmd2.os, "fdopen", fdopen_cp1252)
+    real_temporary_file = tempfile.TemporaryFile
+    monkeypatch.setattr(
+        cmd2.cmd2.tempfile, "TemporaryFile", lambda mode, encoding="cp1252": real_temporary_file(mode=mode, encoding=encoding)
+    )
 
 
 @pytest.fixture
@@ -319,6 +325,42 @@ class RecordingOutput(DummyOutput):
 
     def write_raw(self, data: str) -> None:
         self.stdout.write(data)
+
+
+def interrupt_at(point: int | None, func: Callable[[], object], *, after: str | None = None) -> int:
+    """Call func, and send a real Ctrl-C at one of the points where Python can act on one, counted from 1.
+
+    Python runs a signal handler as a Python function is entered, or once a C function has returned. A profile function is
+    called at the same points. The with statement of a lock written in C is no such point, though the profiler takes it
+    for one: no handler runs between such a lock being taken and the block which gives it up.
+
+    :param point: the point to send it at, or None to only count them
+    :param func: what to call
+    :param after: name of a function which has to return before points are counted, or None to count all of them
+    :return: how many points there were
+    """
+    points = 0
+    counting = after is None
+
+    def profile(frame, event, arg) -> None:
+        nonlocal points, counting
+        if not counting:
+            counting = event == "return" and frame.f_code.co_name == after
+            return
+        taken_by_with = event == "c_return" and arg.__name__ == "__enter__" and frame.f_code.co_name != "__enter__"
+        if event not in ("call", "c_return") or taken_by_with:
+            return
+        points += 1
+        if points == point:
+            sys.setprofile(None)
+            signal.raise_signal(signal.SIGINT)
+
+    sys.setprofile(profile)
+    try:
+        func()
+    finally:
+        sys.setprofile(None)
+    return points
 
 
 @pytest.fixture

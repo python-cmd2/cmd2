@@ -71,6 +71,13 @@
       as a program which a command is piped to starts.
     - After Ctrl-C stops a command whose output is redirected to a file, the next prompt now begins
       on a new line. The line ending was written to the file.
+    - A Ctrl-C which arrives just as a command ends can no longer leave the application changed.
+      Output could keep going to the file, clipboard or program which that command's output was
+      redirected to, or into the result of a `PyBridge` call. After `run_pyscript`, every later
+      Python script could be refused as a recursive one.
+    - Appending a command's output to the clipboard with `>>` no longer fails if the clipboard holds
+      text which the locale's encoding cannot represent, as on Windows before Python 3.15. After
+      that failure, the application printed nothing more for the rest of the session.
     - Printing text which the output's encoding cannot represent, such as the name of a file which
       is not valid UTF-8, no longer makes everything printed after it fail with the same
       `UnicodeEncodeError`.
