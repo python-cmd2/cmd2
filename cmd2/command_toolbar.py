@@ -184,6 +184,11 @@ def is_legacy_console(output: Output) -> bool:
     return hasattr(output, "get_win32_screen_buffer_info") and not hasattr(output, "vt100_output")
 
 
+def writes_above_toolbar(stream: object) -> bool:
+    """Return whether what is written to a stream goes above a displayed toolbar."""
+    return isinstance(stream, ToolbarStream) and stream.proxy is not None
+
+
 def pipe_target(stream: Any) -> Any:
     """Return the stream a pipe process can inherit, or ``None`` if its output must be captured.
 
@@ -344,27 +349,75 @@ class _ContextStdoutProxy(StdoutProxy):
         return get_cwidth(_ESCAPE_RE.sub("", line))
 
 
+class SigintHold:
+    """Hold a Ctrl-C back while the main thread does something short which an exception must not cut short.
+
+    Unlike Cmd.sigint_protection, which ignores a Ctrl-C, this acts on it as the block ends.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing held back."""
+        # Only the main thread uses these, as Python runs signal handlers there.
+        self._depth = 0
+        self._held: Callable[[], None] | None = None
+
+    def hold(self, handle: Callable[[], None]) -> bool:
+        """Keep what a signal handler has to do until the block ends.
+
+        :param handle: called at the end of the block
+        :return: False if the main thread is not in such a block, so the handler has to do it now
+        """
+        if not self._depth:
+            return False
+        self._held = handle
+        return True
+
+    def __enter__(self) -> None:
+        """Begin to hold a Ctrl-C back, if this is the main thread."""
+        if threading.current_thread() is threading.main_thread():
+            self._depth += 1
+
+    def __exit__(self, *args: object) -> None:
+        """Act on a Ctrl-C which was held back."""
+        if threading.current_thread() is threading.main_thread():
+            self._depth -= 1
+            if not self._depth and self._held is not None:
+                handle, self._held = self._held, None
+                handle()
+
+
 class ToolbarStream:
     """Keep a stable stream identity across suspensions and cmd2 redirections."""
 
-    def __init__(self, original: TextIO, lock: "threading.RLock") -> None:
+    def __init__(self, original: TextIO, lock: "threading.RLock", sigint_hold: SigintHold) -> None:
         """Wrap a terminal stream while preserving its ordinary file attributes."""
         self.original = original
         self.proxy: StdoutProxy | None = None
         # Shared with the toolbar so a write from another thread cannot land on a proxy
         # that is being closed. Such a write is accepted by the dead proxy and discarded.
         self._lock = lock
+        # The proxy puts text in a queue.Queue. An exception raised within its put() can leave the lock of the queue
+        # held, and a signal handler which writes while put() has it waits for it. No more could be written after either.
+        # A write to the terminal itself can wait for the terminal, so a Ctrl-C must be able to end that.
+        self._sigint_hold = sigint_hold
         self.buffer = _ToolbarBuffer(self)
 
     def write(self, data: str) -> int:
         """Write above the toolbar, or directly while the toolbar is suspended."""
         with self._lock:
-            return (self.proxy or self.original).write(data)
+            if self.proxy is None:
+                return self.original.write(data)
+            with self._sigint_hold:
+                return self.proxy.write(data)
 
     def flush(self) -> None:
         """Flush the currently active output stream."""
         with self._lock:
-            (self.proxy or self.original).flush()
+            if self.proxy is None:
+                self.original.flush()
+            else:
+                with self._sigint_hold:
+                    self.proxy.flush()
 
     def __getattr__(self, name: str) -> Any:
         """Delegate file attributes to the original terminal stream."""
@@ -436,6 +489,7 @@ class CommandToolbar:
         self._context = contextvars.copy_context()
         self._thread: threading.Thread | None = None
         self._streams: list[ToolbarStream] = []
+        self.sigint_hold = SigintHold()
         self._proxy: StdoutProxy | None = None
         self._lock = threading.RLock()
         self._pausing = False
@@ -549,7 +603,7 @@ class CommandToolbar:
             for obj, name in ((self.cmd, "stdout"), (sys, "stdout"), (sys, "stderr")):
                 stream = getattr(obj, name)
                 if stream.isatty():
-                    wrapper = ToolbarStream(stream, self._lock)
+                    wrapper = ToolbarStream(stream, self._lock, self.sigint_hold)
                     self._streams.append(wrapper)
                     setattr(obj, name, cast(TextIO, wrapper))
                     stack.callback(self._restore_stream, obj, name, wrapper)

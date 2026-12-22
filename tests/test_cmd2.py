@@ -13,7 +13,7 @@ import tempfile
 import threading
 import weakref
 from code import InteractiveConsole
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import (
@@ -1213,6 +1213,27 @@ def test_pipe_to_shell_error(redirection_app, mocker, capsys, terminal) -> None:
     assert popen.call_args.kwargs["stdin"].closed
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal job control")
+@pytest.mark.parametrize("returncode", [-signal.SIGINT, 128 + signal.SIGINT])
+def test_ctrl_c_while_a_pipe_process_starts_stops_a_script(redirection_app, mocker, capsys, returncode) -> None:
+    """The pipeline has the terminal, so Ctrl-C ends it and not cmd2. That is no failure of the pipe process."""
+    mocker.patch("subprocess.Popen", autospec=True).return_value.returncode = returncode
+    reader = mocker.patch("cmd2.utils.ProcReader").return_value
+    terminal = io.StringIO()
+    mocker.patch.object(terminal, "isatty", return_value=True)
+    mocker.patch.object(terminal, "fileno", return_value=10)
+    redirection_app.stdout = terminal
+    mocker.patch("os.tcgetpgrp", return_value=os.getpgrp())
+    mocker.patch("os.getsid", return_value=os.getpgrp())
+
+    redirection_app.runcmds_plus_hooks(["print_output | cat", "print_output"], stop_on_keyboard_interrupt=True)
+
+    # The line of the ^C is ended, and neither command runs.
+    assert terminal.getvalue() == "\n"
+    assert capsys.readouterr().err.splitlines() == ["Got a keyboard interrupt"]
+    reader.wait.assert_called_once_with()
+
+
 def test_pipe_to_shell_error_keeps_what_the_pipe_process_wrote(redirection_app, mocker) -> None:
     """A pipe process that exits before the command runs may say why, as a shell does for a command it cannot find.
 
@@ -1997,6 +2018,134 @@ def test_raise_keyboard_interrupt(base_app) -> None:
     with pytest.raises(KeyboardInterrupt) as excinfo:
         base_app._raise_keyboard_interrupt()
     assert "Got a keyboard interrupt" in str(excinfo.value)
+
+
+class FullTerminal(io.RawIOBase):
+    """A terminal which can't take more output for now. A Ctrl-C arrives while a write to it waits."""
+
+    def __init__(self, interrupts: int = 1) -> None:
+        self.shown = b""
+        self.interrupts = interrupts
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        if self.interrupts:
+            self.interrupts -= 1
+            signal.raise_signal(signal.SIGINT)
+        self.shown += bytes(data)
+        return len(data)
+
+
+class ChattyApp(cmd2.Cmd):
+    """An app whose commands write to a full terminal."""
+
+    def __init__(self, interrupts: int = 1) -> None:
+        super().__init__(allow_cli_args=False)
+        self.terminal = FullTerminal(interrupts)
+        self.stdout = io.TextIOWrapper(io.BufferedWriter(self.terminal), encoding="utf-8", newline="\n")
+
+    def do_chat(self, _: cmd2.Statement) -> None:
+        self.poutput("chat")
+
+    def do_chat_on(self, _: cmd2.Statement) -> None:
+        with contextlib.suppress(KeyboardInterrupt):
+            self.poutput("chat")
+
+    def do_interrupted(self, _: cmd2.Statement) -> None:
+        self.poutput("interrupted")
+        signal.raise_signal(signal.SIGINT)
+
+
+@pytest.fixture
+def ctrl_c_handler() -> Iterator[Callable[[cmd2.Cmd], None]]:
+    """Give Ctrl-C to an app, as cmdloop() does."""
+    original = signal.getsignal(signal.SIGINT)
+    yield lambda app: signal.signal(signal.SIGINT, app.sigint_handler)
+    signal.signal(signal.SIGINT, original)
+
+
+def test_ctrl_c_during_a_write_stops_a_script(ctrl_c_handler, capsys) -> None:
+    """Python lets a signal handler write nothing to a stream which is being written to. Ctrl-C still means Ctrl-C."""
+    app = ChattyApp()
+    ctrl_c_handler(app)
+
+    assert not app.runcmds_plus_hooks(["chat", "chat"], stop_on_keyboard_interrupt=True)
+
+    # What was being written is there once, and its line is ended after the write rather than from the handler.
+    assert app.terminal.shown == b"chat\n\n"
+    assert capsys.readouterr().err.splitlines() == ["Got a keyboard interrupt"]
+
+
+def test_ctrl_c_which_a_command_handles_still_ends_the_line(ctrl_c_handler) -> None:
+    app = ChattyApp()
+    ctrl_c_handler(app)
+
+    app.onecmd_plus_hooks("chat_on")
+    assert app.terminal.shown == b"chat\n\n"
+
+    # That is done once.
+    app.onecmd_plus_hooks("chat")
+    assert app.terminal.shown == b"chat\n\nchat\n"
+
+
+def test_second_ctrl_c_does_not_end_the_command_loop(ctrl_c_handler) -> None:
+    """The terminal is still full as the line is ended. Finalization hooks run whatever happens there."""
+    app = ChattyApp(interrupts=2)
+    ctrl_c_handler(app)
+    finalized = []
+
+    def finalize(data: plugin.CommandFinalizationData) -> plugin.CommandFinalizationData:
+        finalized.append(data.stop)
+        return data
+
+    app.register_cmdfinalization_hook(finalize)
+
+    assert not app.onecmd_plus_hooks("chat")
+    assert finalized == [False]
+
+
+@pytest.mark.parametrize("in_script", [False, True])
+def test_ctrl_c_ends_the_line_on_the_terminal_and_not_in_a_file(ctrl_c_handler, tmp_path, in_script) -> None:
+    """The terminal shows the ^C, wherever the output of the command goes."""
+    app = ChattyApp(interrupts=0)
+    ctrl_c_handler(app)
+    target = tmp_path / "output.txt"
+    command = "interrupted"
+    if in_script:
+        script = tmp_path / "script.txt"
+        script.write_text("interrupted\n")
+        command = f"run_script {su.quote(str(script))}"
+
+    app.onecmd_plus_hooks(f"{command} > {su.quote(str(target))}")
+
+    assert target.read_text() == "interrupted\n"
+    assert app.terminal.shown == b"\n"
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["broken", "closed"])
+def test_ctrl_c_is_raised_although_nothing_can_be_written(base_app, monkeypatch, closed) -> None:
+    stream = mock.MagicMock(spec=io.StringIO)
+    stream.write.side_effect = ValueError("I/O operation on closed file") if closed else OSError(5, "Input/output error")
+    monkeypatch.setattr(base_app, "stdout", stream)
+    with pytest.raises(KeyboardInterrupt):
+        base_app.sigint_handler(signal.SIGINT, None)
+
+
+@pytest.mark.parametrize("name", ["stdout", "stderr"])
+def test_output_which_cannot_be_written_is_not_written_later(base_app, monkeypatch, name) -> None:
+    """Rich keeps what it failed to write, so a console used again would fail for as long as the app runs."""
+    written = io.BytesIO()
+    stream = io.TextIOWrapper(written, encoding="ascii", newline="\n", write_through=True)
+    monkeypatch.setattr(base_app if name == "stdout" else sys, name, stream)
+
+    base_app.print_to(stream, "before")
+    with pytest.raises(UnicodeEncodeError):
+        base_app.print_to(stream, "caf\N{LATIN SMALL LETTER E WITH ACUTE}")
+    base_app.print_to(stream, "after")
+
+    assert written.getvalue() == b"before\nafter\n"
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="SIGTERM only handled on Linux/Mac")

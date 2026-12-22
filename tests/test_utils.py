@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import (
     mock,
@@ -1828,6 +1829,71 @@ def test_context_flag_bool(context_flag) -> None:
 def test_context_flag_exit_err(context_flag) -> None:
     with pytest.raises(ValueError, match="count has gone below 0"):
         context_flag.__exit__()
+
+
+def test_context_flag_nests(context_flag) -> None:
+    with context_flag:
+        with context_flag:
+            pass
+        assert context_flag
+    assert not context_flag
+
+
+def test_context_flag_stays_set_as_an_inner_block_ends(context_flag) -> None:
+    """A Ctrl-C can arrive at any line."""
+    seen = []
+
+    def trace(frame, _event, _arg):
+        if frame.f_code.co_name == "__exit__":
+            seen.append(bool(context_flag))
+            return trace
+        return None
+
+    original = sys.gettrace()
+    with context_flag:
+        context_flag.__enter__()
+        sys.settrace(trace)
+        try:
+            context_flag.__exit__()
+        finally:
+            sys.settrace(original)
+    assert len(seen) > 2
+    assert all(seen)
+
+
+def test_context_flag_is_set_while_any_thread_has_it_set(context_flag) -> None:
+    held, done = threading.Event(), threading.Event()
+
+    def protect() -> None:
+        with context_flag:
+            held.set()
+            done.wait(5)
+
+    thread = threading.Thread(target=protect)
+    thread.start()
+    assert held.wait(5)
+    with context_flag:
+        pass
+    assert context_flag
+    done.set()
+    thread.join()
+    assert not context_flag
+
+
+def test_context_flag_counts_every_thread(context_flag) -> None:
+    """A count which threads share can lose a change on free-threaded Python. Ctrl-C was then ignored or let in for good."""
+    start = threading.Barrier(4)
+
+    def protect() -> None:
+        start.wait(5)
+        for _ in range(2000):
+            with context_flag:
+                assert context_flag
+
+    with ThreadPoolExecutor(4) as pool:
+        for future in [pool.submit(protect) for _ in range(4)]:
+            future.result()
+    assert not context_flag
 
 
 def test_to_bool_str_true() -> None:

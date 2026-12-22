@@ -359,6 +359,10 @@ class _ConsoleCache(threading.local):
     stdout: Cmd2BaseConsole | None = None
     stderr: Cmd2BaseConsole | None = None
 
+    def clear(self) -> None:
+        """Forget this thread's consoles."""
+        self.stdout = self.stderr = None
+
 
 class _DisplayProtection:
     """Keep a Ctrl-C from interrupting work on a display which has to be finished, whichever handler SIGINT has.
@@ -701,8 +705,12 @@ class Cmd:
         # Otherwise it will be None. It's used to know when a pipe process can be killed and/or waited upon.
         self._cur_pipe_proc_reader: utils.ProcReader | None = None
 
-        # Used to keep track of whether we are redirecting or piping output
+        # Used to keep track of whether we are redirecting or piping output. This includes the output of a command which
+        # one whose output is redirected runs, as a script does.
         self._redirecting = False
+
+        # Whether a Ctrl-C has left the prompt to be put on a line by itself once the command has ended
+        self._line_interrupted = False
 
         # Set text which prints right before all of the help tables are listed.
         self.doc_leader = ""
@@ -1821,20 +1829,26 @@ class Cmd:
         See the Rich documentation for more details on emoji codes, markup tags, and highlighting.
         """
         try:
-            self._get_core_print_console(
-                file=file,
-                emoji=emoji,
-                markup=markup,
-                highlight=highlight,
-            ).print(
-                *objects,
-                sep=sep,
-                end=end,
-                style=style,
-                justify=justify,
-                soft_wrap=soft_wrap,
-                **(rich_print_kwargs if rich_print_kwargs is not None else {}),
-            )
+            try:
+                self._get_core_print_console(
+                    file=file,
+                    emoji=emoji,
+                    markup=markup,
+                    highlight=highlight,
+                ).print(
+                    *objects,
+                    sep=sep,
+                    end=end,
+                    style=style,
+                    justify=justify,
+                    soft_wrap=soft_wrap,
+                    **(rich_print_kwargs if rich_print_kwargs is not None else {}),
+                )
+            except BaseException:
+                # A Rich console keeps what it could not write, or had not finished writing when a Ctrl-C arrived, and
+                # writes it again before whatever is printed next.
+                self._console_cache.clear()
+                raise
         except BrokenPipeError:
             # This occurs if a command's output is being piped to another
             # process which closes the pipe before the command is finished
@@ -2535,8 +2549,7 @@ class Cmd:
             # A prompt may have taken the terminal while Rich rendered the output. Reserve it before
             # starting the UI thread, without holding the condition while waiting for a render.
             with self._pager_condition:
-                # Another command may have redirected self.stdout meanwhile. One run by a command whose output is
-                # redirected leaves _redirecting false while self.stdout is still that command's file.
+                # Another command may have redirected its output meanwhile, or the application replaced self.stdout.
                 if not self._can_start_pager_display() or self.stdout is not display.stream:
                     return False
                 self._pager_display = display
@@ -3443,16 +3456,22 @@ class Cmd:
 
     def sigint_handler(
         self,
-        signum: int,  # noqa: ARG002
-        frame: FrameType | None,  # noqa: ARG002
+        signum: int,
+        frame: FrameType | None,
     ) -> None:
         """Signal handler for SIGINTs which typically come from Ctrl-C events.
 
-        If you need custom SIGINT behavior, then override this method.
+        If you need custom SIGINT behavior, then override this method. It interrupts whatever the main thread is
+        doing, which may be a write. Python raises a RuntimeError if a signal handler then writes to the same stream.
 
         :param signum: signal number
         :param frame: the current stack frame or None
         """
+        # Let a write above the toolbar finish first
+        toolbar = self._command_toolbar
+        if toolbar is not None and toolbar.sigint_hold.hold(lambda: Cmd.sigint_handler(self, signum, frame)):
+            return
+
         if self._cur_pipe_proc_reader is not None:
             # Pass the SIGINT to the current pipe process
             self._cur_pipe_proc_reader.send_sigint()
@@ -3484,9 +3503,33 @@ class Cmd:
         sys.exit(128 + signum)
 
     def _raise_keyboard_interrupt(self) -> None:
-        """Raise a KeyboardInterrupt."""
-        self.poutput()  # Ensure new prompt is on a line by itself
+        """Raise a KeyboardInterrupt, and ensure the new prompt is on a line by itself."""
+        # The terminal shows the ^C, so a redirected command's line is ended once its output goes to the terminal again.
+        self._line_interrupted = self._redirecting
+        if not self._redirecting:
+            # The console may be in the middle of printing something. A new one does not print that as well.
+            self._console_cache.clear()
+            try:
+                self.poutput()
+            except (OSError, RuntimeError, ValueError):
+                # The signal arrived during a write to the same stream, as it mostly does while the terminal can't keep
+                # up. Python lets nothing else write to it until that write has ended.
+                self._line_interrupted = True
         raise KeyboardInterrupt("Got a keyboard interrupt")
+
+    def _end_interrupted_line(self) -> None:
+        """Put the new prompt on a line by itself, if a Ctrl-C could not do that when it arrived."""
+        if not self._line_interrupted or self._redirecting:
+            return
+        self._line_interrupted = False
+
+        # While the toolbar is displayed, the terminal shows no ^C, and the toolbar ends an unfinished line as it stops.
+        if command_toolbar.writes_above_toolbar(self.stdout):
+            return
+
+        # The command has ended, so there is nothing left for another Ctrl-C to interrupt
+        with contextlib.suppress(KeyboardInterrupt):
+            self.poutput()
 
     def pre_prompt(self) -> None:
         """Ran just before the prompt is displayed (and after the event loop has started).
@@ -3649,6 +3692,7 @@ class Cmd:
         finally:
             try:
                 try:
+                    self._end_interrupted_line()
                     stop = self._run_cmdfinalization_hooks(stop, statement)
                 except ConsoleBrokenPipeError as ex:
                     self._handle_console_broken_pipe(ex)
@@ -4030,6 +4074,12 @@ class Cmd:
                 # Check if the pipe process already exited. Pass on what it wrote to a pipe, such as why it failed.
                 if proc.returncode is not None:
                     cmd_pipe_proc_reader.wait()
+                    if terminal_fd is not None:
+                        import signal
+
+                        # A Ctrl-C ends the pipeline and not cmd2, as the pipeline has the terminal
+                        if proc.returncode in (-signal.SIGINT, 128 + signal.SIGINT):
+                            self._raise_keyboard_interrupt()
                     raise RedirectionError(f"Pipe process exited with code {proc.returncode} before command could run")
                 redir_saved_state.redirecting = True
 
@@ -4101,7 +4151,7 @@ class Cmd:
 
         # These are updated regardless of whether the command redirected
         self._cur_pipe_proc_reader = cmd_pipe_proc_reader
-        self._redirecting = redir_saved_state.redirecting
+        self._redirecting = redir_saved_state.redirecting or redir_saved_state.saved_redirecting
 
         return redir_saved_state
 
