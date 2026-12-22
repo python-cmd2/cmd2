@@ -45,9 +45,10 @@ RECORDS_SHOWN = 5  # by mcp_status()
 INSTRUCTIONS = (
     "This server gives the help of an interactive command-line application which a person is using. It cannot run the "
     "application's commands. To help the person, answer with a command line for them to type. Call help with no command "
-    "first, to see the commands, and with a command's name before giving its arguments. An answer reflects the last time "
-    "the commands could be described. If one begins by saying that the description is out of date, tell the person that "
-    "the available commands may have changed."
+    "first, to see the commands, and with a command's name before giving its arguments. Do not make up a command or a value "
+    "which the help does not show: if neither one command nor several together can do what the person asks, say so. An "
+    "answer reflects the last time the commands could be described. If one begins by saying that the description is out of "
+    "date, tell the person that the available commands may have changed."
 )
 
 
