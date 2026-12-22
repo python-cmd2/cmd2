@@ -42,7 +42,7 @@ from cmd2 import string_utils as su
 from cmd2.py_bridge import PyBridge
 from cmd2.utils import StdSim
 
-from .conftest import RecordingOutput, Terminal
+from .conftest import RecordingOutput, Terminal, interrupt_at
 from .test_cmd2 import RendersOnce
 from .test_pager import send_keys, wait_for_pager, wait_while_running
 
@@ -677,35 +677,6 @@ def test_command_toolbar_keeps_no_state_wherever_a_ctrl_c_arrives(toolbar_app, a
         # The next command has its toolbar.
         with app._command_toolbar_context():
             assert app._command_toolbar is not None
-
-
-def interrupt_at(point: int | None, func: Callable[[], object]) -> int:
-    """Call func, and send a real Ctrl-C at one of the points where Python can act on one, counted from 1.
-
-    Python runs a signal handler as a Python function is entered, or once a C function has returned. A profile function is
-    called at the same points. The with statement of a lock written in C is no such point, though the profiler takes it
-    for one: no handler runs between such a lock being taken and the block which gives it up.
-
-    :return: how many points there were
-    """
-    points = 0
-
-    def profile(frame, event, arg) -> None:
-        nonlocal points
-        taken_by_with = event == "c_return" and arg.__name__ == "__enter__" and frame.f_code.co_name != "__enter__"
-        if event not in ("call", "c_return") or taken_by_with:
-            return
-        points += 1
-        if points == point:
-            sys.setprofile(None)
-            signal.raise_signal(signal.SIGINT)
-
-    sys.setprofile(profile)
-    try:
-        func()
-    finally:
-        sys.setprofile(None)
-    return points
 
 
 @pytest.mark.parametrize("handler", ["cmd2", "python"])

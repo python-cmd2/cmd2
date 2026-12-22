@@ -124,7 +124,15 @@ class PyBridge:
         self._cmd_app.last_result = None
 
         stop = False
-        try:
+
+        def give_back_streams() -> None:
+            self._cmd_app._replace_stream(self._cmd_app, "stdout", copy_cmd_stdout.inner_stream)
+            self._cmd_app._replace_stream(sys, "stderr", copy_stderr.inner_stream)
+            self.stop = stop or self.stop
+
+        # The streams are given back even if a Ctrl-C arrives before there is protection to hold it off
+        finish = self._cmd_app._display_protection.finishing(give_back_streams)
+        with finish, finish:
             self._cmd_app._replace_stream(self._cmd_app, "stdout", copy_cmd_stdout)
 
             with redirect_stderr(cast(IO[str], copy_stderr)):
@@ -133,11 +141,6 @@ class PyBridge:
                     add_to_history=self._add_to_history,
                     py_bridge_call=True,
                 )
-        finally:
-            with self._cmd_app.sigint_protection:
-                self._cmd_app._replace_stream(self._cmd_app, "stdout", copy_cmd_stdout.inner_stream)
-                self._cmd_app._replace_stream(sys, "stderr", copy_stderr.inner_stream)
-                self.stop = stop or self.stop
 
         # Save the result
         return CommandResult(
