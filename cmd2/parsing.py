@@ -697,56 +697,24 @@ class StatementParser:
         unquoted strings. Each run of punctuation characters is treated as a
         single token.
 
+        A token which begins with a quote is a quoted string, and so is a
+        section of a token between a quote and the next quote of the same
+        kind, as in ``--sep=";"``.
+
         :param tokens: the tokens as parsed by shlex
         :return: a new list of tokens, further split using punctuation
         """
-        # Using a set for faster lookups
-        punctuation = {*self.terminators, *constants.REDIRECTION_CHARS}
+        punctuation = "".join(re.escape(char) for char in (*self.terminators, *constants.REDIRECTION_CHARS) if len(char) == 1)
 
-        punctuated_tokens = []
+        # A run of one punctuation character, or text in which quoted sections can contain any character. A quote without
+        # its closing quote in the same token, as where shlex has ended the token at whitespace, is an ordinary character.
+        pattern = re.compile(rf"""([{punctuation}])\1*|(?:"[^"]*"|'[^']*'|[^{punctuation}])+""")
 
-        for cur_initial_token in tokens:
-            # Save tokens up to 1 character in length or quoted tokens. No need to parse these.
-            if len(cur_initial_token) <= 1 or cur_initial_token[0] in constants.QUOTES:
-                punctuated_tokens.append(cur_initial_token)
-                continue
-
-            # Iterate over each character in this token
-            cur_index = 0
-            cur_char = cur_initial_token[cur_index]
-
-            # Keep track of the token we are building
-            new_token = ""
-
-            while True:
-                if cur_char not in punctuation:
-                    # Keep appending to new_token until we hit a punctuation char
-                    while cur_char not in punctuation:
-                        new_token += cur_char
-                        cur_index += 1
-                        if cur_index < len(cur_initial_token):
-                            cur_char = cur_initial_token[cur_index]
-                        else:
-                            break
-
-                else:
-                    cur_punc = cur_char
-
-                    # Keep appending to new_token until we hit something other than cur_punc
-                    while cur_char == cur_punc:
-                        new_token += cur_char
-                        cur_index += 1
-                        if cur_index < len(cur_initial_token):
-                            cur_char = cur_initial_token[cur_index]
-                        else:
-                            break
-
-                # Save the new token
-                punctuated_tokens.append(new_token)
-                new_token = ""
-
-                # Check if we've viewed all characters
-                if cur_index >= len(cur_initial_token):
-                    break
+        punctuated_tokens: list[str] = []
+        for token in tokens:
+            if len(token) <= 1 or token[0] in constants.QUOTES:
+                punctuated_tokens.append(token)
+            else:
+                punctuated_tokens.extend(match.group() for match in pattern.finditer(token))
 
         return punctuated_tokens

@@ -1,60 +1,143 @@
-## 4.5.0 (TBD)
+## 4.6.0 (TBD)
 
-- Bug Fixes
-    - `cmdloop()` now restores the signal handlers it replaced when it ends with an exception,
-      whether a preloop hook, the command loop or a postloop hook raised it. They were left
-      installed, so they outlived the application in a program which calls `cmdloop()` and then
-      carries on.
-    - `read_input()` choices supplied as an iterator now complete. argparse used up the iterator
-      while `read_input()` built its parser, so no choice was ever offered.
-    - `Settable` choices supplied as an iterator now remain available for repeated assignments,
-      invalid-choice messages, and tab completion.
-    - `quote_specific_tokens()` and `unquote_specific_tokens()` now process every matching token
-      when their selection is a generator or another one-shot iterator.
-    - Invalid UTF-8 and malformed JSON values in persistent history files now produce a warning and
-      start with empty history instead of preventing application startup.
-    - Rich theme styles now display `white` and `bright_white` correctly in prompt-toolkit.
-      Previously, `white` appeared bright white, and using `bright_white` raised a `ValueError` when
-      cmd2 applied the theme. The fix covers both foreground and background colors.
-    - Tab completion now works when a `choices_provider` or `completer` is a module-level lambda.
-      `get_defining_class()` also handles functions whose module cannot be found and unbound methods
-      of nested classes without raising `AttributeError`.
-    - `history /` and `History.regex_search("/")` now return only history entries containing a
-      forward slash. Previously, a lone slash was treated as an empty regex and matched every entry.
-    - Macros now expand `{1}` correctly when it is followed by an escaped `{{1}}`. For example,
-      after `macro create fake {1} "{{1}}"`, running `fake help` calls `help` with the literal
-      argument `{1}`. Placeholder text in a supplied argument is also preserved.
-    - `Cmd.select()` now returns `None` when the selected entry's value is `None` in a terminal
-      menu. Previously, the menu was displayed again each time that entry was selected. The numbered
-      menu shown when there is no terminal already returned it.
 - Enhancements
-    - `enable_bottom_toolbar=True` now keeps the toolbar visible and refreshing during command
-      execution. Command output appears above it. A line of output left unfinished when a command
-      ends is ended there, so the next prompt starts on a new line while the toolbar is enabled.
-    - `Cmd.read_input()` and `Cmd.read_secret()` now keep the bottom toolbar visible while they wait
-      for input, refreshing at the same `refresh_interval` as the main prompt, instead of the
-      toolbar disappearing for the duration of the nested prompt. `Cmd.select()` is unchanged, since
-      prompt-toolkit's `choice()` offers no way to configure a refresh interval
-    - On Windows, cmd2 now asks the console to process escape sequences, and no longer treats one
-      which does as a legacy console. The Windows console host (`conhost.exe`) processes them only
-      when asked, so its output was styled the way a legacy console's is. Output there now uses the
-      full width of the window, shows bold text, and keeps its styles in an external pager and while
-      the bottom toolbar is displayed during a command. A console which cannot process escape
-      sequences is still treated as a legacy one. What a command prints there while the toolbar is
-      displayed is not styled.
-    - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
-      It was the private `_get_command_category()`.
-    - Added `Cmd.get_argparse_command_spec()`, which returns what `@with_argparser` or
-      `@with_annotated` recorded for a command: the source of its parser, and whether argparse is
-      given its arguments with their quotes. `ArgparseCommandSpec` is now frozen, so its fields
-      cannot be reassigned. A parser given to `@with_argparser` is the spec's `parser_source`
-      itself, shared by every application which has not built the command's parser yet: to change
-      one application's parser, change the one which `self.command_parsers.get(func)` returns.
     - Added an optional [MCP server](docs/features/mcp_server.md) to `Cmd`. Install `cmd2[mcp]` and
       set `mcp_port` to let local clients read the running application's help: its commands,
       arguments, shortcuts, aliases, and macros. The server offers one tool, `help`, which answers
       in plain text. It is read-only and disabled by default. The
       [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
+
+## 4.5.0 (2026-12-22)
+
+- Enhancements
+    - **Persistent bottom toolbar.** With `enable_bottom_toolbar=True`, the toolbar now stays
+      visible and keeps refreshing while a command runs, instead of disappearing until the next
+      prompt. Command output appears above it. See the
+      [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details. If your
+      application already enables the toolbar, check the first two points below when you upgrade.
+        - A command which uses the terminal itself should now do so inside the new
+          `Cmd.suspend_bottom_toolbar()` context manager, which hides the toolbar in the meantime.
+          This applies to calls to `input()`, subprocesses which use the terminal, and other
+          terminal UIs.
+        - `get_bottom_toolbar()` is now also called from a background thread while a command runs.
+          Keep it fast, and use a lock when it reads state which a command or another thread
+          modifies. Do not run commands from it, such as through `PyBridge`.
+        - cmd2 hides the toolbar by itself while an external pager, an editor, a shell command, a
+          Python script or an embedded Python shell runs, and while a command's output is piped to
+          another program.
+        - `Cmd.read_input()` and `Cmd.read_secret()` now keep the toolbar visible while they wait
+          for input, and refresh it at the application's `refresh_interval`. `Cmd.select()` still
+          hides it.
+        - The next prompt starts on a new line even if a command's output does not end with one.
+    - **Built-in pager.** `Cmd.ppaged()` can now show long output in a pager built into cmd2,
+      instead of handing the terminal to an external program. This is now the default on Windows,
+      and on every platform if the application enables the bottom toolbar, which stays visible and
+      refreshing below the paged output. See the
+      [Built-in pager](docs/features/os.md#built-in-pager) documentation for its keys and known
+      limits.
+        - **If your application sets its own `self.pager` or `self.pager_chop`**, also set
+          `self.use_builtin_pager = False`. Otherwise, your pager is no longer used on Windows or
+          with the toolbar enabled.
+        - On macOS and Linux without the toolbar, the external pager remains the default. Set
+          `self.use_builtin_pager = True` to use the built-in one there too.
+        - It scrolls and searches with the keys of `less`, such as `Space`/`b`, `j`/`k`, `g`/`G`,
+          `/`, `?`, `n`/`N`, and `q` to close. It searches for plain text, not regular expressions.
+        - `chop=True` now works on every platform. It truncates long lines, marks them with `>` as
+          `less` does, and lets you scroll them sideways. The default external pager on Windows,
+          `more`, always wraps them.
+        - Output which fits on the screen is printed directly. The pager takes over the whole screen
+          for longer output, and leaves none of it in the terminal once it is closed, unlike
+          `less -RXF`, the default external pager on macOS and Linux.
+        - The external pager is still used while a prompt is waiting for input, inside
+          `suspend_bottom_toolbar()`, in a terminal which cannot move the cursor (`TERM=dumb`), and
+          when the built-in pager or the toolbar fails.
+        - A theme can change two new styles: `Cmd2Style.PAGER_SEARCH_CURRENT`, for the current
+          search match, and `Cmd2Style.PAGER_LINE_CONTINUES`, for the `>` on a truncated line.
+    - **Better output in the classic Windows console** (`conhost.exe`). Output now uses the full
+      width of the window, shows bold text, and keeps its styles in an external pager and while the
+      bottom toolbar is displayed during a command. This console processes escape sequences only
+      when asked to, so cmd2 mistook it for a legacy console. A real legacy console, which cannot
+      process them, still shows no styles in either of those two cases.
+    - Added `Cmd.get_command_category()`, which returns the help category a command is listed under.
+      It replaces the private `_get_command_category()`.
+    - Added `Cmd.get_argparse_command_spec()`, which returns what `@with_argparser` or
+      `@with_annotated` recorded for a command: the source of its parser, and whether its arguments
+      keep their quotes.
+        - `ArgparseCommandSpec` is now frozen, so its fields cannot be reassigned.
+        - Applications can share the parser in a spec's `parser_source`. To change a command's
+          parser in one application, change the one which `self.command_parsers.get(func)` returns.
+- Bug Fixes
+    - Ctrl-C now works properly in several more cases:
+        - While a command writes output faster than the terminal, or the program it is piped to, can
+          take it. Previously, this usually reported `RuntimeError: reentrant call` instead of
+          stopping the command, and a script went on to its next command.
+        - While the program which a command is piped to is starting. Previously, a script went on to
+          its next command.
+        - Just as a command ends. Previously, all later output could keep going to the file,
+          clipboard or program which that command's output was redirected to, or into the result of
+          a `PyBridge` call. After `run_pyscript`, every later Python script could be refused as a
+          recursive one.
+        - While a command's output is redirected to a file. Previously, the next prompt began on the
+          same line as the `^C`, and an extra line ending was written to the file.
+        - After commands have run on several threads at once on free-threaded Python. Previously,
+          Ctrl-C could be ignored for the rest of the session.
+    - Non-ASCII text now works properly in several more cases:
+        - Printing text which the output's encoding cannot represent, such as the name of a file
+          which is not valid UTF-8, no longer makes everything printed after it fail with the same
+          `UnicodeEncodeError`.
+        - On Windows, `ppaged()` no longer sends non-ASCII text to `more`, which can silently drop
+          lines of it. Where the built-in pager is not used, such text is printed without paging.
+        - Appending a command's output to the clipboard with `>>` no longer fails if the clipboard
+          holds text which the locale's encoding cannot represent, as is common on Windows before
+          Python 3.15. After that failure, the application printed nothing more for the rest of the
+          session.
+        - On Windows, an emoji or another character outside the Basic Multilingual Plane can now be
+          typed at a prompt, and in Windows Terminal it can also be pasted. Previously, a command
+          which printed it failed with `surrogates not allowed` or printed `??`. Pasting one in the
+          classic console (`conhost.exe`) still loses it.
+    - The application now starts even if its persistent history file contains invalid UTF-8 or
+      unexpected JSON values. As with other damaged history files, cmd2 prints an error, starts with
+      an empty history, and replaces the file when the application exits.
+    - `@with_annotated` commands now receive a new empty list each time an `append`, `extend`, or
+      `append_const` option without a default is omitted. Previously, a command which modified that
+      list changed what later calls received.
+    - Quotes around part of an argument now protect redirection characters and command terminators.
+      Previously, `mycommand --opt="age>30"` wrote its output to a file named `30"`, and
+      `mycommand --opt="a|b"` tried to run `b"` as a shell command.
+        - These quotes still remain part of the argument, and whitespace between them still ends it.
+          Quote the whole value to avoid both, as in `mycommand --opt "a | b"`.
+        - A pair of apostrophes in one argument counts as quotes too, so `say don't>can't` no longer
+          redirects to a file.
+    - Macros now expand correctly when an argument such as `{1}` is followed by an escaped one such
+      as `{{1}}`, and when the value of an argument contains placeholder text. For example, after
+      `macro create fake {1} "{{1}}"`, `fake help` now runs `help "{1}"`. Previously, it tried to
+      run a command named `{1}`.
+    - `history /` and `History.regex_search("/")` now return only the entries which contain a
+      forward slash. Previously, they returned every entry.
+    - Tab completion now works when a `choices_provider` or `completer` is a module-level lambda.
+      `get_defining_class()` no longer raises `AttributeError` for such a lambda, for a function
+      whose module cannot be found, or for an unbound method of a nested class.
+    - A generator or another one-shot iterator is no longer used up the first time it is read:
+        - As the `choices` of `read_input()`, it now provides tab completion. Previously, no choice
+          was ever offered.
+        - As the `choices` of a `Settable`, it now remains available for later assignments, error
+          messages and tab completion.
+        - As the tokens to match in `quote_specific_tokens()` or `unquote_specific_tokens()`, it now
+          applies to every matching token.
+    - `Cmd.select()` now returns `None` when the value of the entry selected in a terminal menu is
+      `None`. Previously, the menu was displayed again.
+    - The theme colors `white` and `bright_white` now work in what prompt-toolkit draws. Previously,
+      `white` appeared bright white, and `bright_white` raised a `ValueError` when cmd2 applied the
+      theme.
+    - A command which runs while a prompt is reading input, such as one which `get_bottom_toolbar()`
+      runs through `PyBridge`, no longer breaks that prompt. Previously, everything typed appeared
+      twice, and keys such as `Tab` and the arrow keys did not work.
+    - A `cmd2.Cmd` is now freed once nothing refers to it. Since 4.4.4, each one was kept in memory
+      until the process ended. This mostly affected programs which create many of them, such as an
+      application's test suite.
+    - `cmdloop()` now restores the signal handlers it replaced even if it ends with an exception.
+      Previously, cmd2's handlers stayed installed in a program which caught the exception and
+      carried on.
 
 ## 4.4.5 (2026-12-02)
 
