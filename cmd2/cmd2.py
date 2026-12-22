@@ -4239,14 +4239,14 @@ class Cmd:
                 # no point opening up the temporary file
                 current_paste_buffer = get_paste_buffer()
                 # create a temporary file to store output
-                new_stdout = cast(TextIO, tempfile.TemporaryFile(mode="w+"))  # noqa: SIM115
+                new_stdout = cast(TextIO, tempfile.TemporaryFile(mode="w+", encoding="utf-8"))  # noqa: SIM115
+                if statement.redirector == constants.REDIRECTION_APPEND:
+                    # This comes before self.stdout is replaced, since it can fail
+                    new_stdout.write(current_paste_buffer)
+                    new_stdout.flush()
                 redir_saved_state.redirecting = True
 
                 self._replace_stream(self, "stdout", new_stdout)
-
-                if statement.redirector == constants.REDIRECTION_APPEND:
-                    self.stdout.write(current_paste_buffer)
-                    self.stdout.flush()
 
         # These are updated regardless of whether the command redirected
         self._cur_pipe_proc_reader = cmd_pipe_proc_reader

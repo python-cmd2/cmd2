@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from collections.abc import (
     Callable,
     Iterable,
@@ -166,7 +167,7 @@ def running_pipe_process(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def non_utf8_locale(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make cmd2's open() and os.fdopen() default to cp1252, as they do on a non-UTF-8 Windows locale."""
+    """Make cmd2's open(), os.fdopen() and TemporaryFile() default to cp1252, as they do on a non-UTF-8 Windows locale."""
     real_open = open
     real_fdopen = os.fdopen
 
@@ -182,6 +183,10 @@ def non_utf8_locale(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cmd2.cmd2, "open", open_cp1252, raising=False)
     monkeypatch.setattr(cmd2.cmd2.os, "fdopen", fdopen_cp1252)
+    real_temporary_file = tempfile.TemporaryFile
+    monkeypatch.setattr(
+        cmd2.cmd2.tempfile, "TemporaryFile", lambda mode, encoding="cp1252": real_temporary_file(mode=mode, encoding=encoding)
+    )
 
 
 @pytest.fixture

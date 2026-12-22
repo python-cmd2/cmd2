@@ -1707,6 +1707,31 @@ def test_get_paste_buffer_exception(redirection_app, mocker, capsys) -> None:
     assert "foo" in err
 
 
+def test_append_to_paste_buffer_keeps_any_text(redirection_app, monkeypatch, capsys, non_utf8_locale) -> None:
+    """What the clipboard holds is kept whichever encoding the locale has, as on Windows."""
+    written = []
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "漢字\n")
+    monkeypatch.setattr(cmd2.cmd2, "write_to_paste_buffer", written.append)
+
+    redirection_app.onecmd_plus_hooks("print_output >>")
+
+    assert written == ["漢字\npoutput\n"]
+    assert capsys.readouterr().err == ""
+
+
+def test_append_to_paste_buffer_which_fails_does_not_keep_stdout(redirection_app, monkeypatch, capsys) -> None:
+    """The output of later commands is not sent to a temporary file once the clipboard's text could not be written to one."""
+    output = redirection_app.stdout = io.StringIO()
+    monkeypatch.setattr(cmd2.cmd2, "get_paste_buffer", lambda: "half of a pair: \ud83d")
+
+    redirection_app.onecmd_plus_hooks("print_output >>")
+
+    assert "UnicodeEncodeError" in capsys.readouterr().err
+    assert redirection_app.stdout is output
+    redirection_app.onecmd_plus_hooks("print_output")
+    assert output.getvalue() == "poutput\n"
+
+
 def test_allow_clipboard_initializer(redirection_app) -> None:
     assert redirection_app.allow_clipboard is True
     noclipcmd = cmd2.Cmd(allow_clipboard=False)
