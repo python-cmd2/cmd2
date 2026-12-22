@@ -64,9 +64,8 @@ The `help` tool takes one optional argument, `command`.
 Help text does not say everything about an argument. After a command's help, the tool adds a line
 for each argument about which something is missing: choices that a metavar hides, the type, the
 parser default, whether an option can be repeated, and whether the application supplies or completes
-the values. It never calls application completers or choices providers. It also gives the spelling
-of each subcommand as typed and says when one is required. For example, this is the answer for a
-`deploy` command whose `--env` option has the metavar `ENV`.
+the values. It never calls application completers or choices providers. For example, this is the
+answer for a `deploy` command whose `--env` option has the metavar `ENV`.
 
 ```text
 Usage: deploy [-h] --version VERSION [--env ENV] [--dry-run] service
@@ -87,7 +86,16 @@ What the help above does not show:
   --env: one of dev, staging, prod; parser default "dev"
 ```
 
-Help text is rendered at a fixed width of 100 columns, whatever the size of the terminal.
+The tool also adds these where they apply:
+
+- The usage which `argparse` would build, for a parser with a `usage` of its own. That shows which
+  options are required and which exclude each other, even if yours does not.
+- The required options of the commands above a subcommand. For `db --host HOST table drop`, the help
+  of `db table drop` does not mention `--host`.
+- The names of a command's subcommands, and whether one is required.
+
+Help text is rendered at a fixed width of 100 columns, whatever the size of the terminal. Hidden
+arguments and subcommands, whose help is `argparse.SUPPRESS`, are left out.
 
 Each answer is read from a snapshot built on the application's command thread. The first snapshot
 includes changes made in `preloop()`. It refreshes after the application's top-level `pre_prompt()`
@@ -95,6 +103,11 @@ returns and after the outermost [cmd2.Cmd.onecmd_plus_hooks][] finishes, includi
 from a file or pipe. When a script loads a command set, clients see its commands once the whole
 script finishes. If a refresh fails, clients can still use the last successful snapshot. Each answer
 then begins with a line which says that the description is out of date, and why.
+
+A refresh renders the help of a command again only if its parser has changed since the last one. Any
+change to the parser's arguments, groups, subcommands, usage, description, or epilog counts. If your
+parser class overrides `format_help()` to add text which changes by itself, clients keep seeing the
+text from the first time.
 
 Hidden, disabled, and explicitly excluded commands are omitted from command discovery. The listener
 binds to IPv4 loopback and has no authentication. Other users and processes on the same machine can

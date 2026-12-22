@@ -538,10 +538,10 @@ class McpServer:
             which stand for commands), and the rules for typing a command line.
 
             command is a command's name, or a path with spaces, such as "server add", which names a subcommand. The
-            answer is its usage and help, as the application's own help command shows them. See usage for arguments or
-            an end-of-options marker needed to run the command at the prompt. After the help comes what it leaves out:
-            choices it does not list, each parser default, written as JSON (it is declared by argparse; the application
-            can supply a different value when the argument is omitted), and how each subcommand is typed.
+            answer is its usage and help, as the application's own help command shows them. After the help comes what it
+            leaves out: choices it does not list, each parser default, written as JSON (it is declared by argparse; the
+            application can supply a different value when the argument is omitted), options which the command before a
+            subcommand requires, and the usage as the parser reads it, where the application wrote the usage in the help.
             """
             snapshot = self.mcp_snapshot
             try:
@@ -598,5 +598,6 @@ class McpServer:
                     self._app.pwarning(warning)
 
     def _mcp_build(self) -> Snapshot:
-        """Describe the application as the next generation. A seam for tests."""
-        return build_snapshot(self._app, self.mcp_snapshot.generation + 1, self.mcp_leave_out)
+        """Describe the application as the next generation, reusing what has not changed. A seam for tests."""
+        last = self.mcp_snapshot
+        return build_snapshot(self._app, last.generation + 1, self.mcp_leave_out, last.descriptions)

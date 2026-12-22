@@ -32,6 +32,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Group
+from rich.table import Table
 from rich.text import Text
 
 import cmd2
@@ -316,6 +317,11 @@ def _descriptions(app: cmd2.Cmd, command: str) -> dict[str, Any]:
     return snapshot_api.describe_parser(parser, command, "a summary")
 
 
+def _usage(description: Any) -> str:
+    """The usage which help begins with, on one line."""
+    return " ".join(description.help.partition("\n\n")[0].split())
+
+
 def test_parser_subcommands_three_deep_by_path() -> None:
     found = _descriptions(ParserApp(), "server")
     assert set(found) == {
@@ -355,14 +361,12 @@ def test_parser_leaves_out_a_suppressed_subcommand_with_its_alias() -> None:
     assert argparse.SUPPRESS not in summaries
 
 
-def test_parser_usage_and_help_leave_out_a_suppressed_subcommand_without_changing_the_parser() -> None:
+def test_parser_help_leaves_out_a_suppressed_subcommand_without_changing_the_parser() -> None:
     app = ParserApp()
     account = _descriptions(app, "account")["account"]
-    for text in (account.usage, account.help):
-        assert "purge" not in text
-        assert "wipe" not in text
-        assert argparse.SUPPRESS not in text  # argparse itself shows "purge (wipe)  ==SUPPRESS==" in help
-    assert "{list,show}" in account.usage
+    for hidden in ("purge", "wipe", argparse.SUPPRESS):  # argparse itself shows "purge (wipe)  ==SUPPRESS=="
+        assert hidden not in account.help
+    assert "{list,show}" in _usage(account)
     assert "List the accounts." in account.help  # the subcommands which help lists are still there
     func = app.get_command_func("account")
     assert func is not None
@@ -372,52 +376,21 @@ def test_parser_usage_and_help_leave_out_a_suppressed_subcommand_without_changin
     assert "purge" in parser.get_subparsers_action().choices
 
 
-def test_many_subcommand_names_do_not_restore_hidden_help(monkeypatch) -> None:
+def test_many_choices_do_not_restore_hidden_help(monkeypatch) -> None:
     monkeypatch.setattr(snapshot_api, "MAX_CHOICES", 2)
     parser = cmd2.Cmd2ArgumentParser()
     parser.add_argument("folder", choices=["a", "b", "c"])
-    parser.add_argument("--color", choices=["red", "blue", "green"], help="one of %(choices)s")
+    look = parser.add_mutually_exclusive_group()
+    look.add_argument("--color", choices=["red", "blue", "green"], help="one of %(choices)s")
+    look.add_argument("--plain", action="store_true")
     subs = parser.add_subparsers()
     subs.add_parser("list", aliases=["ls"], help="List entries.")
     subs.add_parser("hidden", help=argparse.SUPPRESS)
     root = snapshot_api.describe_parser(parser, "entries", "")["entries"]
-    assert "[--color COLOR] folder" in root.usage
+    assert "[--color COLOR | --plain] folder {list,ls}" in _usage(root)
     assert "one of (choices omitted)" in root.help
-    assert "{list,ls}" in root.usage
     assert "List entries." in root.help
     assert "hidden" not in root.help
-
-
-@pytest.mark.parametrize("aliases", [[], ["end"]])
-def test_literal_end_of_options_as_a_subcommand_name(aliases) -> None:
-    parser = cmd2.Cmd2ArgumentParser(prefix_chars="+")
-    parser.add_subparsers(required=True).add_parser("--", aliases=aliases)
-    found = snapshot_api.describe_parser(parser, "p", "")
-    if snapshot_api._subparser_consumes_separator():
-        assert parser.parse_args(["--", "--"]) == argparse.Namespace()
-        assert found["p --"].usage == "Usage: p -- -- [-h]"
-        assert found["p"].subcommands[0].aliases == tuple(aliases)
-    else:
-        assert [child.name for child in found["p"].subcommands] == aliases
-        assert "p --" not in found
-    if aliases:
-        assert parser.parse_args(["end"]) == argparse.Namespace()
-
-
-def test_child_help_reuses_the_bounded_parent_positionals() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="pick")
-    parser.add_argument("id", type=int, choices=range(1010))
-    child = parser.add_subparsers().add_parser("show")
-    child.add_subparsers().add_parser("all")
-    parser.update_prog("pick")
-    original = child.prog
-    found = snapshot_api.describe_parser(parser, "pick", "")
-    for path in ("pick show", "pick show all"):
-        expected = path.replace("pick", "pick id")
-        assert found[path].usage.startswith(f"Usage: {expected} ")
-        assert found[path].help.startswith(found[path].usage)
-        assert "{0,1," not in found[path].help
-    assert child.prog == original
 
 
 @pytest.mark.parametrize("prefix", ["custom invocation", "pick custom"])
@@ -425,7 +398,7 @@ def test_child_help_preserves_an_explicit_subparser_prefix(prefix: str) -> None:
     parser = cmd2.Cmd2ArgumentParser(prog="pick")
     parser.add_subparsers(prog=prefix).add_parser("show")
     child = snapshot_api.describe_parser(parser, "pick", "")["pick show"]
-    assert child.usage == f"Usage: {prefix} show [-h]"
+    assert _usage(child) == f"Usage: {prefix} show [-h]"
 
 
 def test_child_help_preserves_a_custom_prefix_built_by_update_prog() -> None:
@@ -437,129 +410,127 @@ def test_child_help_preserves_a_custom_prefix_built_by_update_prog() -> None:
     parser.add_subparsers().add_parser("show")
     parser.update_prog("pick")
     child = snapshot_api.describe_parser(parser, "pick", "")["pick show"]
-    assert child.usage == "Usage: custom invocation show [-h]"
+    assert _usage(child) == "Usage: custom invocation show [-h]"
 
 
-def test_child_help_reflects_changed_parent_choices() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="pick")
-    choice = parser.add_argument("value", choices=("foo", "bar"))
-    parser.add_subparsers().add_parser("go")
-    choice.choices = ("baz",)
-    assert parser.parse_args(["baz", "go"]).value == "baz"
-    child = snapshot_api.describe_parser(parser, "pick", "")["pick go"]
-    assert child.usage == "Usage: pick {baz} go [-h]"
-    assert child.help.startswith(child.usage)
-
-
-def test_child_usage_orders_trailing_parent_positionals_at_each_depth() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="run")
-    child = parser.add_subparsers().add_parser("show")
-    leaf = child.add_subparsers().add_parser("line")
-    leaf.add_argument("number")
-    child.add_argument("section")
-    parser.add_argument("file")
-    assert vars(parser.parse_args(["show", "line", "5", "header", "notes"])) == {
-        "number": "5",
-        "section": "header",
-        "file": "notes",
-    }
-    found = snapshot_api.describe_parser(parser, "run", "")
-    assert found["run show"].usage == "Usage: run show [-h] {line} ... section file"
-    description = found["run show line"]
-    assert description.usage == "Usage: run show line [-h] number section file"
-    assert description.help.startswith(description.usage)
-    assert leaf.format_usage().strip() == "Usage: run show line [-h] number"
-
-
-def test_child_custom_usage_includes_trailing_parent_positional() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="run")
-    child = parser.add_subparsers().add_parser("show", usage="%(prog)s ROW")
-    child.add_argument("row")
-    parser.add_argument("file", metavar="FILE")
-    description = snapshot_api.describe_parser(parser, "run", "")["run show"]
-    assert description.usage == "Usage: run show ROW FILE"
-    assert description.help.startswith(description.usage)
-
-
-def test_reserved_positionals_keep_only_the_first_metavar_for_one_or_more_values() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="run")
-    child = parser.add_subparsers().add_parser("show")
-    child.add_argument("row")
-    parser.add_argument("--verbose", action="store_true")
-    files = parser.add_argument("files", nargs="+", metavar=("FIRST", "MORE"))
-
-    assert vars(parser.parse_args(["--verbose", "show", "1", "notes"])) == {"row": "1", "files": ["notes"], "verbose": True}
-    [reserved] = snapshot_api._reserved_positionals(parser)
-    assert (reserved.dest, reserved.nargs, reserved.metavar) == ("files", 1, ("FIRST",))
-    assert (files.nargs, files.metavar) == ("+", ("FIRST", "MORE"))
-
-
-@pytest.mark.parametrize(
-    ("nargs", "reserved", "suffix"), [("?", 0, ""), ("*", 0, ""), ("+", 1, " file"), ((2, 4), 2, " file{2}")]
-)
-def test_child_usage_shows_only_reserved_parent_words(nargs, reserved, suffix) -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="run", exit_on_error=False)
-    child = parser.add_subparsers().add_parser("show")
-    child.add_argument("row")
-    parser.add_argument("file", nargs=nargs)
-    words = ["show", "1", *(["notes"] * reserved)]
-    assert parser.parse_args(words).row == "1"
-    with pytest.raises((argparse.ArgumentError, SystemExit)):
-        parser.parse_args([*words, "extra"])
-    description = snapshot_api.describe_parser(parser, "run", "")["run show"]
-    assert description.usage == f"Usage: run show [-h] row{suffix}"
-    assert description.help.startswith(description.usage)
-
-
-@pytest.mark.parametrize("positional", [False, True])
-def test_child_help_includes_required_parent_options(positional: bool) -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="pick")
-    parser.add_argument("--id", type=int, choices=range(1010), required=True)
-    if positional:
-        parser.add_argument("group")
-    parser.add_subparsers().add_parser("show")
-    parser.update_prog("pick")
-    description = snapshot_api.describe_parser(parser, "pick", "")["pick show"]
-    expected = "pick --id ID group show" if positional else "pick --id ID show"
-    assert description.usage == f"Usage: {expected} [-h]"
-    assert description.help.startswith(description.usage)
-
-
-def test_nested_child_usage_preserves_tabs_and_required_parent_group() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="pick")
-    parent = parser.add_subparsers().add_parser("has\ttab")
-    group = parent.add_mutually_exclusive_group(required=True)
-    group.add_argument("--id")
+def test_a_subcommand_notes_the_options_its_parents_require() -> None:
+    # argparse names a parent's positionals in the usage of a subcommand, but not its options.
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument("--host", required=True)
+    optional = parser.add_mutually_exclusive_group()
+    optional.add_argument("--port")
+    optional.add_argument("--socket")
+    parser.add_argument("database")
+    table = parser.add_subparsers().add_parser("table")
+    group = table.add_mutually_exclusive_group(required=True)
+    group.add_argument("-i", "--id")
     group.add_argument("--name")
-    parent.add_subparsers().add_parser("show")
-    parser.update_prog("pick")
-    child = snapshot_api.describe_parser(parser, "pick", "")['pick "has\ttab" show']
-    assert child.usage == 'Usage: pick "has\ttab" (--id ID | --name NAME) show [-h]'
+    group.add_argument("--legacy", help=argparse.SUPPRESS)
+    table.add_subparsers().add_parser("drop")
+    parser.update_prog("db")
+    found = snapshot_api.describe_parser(parser, "db", "")
+    host = '"db" has required options, which go before "table": --host'
+    assert found["db"].notes == ()  # its own usage shows them
+    assert found["db table"].notes == (host,)
+    assert found["db table drop"].notes == (
+        host,
+        '"db table" has required options, which go before "drop": one of -i, --id | --name',
+    )
+    assert _usage(found["db table drop"]) == "Usage: db database table drop [-h]"
+    assert _descriptions(ParserApp(), "server")["server tag add"].notes == ()  # nothing is required
 
 
-@pytest.mark.parametrize("name", ["-x", "--"])
-def test_option_like_subcommand_after_a_positional_is_reachable(name) -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="owner")
-    parser.add_argument("user")
-    parser.add_subparsers(dest="action", required=True).add_parser(name)
-    assert parser.parse_args(["--", "alice", name]).action == name
-    child = snapshot_api.describe_parser(parser, "owner", "")[f"owner {name}"]
-    assert child.usage == f"Usage: owner user -- {name} [-h]"
+def _pack_parser(**kwargs: Any) -> cmd2.Cmd2ArgumentParser:
+    parser = cmd2.Cmd2ArgumentParser(**kwargs)
+    kind = parser.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--zip", action="store_true")
+    kind.add_argument("--tar", action="store_true")
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--internal", help=argparse.SUPPRESS)
+    parser.add_argument("file", nargs="+")
+    return parser
 
 
-def test_option_like_subcommand_without_a_positional_matches_running_argparse() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="run", exit_on_error=False)
-    parser.add_subparsers(dest="sub", required=True).add_parser("-x")
-    found = snapshot_api.describe_parser(parser, "run", "")
-    try:
-        parsed = parser.parse_args(["--", "-x"])
-    except argparse.ArgumentError:
-        assert found["run"].subcommands == ()
-        assert "run -x" not in found
-    else:
-        assert parsed.sub == "-x"
-        assert [s.typed for s in found["run"].subcommands] == ["-x"]
-        assert found["run -x"].usage == "Usage: run -- -x [-h]"
+@pytest.mark.parametrize("usage", ["%(prog)s [options] FILE...", argparse.SUPPRESS])
+def test_a_usage_which_the_application_wrote_is_followed_by_the_one_argparse_builds(usage: str) -> None:
+    # Only usage says which options are required and which exclude each other, and this one does not.
+    pack = snapshot_api.describe_parser(_pack_parser(usage=usage), "pack", "")["pack"]
+    assert pack.notes == ("usage as the parser reads it: pack [-h] (--zip | --tar) --out OUT file [file ...]",)
+    assert pack.help.startswith("Usage: pack [options] FILE...\n") == (usage != argparse.SUPPRESS)
+
+
+def test_a_usage_which_argparse_builds_is_not_repeated() -> None:
+    pack = snapshot_api.describe_parser(_pack_parser(), "pack", "")["pack"]
+    assert _usage(pack) == "Usage: pack [-h] (--zip | --tar) --out OUT file [file ...]"
+    assert pack.notes == ()
+
+
+def _changing_parser() -> cmd2.Cmd2ArgumentParser:
+    parser = cmd2.Cmd2ArgumentParser(description="Old.", epilog=Table("old"))
+    parser.add_argument("--path")
+    parser.add_argument("--mode", choices=["old"], metavar="MODE", default="old", help="old")
+    parser.add_mutually_exclusive_group().add_argument("--fast", action="store_true")
+    subcommands = parser.add_subparsers()
+    subcommands.add_parser("one", help="old")
+    subcommands.add_parser("two").add_argument("name")
+    parser.update_prog("change")
+    return parser
+
+
+def test_help_is_rendered_again_only_where_a_parser_has_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    rendered: list[str] = []
+    render = snapshot_api._render_description
+
+    def noting(parser: Any, path: str, *args: Any) -> Any:
+        rendered.append(path)
+        return render(parser, path, *args)
+
+    monkeypatch.setattr(snapshot_api, "_render_description", noting)
+    parser = _changing_parser()
+    first = snapshot_api.describe_parser(parser, "change", "")
+    assert rendered == ["change", "change one", "change two"]
+    rendered.clear()
+    again = snapshot_api.describe_parser(parser, "change", "", first)
+    assert (rendered, again) == ([], first)
+    parser.get_subparsers_action().choices["two"].add_argument("--new")
+    changed = snapshot_api.describe_parser(parser, "change", "", again)
+    assert rendered == ["change two"]
+    assert "--new" in changed["change two"].help
+
+
+CHANGES: dict[str, Any] = {
+    "description": lambda parser, mode: setattr(parser, "description", "New."),
+    "usage": lambda parser, mode: setattr(parser, "usage", "new"),
+    "epilog changed in place": lambda parser, mode: parser.epilog.add_row("new"),
+    "formatter": lambda parser, mode: setattr(parser, "formatter_class", ru.ArgumentDefaultsCmd2HelpFormatter),
+    "choices changed in place": lambda parser, mode: mode.choices.append("new"),
+    "default": lambda parser, mode: setattr(mode, "default", "new"),
+    "help": lambda parser, mode: setattr(mode, "help", "new"),
+    "hidden": lambda parser, mode: setattr(mode, "help", argparse.SUPPRESS),
+    "required": lambda parser, mode: setattr(mode, "required", True),
+    "metavar": lambda parser, mode: setattr(mode, "metavar", "NEW"),
+    "completer": lambda parser, mode: parser._option_string_actions["--path"].set_completer(cmd2.Cmd.path_complete),
+    "argument added": lambda parser, mode: parser.add_argument("--new"),
+    "exclusive group": lambda parser, mode: setattr(parser._mutually_exclusive_groups[0], "required", True),
+    "group title": lambda parser, mode: setattr(parser._action_groups[1], "title", "new"),
+    "group description": lambda parser, mode: setattr(parser._action_groups[1], "description", "new"),
+    "subcommand added": lambda parser, mode: parser.get_subparsers_action().add_parser("new"),
+    "subcommand required": lambda parser, mode: setattr(parser.get_subparsers_action(), "required", True),
+    "subcommand's description": lambda parser, mode: setattr(
+        parser.get_subparsers_action().choices["two"], "description", "new"
+    ),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES.keys())
+def test_a_parser_changed_in_place_is_described_as_if_for_the_first_time(change: Any) -> None:
+    parser = _changing_parser()
+    mode = parser._option_string_actions["--mode"]
+    before = snapshot_api.describe_parser(parser, "change", "")
+    change(parser, mode)
+    after = snapshot_api.describe_parser(parser, "change", "", before)
+    assert after != before
+    assert after == snapshot_api.describe_parser(parser, "change", "")
 
 
 def test_help_width_is_local_to_the_formatter(monkeypatch) -> None:
@@ -573,15 +544,15 @@ def test_help_width_is_local_to_the_formatter(monkeypatch) -> None:
     monkeypatch.setenv("COLUMNS", "21")
     parser = cmd2.Cmd2ArgumentParser(description=ObserveWidth())
     assert "Width test." in snapshot_api.describe_parser(parser, "width", "")["width"].help
-    assert seen == [("21", snapshot_api.HELP_WIDTH)]
+    assert set(seen) == {("21", snapshot_api.HELP_WIDTH)}
 
 
 def test_parser_usage_shows_exclusive_groups() -> None:
     # Nothing but usage says which arguments exclude each other, or that one of a group is required.
     logs = _descriptions(ParserApp(), "logs")["logs"]
-    assert logs.usage == "Usage: logs [-h] [--follow | --since SINCE] service"
+    assert _usage(logs) == "Usage: logs [-h] [--follow | --since SINCE] service"
     pick = _descriptions(ParserApp(), "pick")["pick"]
-    assert pick.usage == "Usage: pick [-h] (--first | --last)"
+    assert _usage(pick) == "Usage: pick [-h] (--first | --last)"
 
 
 def test_parser_usage_requires_the_one_visible_member_of_a_required_exclusive_group() -> None:
@@ -594,7 +565,7 @@ def test_parser_usage_requires_the_one_visible_member_of_a_required_exclusive_gr
     optional.add_argument("--old", action="store_true", help=argparse.SUPPRESS)
     upgrade = snapshot_api.describe_parser(parser, "upgrade", "a summary")["upgrade"]
     # argparse refuses the command with neither --current nor --legacy, and --legacy is hidden: so --current must be given.
-    assert upgrade.usage == "Usage: upgrade [-h] --current [--fast]"
+    assert _usage(upgrade) == "Usage: upgrade [-h] --current [--fast]"
 
 
 def test_parser_leaves_out_a_suppressed_argument() -> None:
@@ -603,20 +574,10 @@ def test_parser_leaves_out_a_suppressed_argument() -> None:
     assert quiet.notes == ()  # though its default would be noted if it were shown
 
 
-def test_parser_usage_and_help_are_plain_text() -> None:
-    add = _descriptions(ParserApp(), "server")["server tag add"]
-    assert "server tag add" in add.usage
-    assert "tag" in add.help.lower()
-    assert (add.has_parser, add.error) == (True, None)
-
-
-def test_parser_usage_and_help_have_no_trailing_newline() -> None:
-    # argparse ends usage with a newline and help with two, so a client which printed them would print empty lines after.
-    found = _descriptions(ParserApp(), "server")
-    for description in found.values():
-        assert description.usage
+def test_parser_help_has_no_trailing_newline() -> None:
+    # argparse ends help with two, so a client which printed it would print empty lines after.
+    for description in _descriptions(ParserApp(), "server").values():
         assert description.help
-        assert description.usage == description.usage.rstrip()
         assert description.help == description.help.rstrip()
 
 
@@ -699,9 +660,9 @@ def test_snapshot_describes_every_built_in_command_of_a_bare_application() -> No
     assert _names(snapshot) == set(app.get_visible_commands())
     assert [command.name for command in snapshot.commands if command.error] == []
     assert {command.category for command in snapshot.commands} == {"Cmd2 Commands"}
-    assert snapshot.descriptions["shell"].usage == "Usage: shell [-h] command ..."  # the rest of the line
+    assert _usage(snapshot.descriptions["shell"]) == "Usage: shell [-h] command ..."  # the rest of the line
     assert snapshot.descriptions["alias"].subcommand_required is True
-    assert "[-r | -e | -o FILE | -c]" in snapshot.descriptions["history"].usage
+    assert "[-r | -e | -o FILE | -c]" in _usage(snapshot.descriptions["history"])
     assert snapshot.descriptions["history"].notes == (
         "-o, --output-file: the prompt completes its values with Tab, and they are not listed here",
     )
@@ -728,7 +689,7 @@ def test_snapshot_commands_with_no_parser() -> None:
 
 def test_snapshot_annotated_command() -> None:
     scale = snapshot_api.build_snapshot(SnapshotApp(), 1).descriptions["scale"]
-    assert scale.usage == "Usage: scale [-h] service replicas"
+    assert _usage(scale) == "Usage: scale [-h] service replicas"
     assert scale.notes == ("replicas: type int",)
 
 
@@ -758,29 +719,6 @@ def test_multiline_rules_only_name_published_commands() -> None:
     snapshot = snapshot_api.build_snapshot(app, 1, leave_out=["bare"])
     assert snapshot.typing.multiline_commands == ("note",)
     assert "over several lines, until a terminator: note\n" in snapshot_api.answer_help(snapshot)
-
-
-def test_quote_mode_is_looked_up_once_per_parsed_command() -> None:
-    class SpecApp(SpacedApp):
-        def get_argparse_command_spec(self, func):
-            if func == self.do_parserless:
-                raise ValueError("parserless command has no spec")
-            if func == self.do_report:
-                raise ValueError("broken spec")
-            if func == self.do_kept:
-                self.kept_lookups += 1
-            return super().get_argparse_command_spec(func)
-
-        def do_parserless(self, _: cmd2.Statement) -> None:
-            """A free-form command."""
-
-    app = SpecApp()
-    app.kept_lookups = 0
-    snapshot = snapshot_api.build_snapshot(app, 1)
-    assert snapshot.descriptions["parserless"].error is None
-    assert "broken spec" in snapshot.descriptions["report"].error
-    assert app.kept_lookups == 1
-    assert snapshot_api.find_description(snapshot, 'kept "list all"').path == 'kept "list all"'
 
 
 def test_command_lookup_errors_are_reported_without_losing_other_descriptions() -> None:
@@ -955,20 +893,20 @@ def test_help_for_a_command_is_its_help_then_what_help_leaves_out() -> None:
     assert snapshot_api.answer_help(snapshot, "quit") == snapshot.descriptions["quit"].help
 
 
-def test_help_for_a_command_names_its_subcommands_as_they_are_typed() -> None:
+def test_help_for_a_command_names_its_subcommands() -> None:
     snapshot = snapshot_api.build_snapshot(ParserApp(), 1)
     how = "For the help of one, ask for its path, such as"
     text = snapshot_api.answer_help(snapshot, "server")
     assert text.startswith(snapshot.descriptions["server"].help)
     last = text.splitlines()[-1]
-    found = re.fullmatch(rf'Subcommands, as typed: ([\w, ]+)\. One of them is required\. {how} "server (\w+)"\.', last)
+    found = re.fullmatch(rf'Subcommands: ([\w, ]+)\. One of them is required\. {how} "server (\w+)"\.', last)
     assert found is not None
     assert set(found[1].split(", ")) == {"list", "add", "tag"}
     assert found[2] == found[1].split(", ")[0]
     # Help does not say whether a subcommand is required, so the answer does, and only where one is.
     tag = snapshot_api.answer_help(snapshot, "server tag").splitlines()[-1]
-    assert tag == f'Subcommands, as typed: add, remove. {how} "server tag add".'
-    assert "Subcommands, as typed" not in snapshot_api.answer_help(snapshot, "server tag add")
+    assert tag == f'Subcommands: add, remove. {how} "server tag add".'
+    assert "Subcommands" not in snapshot_api.answer_help(snapshot, "server tag add")
 
 
 def test_help_for_a_command_with_no_parser_is_its_docstring() -> None:
@@ -1058,261 +996,11 @@ def test_describing_a_long_unknown_line_looks_up_no_further_than_the_path_which_
         assert all(len(key.split()) <= known + 1 for key in looked_up)
 
 
-def _recorded(subcommands: Any, name: str, summary: str, **kwargs: Any) -> cmd2.Cmd2ArgumentParser:
-    """Add a subcommand which, when it runs, records its summary in the namespace as "ran"."""
-    parser = subcommands.add_parser(name, help=summary, **kwargs)
-    parser.set_defaults(ran=summary)
-    return parser
-
-
-class SpacedApp(cmd2.Cmd):
-    """An application with subcommands whose names have in them what the prompt splits a line at, or reads as syntax.
-
-    Running report records the summary of the subcommand which ran in ran.
-    """
-
-    report_parser = cmd2.Cmd2ArgumentParser()
-    # The metavar keeps the usage on one line. On Python 3.11 and 3.12, argparse fails an assertion wrapping a usage
-    # line whose choices have a tab or a run of spaces in them.
-    report_subcommands = report_parser.add_subparsers(title="subcommands", metavar="SUBCOMMAND")
-    _recorded(report_subcommands, "list all", "List every report.", aliases=["every one"])
-    _recorded(report_subcommands, "per|site", "Report per site.")
-    _recorded(report_subcommands, "a;b", "Report on a, then on b.")
-    _recorded(report_subcommands, "this&that", "Report on this and that.")
-    _recorded(report_subcommands, "tab\there", "Report with a tab.")
-    _recorded(report_subcommands, "tab      here", "Report with six spaces.")
-    _recorded(report_subcommands, "today's", "Report on today.")
-    _recorded(report_subcommands, "a'b\"c", "Report on a, b and c.")
-    _recorded(report_subcommands, "", "Report with no name.")
-    _recorded(report_subcommands, "a' \"b", "Report which the prompt cannot take.")
-    report_daily = _recorded(report_subcommands, "d' \"y", "Report daily.", aliases=["daily"])
-    _recorded(report_daily.add_subparsers(title="subcommands"), "summary", "Summarize the day.")
-    _recorded(report_subcommands, "weekly", "Report weekly.", aliases=["w' \"k"])
-    _recorded(report_subcommands, "show", "Show one report.")
-    report_list = _recorded(report_subcommands, "list", "List some reports.")
-    _recorded(report_list.add_subparsers(title="subcommands"), "all", "List all of some reports.")
-
-    owner_parser = cmd2.Cmd2ArgumentParser()
-    owner_parser.add_argument("name")
-    owner_subcommands = owner_parser.add_subparsers(title="subcommands")
-    owner_list = owner_subcommands.add_parser("list all", help="List all of an owner's reports.")
-    owner_list.add_subparsers(title="subcommands").add_parser("x y", help="Go deeper.")
-
-    # argparse is given each word of kept with its quotation marks.
-    kept_parser = cmd2.Cmd2ArgumentParser()
-    kept_subcommands = kept_parser.add_subparsers(title="subcommands")
-    _recorded(kept_subcommands, '"list all"', "List all, by a name with quotation marks in it.")
-    _recorded(kept_subcommands, "list all", "List all, by a name without them.")
-    _recorded(kept_subcommands, "show", "Show one.")
-
-    # Names which the prompt passes to argparse whole, but which argparse takes as an option, and names which would be
-    # served as another's: ab is added before a\rb, which would be served as ab, under the same path.
-    odd_parser = cmd2.Cmd2ArgumentParser()
-    odd_parser.add_argument("--verbose", action="store_true")
-    odd_parser.add_argument("--version", action="store_true")
-    odd_subcommands = odd_parser.add_subparsers(title="subcommands", metavar="SUBCOMMAND")
-    _recorded(odd_subcommands, "-h", "Expand, by the name of the help option, or by its alias.", aliases=["expand"])
-    _recorded(odd_subcommands, "-x", "Report by a name which argparse reads as an unknown option.")
-    _recorded(odd_subcommands, "--ver", "Report by a name which abbreviates two options.")
-    _recorded(odd_subcommands, "--", "Report by the name which ends the options.")
-    _recorded(odd_subcommands, "-1", "Report by a name which argparse reads as a negative number.")
-    _recorded(odd_subcommands, "-", "Report by a lone dash.")
-    _recorded(odd_subcommands, "- x", "Report by a name with a space after its dash.")
-    _recorded(odd_subcommands, "ab", "Report on ab.")
-    _recorded(odd_subcommands, "a\rb", "Report on a, a carriage return and b.")
-
-    # The root parser reads a word which begins with @ as a file of arguments, before group's parser is given it.
-    files_parser = cmd2.Cmd2ArgumentParser(fromfile_prefix_chars="@")
-    files_group = _recorded(files_parser.add_subparsers(title="subcommands"), "group", "Report on a group.")
-    _recorded(files_group.add_subparsers(title="subcommands"), "@all", "Report on all of the group.", aliases=["all"])
-
-    def __init__(self) -> None:
-        super().__init__(terminators=[";", "&"])
-        self.ran: str | None = None
-
-    @cmd2.with_argparser(report_parser)
-    def do_report(self, args: argparse.Namespace) -> None:
-        self.ran = getattr(args, "ran", None)
-
-    @cmd2.with_argparser(owner_parser)
-    def do_owner(self, _: argparse.Namespace) -> None:
-        pass
-
-    @cmd2.with_argparser(kept_parser, preserve_quotes=True)
-    def do_kept(self, args: argparse.Namespace) -> None:
-        self.ran = getattr(args, "ran", None)
-
-    @cmd2.with_argparser(odd_parser)
-    def do_odd(self, args: argparse.Namespace) -> None:
-        self.ran = getattr(args, "ran", None)
-
-    @cmd2.with_argparser(files_parser)
-    def do_files(self, args: argparse.Namespace) -> None:
-        self.ran = getattr(args, "ran", None)
-
-
-def test_describing_a_subcommand_whose_name_has_a_space_takes_it_quoted_as_the_prompt_does() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    root = snapshot_api.find_description(snapshot, "report")
-    listed = next(command for command in snapshot.commands if command.name == "report")
-    assert '"list all"' in listed.subcommands
-    for sub in root.subcommands:
-        child = snapshot_api.find_description(snapshot, f"report {sub.typed}")
-        assert child.summary == sub.summary
-    for typed in ('report "list all"', "report 'list all'", 'report "every one"'):
-        assert snapshot_api.find_description(snapshot, typed).path == 'report "list all"'  # as it is typed
-    # The prompt takes "list" and "all" as two words: the subcommand "all" of "list".
-    assert snapshot_api.find_description(snapshot, "report list all").path == "report list all"
+def test_find_description_takes_quoted_words() -> None:
+    snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
+    assert snapshot_api.find_description(snapshot, "server \"tag\" 'add'").path == "server tag add"
     with pytest.raises(snapshot_api.UnknownCommandError, match="quot"):
-        snapshot_api.find_description(snapshot, 'report "list all')  # a quotation which is never closed
-
-
-def test_a_name_which_the_prompt_would_split_or_read_as_syntax_is_served_quoted_and_must_be_typed_so() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)  # whose terminators are ";" and "&"
-    paths = {path for path in snapshot.descriptions if path.startswith("report ")}
-    assert paths == {
-        'report "list all"',
-        'report "per|site"',
-        'report "a;b"',
-        'report "this&that"',
-        'report "tab\there"',
-        'report "tab      here"',
-        "report today's",  # a quotation mark inside a word is part of it, as at the prompt
-        "report a'b\"c",
-        'report ""',  # the empty name, which the prompt takes only quoted
-        "report daily",  # by its alias, since its name cannot be typed
-        "report daily summary",
-        "report weekly",
-        "report show",
-        "report list",
-        "report list all",
-    }
-    for path in paths:
-        assert snapshot_api.find_description(snapshot, path).path == path  # a path served can be asked for
-    # At the prompt these are "report per" piped to "site", "report a" and then "b", and so on.
-    for unquoted in ("report per|site", "report a;b", "report this&that", "report tab\there"):
-        with pytest.raises(snapshot_api.UnknownCommandError) as raised:
-            snapshot_api.find_description(snapshot, unquoted)
-        assert (
-            '"report" has: "list all", "per|site", "a;b", "this&that", "tab\there", "tab      here", today\'s, a\'b"c, "", '
-            "daily, weekly, show, list." in str(raised.value)
-        )
-
-
-def test_usage_for_each_lookup_path_invokes_the_described_subcommand() -> None:
-    app = SpacedApp()
-    snapshot = snapshot_api.build_snapshot(app, 1)
-    for path, description in snapshot.descriptions.items():
-        if path.startswith(("report ", "kept ", "odd ", "files ")):
-            app.ran = None
-            # These commands take no required arguments. The usage prefix includes any necessary --.
-            invocation = description.usage.removeprefix("Usage: ").split(" [-h]", 1)[0]
-            app.onecmd_plus_hooks(invocation)
-            assert app.ran == description.summary, path
-            assert snapshot_api.find_description(snapshot, path) is description
-
-
-def test_a_name_with_quotation_marks_in_it_is_found_as_the_prompt_takes_it() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    for typed, path in (
-        ("report today's", "report today's"),
-        ('report "today\'s"', "report today's"),  # quoted, which the prompt takes too
-        ("report a'b\"c", "report a'b\"c"),
-        ("report ''", 'report ""'),
-    ):
-        assert snapshot_api.find_description(snapshot, typed).path == path
-    # At the prompt this is the word 'a' and then the word b"c'.
-    with pytest.raises(snapshot_api.UnknownCommandError):
-        snapshot_api.find_description(snapshot, "report 'a'b\"c'")
-
-
-def test_a_subcommand_whose_name_cannot_be_typed_is_served_by_an_alias_which_can() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    daily = next(each for each in snapshot.descriptions["report"].subcommands if each.summary == "Report daily.")
-    assert (daily.name, daily.aliases) == ("daily", ())
-    assert snapshot.descriptions["report daily"].usage == "Usage: report daily [-h] {summary} ..."
-    found = snapshot_api.find_description(snapshot, "report daily summary")
-    assert (found.summary, found.usage) == ("Summarize the day.", "Usage: report daily summary [-h]")
-
-
-def test_usage_help_and_aliases_name_a_subcommand_only_by_the_names_which_can_be_typed() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="report")
-    subcommands = parser.add_subparsers(title="subcommands")
-    subcommands.add_parser("show", help="Show one report.")
-    subcommands.add_parser("a' \"b", help="Report which the prompt cannot take.")
-    subcommands.add_parser("d' \"y", aliases=["daily"], help="Report daily.")
-    subcommands.add_parser("weekly", aliases=["w' \"k", "wk"], help="Report weekly.")
-    report = snapshot_api.describe_parser(parser, "report", "Reports.")["report"]
-    assert [(each.name, each.aliases) for each in report.subcommands] == [("show", ()), ("daily", ()), ("weekly", ("wk",))]
-    assert report.usage == "Usage: report [-h] {show,daily,weekly,wk} ..."
-    for left_out in ("a' \"b", "d' \"y", "w' \"k", "cannot take"):
-        assert left_out not in report.help
-    assert re.search(r"daily +Report daily\.", report.help)
-    assert re.search(r"weekly \(wk\) +Report weekly\.", report.help)
-    # The parser which the prompt uses is as it was.
-    assert list(parser.get_subparsers_action().choices) == ["show", "a' \"b", "d' \"y", "daily", "weekly", "w' \"k", "wk"]
-
-
-def test_the_subcommands_of_a_command_which_keeps_its_quotes_are_typed_as_argparse_is_given_them() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    # argparse is given "list all" with its quotation marks, so that is the name it is typed for. No word reaches the
-    # subcommand named list all without them.
-    assert {path for path in snapshot.descriptions if path.startswith("kept ")} == {'kept "list all"', "kept show"}
-    assert [each.name for each in snapshot.descriptions["kept"].subcommands] == ['"list all"', "show"]
-    assert snapshot.descriptions["kept"].usage == 'Usage: kept [-h] {"list all",show} ...'
-    quoted = snapshot_api.find_description(snapshot, 'kept "list all"')
-    assert (quoted.summary, quoted.usage) == ("List all, by a name with quotation marks in it.", 'Usage: kept "list all" [-h]')
-    with pytest.raises(snapshot_api.UnknownCommandError):
-        snapshot_api.find_description(snapshot, "kept 'list all'")  # argparse is given 'list all', with these quotes
-    # A command which takes its quotes off is read as before.
-    assert snapshot_api.find_description(snapshot, "report 'list all'").path == 'report "list all"'
-
-
-def test_subcommands_that_look_like_options_reflect_argparse_reachability(capsys: pytest.CaptureFixture[str]) -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    odd = snapshot.descriptions["odd"]
-    # -h is the parent's help option, -x an unknown option, --ver an abbreviation of two options, and -- the end of the
-    # options. argparse takes -1 as a negative number, and a lone dash and a name with a space in it as positionals.
-    if snapshot_api._subparser_consumes_separator():
-        expected = [("-h", ("expand",)), ("-x", ()), ("--ver", ()), ("--", ())]
-        assert "-h (expand)" in odd.help
-    else:
-        expected = [("expand", ())]
-        assert re.search(r"expand +Expand, by the name", odd.help)
-        for left_out in ("unknown option", "abbreviates", "ends the options"):
-            assert left_out not in odd.help
-    assert [(each.name, each.aliases) for each in odd.subcommands] == [
-        *expected,
-        ("-1", ()),
-        ("-", ()),
-        ("- x", ()),
-        ("ab", ()),
-    ]
-    assert capsys.readouterr().err == ""  # Python 3.11 reports an ambiguous abbreviation with error(), which prints
-
-
-def test_a_subcommand_name_which_argparse_reads_from_a_file_is_left_out() -> None:
-    parser = cmd2.Cmd2ArgumentParser(prog="report", fromfile_prefix_chars="@")
-    subcommands = parser.add_subparsers(title="subcommands")
-    subcommands.add_parser("@all", aliases=["all"], help="Report on all.")
-    subcommands.add_parser("show", help="Show one report.")
-    report = snapshot_api.describe_parser(parser, "report", "Reports.")["report"]
-    assert [(each.name, each.aliases) for each in report.subcommands] == [("all", ()), ("show", ())]
-
-
-def test_a_subcommand_name_which_is_not_served_as_it_is_is_left_out() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    odd = snapshot.descriptions["odd"]
-    # a\rb would be served as ab, the name of its sibling, and one would hide the other under the same path.
-    assert [each.name for each in odd.subcommands].count("ab") == 1
-    assert snapshot.descriptions["odd ab"].summary == "Report on ab."
-    assert "carriage return" not in odd.help
-
-
-def test_a_subcommand_name_which_an_ancestor_reads_from_a_file_is_left_out() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    # files has a from-file prefix, and group none, but files reads every word after it first.
-    assert [(each.name, each.aliases) for each in snapshot.descriptions["files group"].subcommands] == [("all", ())]
+        snapshot_api.find_description(snapshot, 'server "tag')  # a quotation which is never closed
 
 
 class HiddenSubcommandsApp(cmd2.Cmd):
@@ -1333,7 +1021,7 @@ def test_subcommands_whose_help_is_suppressed_together_are_left_out() -> None:
     vault = snapshot.descriptions["vault"]
     assert vault.subcommands == ()
     assert [path for path in snapshot.descriptions if path.startswith("vault")] == ["vault"]
-    assert vault.usage == "Usage: vault [-h] [--all]"
+    assert _usage(vault) == "Usage: vault [-h] [--all]"
     assert "secret" not in vault.help
     assert [command.subcommands for command in snapshot.commands if command.name == "vault"] == [()]
     with pytest.raises(snapshot_api.UnknownCommandError):
@@ -1387,25 +1075,6 @@ def test_no_more_choices_are_read_than_are_listed() -> None:
     assert (app.given.id, app.given.page) == (4000000000, 7)
 
 
-def test_first_snapshot_bounds_choices_before_a_subcommand() -> None:
-    class PickApp(cmd2.Cmd):
-        parser = cmd2.Cmd2ArgumentParser()
-        item = parser.add_argument("item", type=int)
-        parser.add_subparsers().add_parser("show")
-        item.choices = EveryNumber()
-
-        @cmd2.with_argparser(parser)
-        def do_pick(self, args: argparse.Namespace) -> None:
-            self.poutput(args.item)
-
-    app = PickApp()
-    first = snapshot_api.build_snapshot(app, 1)
-    assert first.descriptions["pick"].error is None
-    assert first.descriptions["pick"].notes == ("item: one of a fixed set of values which is not listed here; type int",)
-    assert first.descriptions["pick show"].usage == "Usage: pick item show [-h]"
-    assert run_cmd(app, "pick 4000000000 show") == (["4000000000"], [])
-
-
 class SynonymApp(cmd2.Cmd):
     """Has orate, the function of speak under a second name, which cmd2 gives the parser of speak, prog and all."""
 
@@ -1427,9 +1096,9 @@ def test_a_command_which_is_another_commands_function_is_described_by_its_own_na
     app = SynonymApp()
     snapshot = snapshot_api.build_snapshot(app, 1)
     for name in ("speak", "orate"):
-        assert snapshot.descriptions[name].usage == f"Usage: {name} [-h] [-r REPEAT] {{loudly}} ..."
+        assert _usage(snapshot.descriptions[name]) == f"Usage: {name} [-h] [-r REPEAT] {{loudly}} ..."
         assert snapshot.descriptions[name].help.startswith(f"Usage: {name} [-h]")
-        assert snapshot.descriptions[f"{name} loudly"].usage == f"Usage: {name} loudly [-h]"
+        assert _usage(snapshot.descriptions[f"{name} loudly"]) == f"Usage: {name} loudly [-h]"
     assert app.command_parsers.get(app.do_orate).prog == "speak"  # the parser which the prompt uses is as it was
 
 
@@ -1469,7 +1138,7 @@ def test_describing_choices_which_are_an_iterator_leaves_them_to_argparse() -> N
     unlisted = "one of a fixed set of values which is not listed here"
     assert power.notes == (f"MODE: {unlisted}", f"--fan: {unlisted}")
     assert "one of (choices omitted)" in power.help
-    assert power.usage == "Usage: power [-h] [--fan SPEED] MODE"
+    assert _usage(power) == "Usage: power [-h] [--fan SPEED] MODE"
 
 
 def test_help_says_when_there_is_no_description() -> None:
@@ -1477,53 +1146,6 @@ def test_help_says_when_there_is_no_description() -> None:
     for command in ("", "help"):
         with pytest.raises(snapshot_api.DescriptionUnavailableError, match="RuntimeError: a defect"):
             snapshot_api.answer_help(snapshot, command)
-
-
-def test_a_subcommand_which_no_spelling_gets_through_the_prompt_whole_is_left_out() -> None:
-    app = SpacedApp()
-    snapshot = snapshot_api.build_snapshot(app, 1)
-    # Its name has both quotation marks and a space: the prompt splits every spelling of it.
-    name, summary = "a' \"b", "Report which the prompt cannot take."
-    for typed in (name, f'"{name}"', f"'{name}'"):
-        app.ran = None
-        app.onecmd_plus_hooks(f"report {typed}")
-        assert app.ran != summary
-    assert name not in {subcommand.name for subcommand in snapshot.descriptions["report"].subcommands}
-    assert not [d for d in snapshot.descriptions.values() if d.summary == summary]
-
-
-def test_usage_and_help_name_each_subcommand_as_it_is_typed() -> None:
-    app = SpacedApp()
-    snapshot = snapshot_api.build_snapshot(app, 1)
-    spaced = snapshot.descriptions['report "list all"']
-    assert spaced.usage == 'Usage: report "list all" [-h]'
-    assert spaced.help.startswith(spaced.usage)
-    assert snapshot.descriptions["report list all"].usage == "Usage: report list all [-h]"  # the other one
-    assert snapshot.descriptions['report "per|site"'].usage == 'Usage: report "per|site" [-h]'
-    # Help would make the tab spaces, as many as reach the next tab stop: here, the name of the sibling with six.
-    tabbed = snapshot.descriptions['report "tab\there"']
-    assert tabbed.usage == 'Usage: report "tab\there" [-h]'
-    assert tabbed.help.startswith(tabbed.usage)
-    assert snapshot.descriptions['report "tab      here"'].usage == 'Usage: report "tab      here" [-h]'
-    assert snapshot.descriptions['report ""'].usage == 'Usage: report "" [-h]'
-    assert snapshot.descriptions["report today's"].usage == "Usage: report today's [-h]"
-    # A positional before the subcommands stays where argparse puts it, at every depth.
-    assert snapshot.descriptions['owner "list all"'].usage == 'Usage: owner name "list all" [-h] {x y} ...'
-    assert snapshot.descriptions['owner "list all" "x y"'].usage == 'Usage: owner name "list all" "x y" [-h]'
-    # The parsers which the prompt uses are as they were.
-    func = app.get_command_func("report")
-    assert func is not None
-    parser = app.command_parsers.get(func)
-    assert parser is not None
-    assert parser.get_subparsers_action().choices["list all"].prog == "report list all"
-
-
-def test_describing_takes_the_first_word_as_the_prompt_does_as_the_name_of_a_command() -> None:
-    snapshot = snapshot_api.build_snapshot(SpacedApp(), 1)
-    # The prompt refuses each: a quoted word is not the name of a command, nor is the path of a subcommand.
-    for typed in ('"report list" all', '"report" "list all"', "'report' show", '"report list all"'):
-        with pytest.raises(snapshot_api.UnknownCommandError, match="There is no command"):
-            snapshot_api.find_description(snapshot, typed)
 
 
 def test_describing_a_suppressed_subcommand_is_an_error_as_for_a_hidden_command() -> None:
@@ -2183,9 +1805,10 @@ def test_a_reader_always_sees_a_whole_snapshot() -> None:
     with ThreadPoolExecutor(max_workers=1) as executor:
         reading = executor.submit(read)
         try:
-            # Each rebuild describes every command, so this is the slowest test of the suite: on a slow CI runner, 100
-            # rounds took over a minute. 20 still give the reader dozens of generations to read while they change.
-            for _ in range(20):
+            # A rebuild is quick, so go on until the reader has seen the description change, however slow its thread is.
+            rounds = 0
+            while rounds < 20 or (len(seen) < 3 and not reading.done()):
+                rounds += 1
                 for line in ("load", "unload"):
                     app.onecmd_plus_hooks(line)
                     loaded[app._mcp.mcp_snapshot.generation] = line == "load"
@@ -3893,10 +3516,10 @@ def test_the_demonstration_has_every_kind_of_thing_to_describe(fleet) -> None:
     assert {"Servers", "Deployments", "Plugins", "MCP"} <= categories
     assert {"server list", "server add", "server tag add"} <= set(found)
     # Usage says which arguments are required, how many values each takes, and which exclude each other.
-    assert found["deploy"].usage == "Usage: deploy [-h] --version VERSION [--env {dev,staging,prod}] [--dry-run] service"
-    assert found["logs"].usage == "Usage: logs [-h] [-n LINES] [--follow | --since SINCE] service"
-    assert found["restart"].usage == "Usage: restart [-h] name{1..3}"
-    assert found["scale"].usage == "Usage: scale [-h] service replicas"
+    assert _usage(found["deploy"]) == "Usage: deploy [-h] --version VERSION [--env {dev,staging,prod}] [--dry-run] service"
+    assert _usage(found["logs"]) == "Usage: logs [-h] [-n LINES] [--follow | --since SINCE] service"
+    assert _usage(found["restart"]) == "Usage: restart [-h] name{1..3}"
+    assert _usage(found["scale"]) == "Usage: scale [-h] service replicas"
     # The notes say the rest: a default, a type, and values which the application supplies.
     assert found["deploy"].notes == ('--env: parser default "dev"',)
     assert found["logs"].notes == ("-n, --lines: type int; parser default 10",)
