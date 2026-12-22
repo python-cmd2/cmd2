@@ -381,8 +381,7 @@ class _DisplayProtection:
         self._main_thread = threading.main_thread().ident
         # These are used only on the main thread.
         self._depth = 0
-        self._replaced: Callable[[int, FrameType | None], Any] | None = None
-        self._held: tuple[int, FrameType | None] | None = None
+        self._other_handler = command_toolbar.OtherSigintHandler(cmd)
 
     def __enter__(self) -> None:
         if threading.get_ident() != self._main_thread:
@@ -391,41 +390,49 @@ class _DisplayProtection:
         self._cmd.sigint_protection.__enter__()
         try:
             if self._depth == 0:
-                self._replace_handler()
+                self._other_handler.hold_off()
             self._depth += 1
         except BaseException:
             # Another handler can raise until it has been replaced.
             self._cmd.sigint_protection.__exit__()
             raise
 
-    def _replace_handler(self) -> None:
-        import signal
-
-        handler = signal.getsignal(signal.SIGINT)
-        # What is not callable ignores the signal, or has it end the process.
-        if callable(handler) and handler != self._cmd.sigint_handler:
-            self._held = None
-            signal.signal(signal.SIGINT, self._hold)
-            self._replaced = handler
-
-    def _hold(self, signum: int, frame: FrameType | None) -> None:
-        self._held = (signum, frame)
-
     def __exit__(self, *args: object) -> None:
         if threading.get_ident() != self._main_thread:
             return
-        handler = None
         self._depth -= 1
-        if self._depth == 0:
-            handler, self._replaced = self._replaced, None
+        outermost = self._depth == 0
         # From here on cmd2's handler can raise, and another one once it is back in place.
         self._cmd.sigint_protection.__exit__()
-        if handler is not None:
-            import signal
+        if outermost:
+            self._other_handler.put_back()
 
-            signal.signal(signal.SIGINT, handler)
-            if self._held is not None:
-                handler(*self._held)
+    def finishing(self, step: Callable[[], None]) -> "_Finishing":
+        """Return a context manager which takes a step under protection as its block ends. Enter it twice."""
+        return _Finishing(self, step)
+
+
+class _Finishing:
+    """Take a step under signal protection as a block ends, wherever a Ctrl-C arrives, one time only.
+
+    Enter it twice, as in ``with finish, finish:``. A Ctrl-C can raise KeyboardInterrupt as Python enters any function.
+    That goes for __exit__(), as it does for whatever a finally block calls, so it can come before there is protection to
+    hold it off. The outer one takes the step when that has cut the inner one short.
+    """
+
+    def __init__(self, protection: _DisplayProtection, step: Callable[[], None]) -> None:
+        self._protection = protection
+        self._step = step
+        self._taken = False
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, *args: object) -> None:
+        with self._protection:
+            if not self._taken:
+                self._taken = True
+                self._step()
 
 
 class _PagerFailure(threading.local):
@@ -660,13 +667,17 @@ class Cmd:
         self._command_toolbar: command_toolbar.CommandToolbar | None = None
         self._display_protection = _DisplayProtection(self)
         # A temporary display reserves the terminal from before start() until stop() has restored it.
-        self._pager_condition = threading.Condition()
+        # The lock of the condition is what a with statement takes. A Ctrl-C which arrives as that enters the condition
+        # itself, which is written in Python, can leave the lock held for good. A lock written in C has no such gap.
+        self._pager_lock = threading.RLock()
+        self._pager_condition = threading.Condition(self._pager_lock)
         self._pager_display: command_toolbar.CommandToolbar | None = None
         # The thread which reserved that display, and the one starting the command toolbar while it does. Each can reach
         # suspend_bottom_toolbar() before it gives its reservation up, such as through a stream it writes to.
         self._pager_display_owner: int | None = None
         self._command_toolbar_starting: int | None = None
-        self._toolbar_suspensions = 0
+        # The threads which keep displays off the terminal, once for each time they do. It changes while the lock is held.
+        self._toolbar_suspensions: list[int] = []
         # Set once a toolbar fails to start, so the failure is reported only once
         self._command_toolbar_disabled = False
 
@@ -2235,12 +2246,14 @@ class Cmd:
 
         pager = self.pager_chop if chop else self.pager
 
-        # Share the command toolbar's display when it is running. Otherwise the pager may need its own.
+        # Share the command toolbar's display when it is running, or that of a pager which another thread has open.
+        # Otherwise the pager may need its own.
         toolbar = self._command_toolbar
         builtin_pager = None
         columns = None
         if self.use_builtin_pager and functional_terminal and can_block:
-            if toolbar is not None and toolbar is not self._pager_display and toolbar.is_active:
+            # The thread which draws a display cannot wait for itself to show a pager there
+            if toolbar is not None and toolbar.is_active and not command_toolbar.on_display_thread():
                 builtin_pager = toolbar
                 columns = toolbar.pager_columns()
             elif self._can_start_pager_display():
@@ -2477,8 +2490,11 @@ class Cmd:
                 yield
 
     @contextlib.contextmanager
-    def _suspend_pager_display(self) -> Generator[None]:
-        """Keep temporary displays off the terminal without hiding a persistent command toolbar."""
+    def _suspend_pager_display(self, *, close: bool = True) -> Generator[None]:
+        """Keep temporary displays off the terminal without hiding a persistent command toolbar.
+
+        :param close: False to leave one alone which is running already, and only let no other start
+        """
         if command_toolbar.on_display_thread():
             # A display's callbacks, such as get_bottom_toolbar(), run on its own thread, which has to keep running for
             # the display to finish starting or to close. Waiting for either here would never end. No other display can
@@ -2486,29 +2502,48 @@ class Cmd:
             yield
             return
         # A Ctrl-C can arrive at any statement which signal protection does not cover. The suspension is counted inside
-        # the try which takes it off the count, and both are done under protection. One left on the count would keep
+        # the block which takes it off the count, and both are done under protection. One left on the count would keep
         # the toolbar and the pager's own display from starting for as long as the application runs.
+        thread = threading.get_ident()
         counted = False
-        try:
-            with self._display_protection, self._pager_condition:
-                self._toolbar_suspensions += 1
+
+        def take_off_the_count() -> None:
+            if counted:
+                with self._pager_lock:
+                    self._toolbar_suspensions.remove(thread)
+                    self._pager_condition.notify_all()
+
+        finish = self._display_protection.finishing(take_off_the_count)
+        with finish, finish:
+            with self._display_protection, self._pager_lock:
+                self._toolbar_suspensions.append(thread)
                 counted = True
-            with self._pager_condition:
+            with self._pager_lock:
                 # A thread holding either reservation can get here through a stream it writes to. It must wait for
                 # neither: not for itself, nor for a thread starting the command toolbar, which waits for this thread's
                 # display to close. Such a thread writes only while its display is not running, and no other display
                 # can start until it gives its reservation up.
-                if threading.get_ident() not in (self._pager_display_owner, self._command_toolbar_starting):
+                if thread not in (self._pager_display_owner, self._command_toolbar_starting):
                     self._pager_condition.wait_for(lambda: self._command_toolbar_starting is None)
-                    self._close_pager_display()
+                    if close:
+                        self._close_pager_display()
+                    else:
+                        # One which is starting replaces the streams, as whoever calls this is about to
+                        self._pager_condition.wait_for(
+                            lambda: self._pager_display is None or self._pager_display is self._command_toolbar
+                        )
             yield
-        finally:
-            if counted:
-                with self._display_protection, self._pager_condition:
-                    self._toolbar_suspensions -= 1
+
+    def _replace_stream(self, obj: Any, name: str, stream: Any) -> None:
+        """Replace a stream, or restore one which was replaced, while a display can stop on another thread.
+
+        A display has streams of its own in place while it runs, and may have stopped since one of them was replaced.
+        """
+        with self._pager_lock:
+            setattr(obj, name, command_toolbar.without_stopped_display(stream))
 
     def _close_pager_display(self) -> None:
-        """With the condition held, ask a temporary display's owner to restore the application and streams."""
+        """With the lock held, ask a temporary display's owner to restore the application and streams."""
         if self._pager_display is not None:
             self._pager_display.pager_close_requested.set()
             self._pager_condition.wait_for(lambda: self._pager_display is None)
@@ -2543,12 +2578,25 @@ class Cmd:
         :return: False if the display could not start, or the text was not shown for a reason which
                  CommandToolbar.page() gives; True otherwise
         """
+
+        def give_up_reservation() -> None:
+            with self._pager_lock:
+                if self._pager_display is display:
+                    if display.failed and self._pager_failure.in_command is not None:
+                        self._pager_failure.in_command = True
+                    if self._command_toolbar is display:
+                        self._command_toolbar = None
+                    self._pager_display = None
+                    self._pager_display_owner = None
+                    self._pager_condition.notify_all()
+
         # A Ctrl-C can arrive at any statement which signal protection does not cover. The reservation is made inside the
-        # try which gives it up, and given up under protection. One left held would keep the next prompt waiting for it.
-        try:
+        # block which gives it up, and given up under protection. One left held would keep the next prompt waiting for it.
+        finish = self._display_protection.finishing(give_up_reservation)
+        with finish, finish:
             # A prompt may have taken the terminal while Rich rendered the output. Reserve it before
-            # starting the UI thread, without holding the condition while waiting for a render.
-            with self._pager_condition:
+            # starting the UI thread, without holding the lock while waiting for a render.
+            with self._pager_lock:
                 # Another command may have redirected its output meanwhile, or the application replaced self.stdout.
                 if not self._can_start_pager_display() or self.stdout is not display.stream:
                     return False
@@ -2562,16 +2610,6 @@ class Cmd:
                 display.write_output(text)
                 return True
             return False
-        finally:
-            with self._display_protection, self._pager_condition:
-                if self._pager_display is display:
-                    if display.failed and self._pager_failure.in_command is not None:
-                        self._pager_failure.in_command = True
-                    if self._command_toolbar is display:
-                        self._command_toolbar = None
-                    self._pager_display = None
-                    self._pager_display_owner = None
-                    self._pager_condition.notify_all()
 
     def _run_pager_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
         """Use the reserved terminal and restore it before falling back to another output method."""
@@ -2583,10 +2621,16 @@ class Cmd:
         if display.write_if_fits(text, size, chop=chop, toolbar_height=display.toolbar_rows_to_leave()):
             return True
 
-        # The display starts inside the try which stops it, so that a Ctrl-C which arrives as the protection it started
-        # under ends finds it stopped too. It would keep the terminal otherwise.
         started = False
-        try:
+
+        def stop() -> None:
+            if started:
+                display.stop()
+
+        # The display starts inside the block which stops it, so that a Ctrl-C which arrives as the protection it started
+        # under ends finds it stopped too. It would keep the terminal otherwise.
+        finish = self._display_protection.finishing(stop)
+        with finish, finish:
             with self._display_protection:
                 try:
                     display.start()
@@ -2594,12 +2638,10 @@ class Cmd:
                     self._disable_pager_display(exc)
                     return False
                 started = True
-                self._command_toolbar = display
+                with self._pager_lock:
+                    self._command_toolbar = display
+                    self._pager_condition.notify_all()
             return display.page(text, chop=chop)
-        finally:
-            if started:
-                with self._display_protection:
-                    display.stop()
 
     def _start_command_toolbar(self) -> command_toolbar.CommandToolbar | None:
         """Reserve the main application before starting the command toolbar's input reader."""
@@ -2610,7 +2652,7 @@ class Cmd:
         def give_up_reservation() -> None:
             nonlocal reserved
             if reserved:
-                with self._pager_condition:
+                with self._pager_lock:
                     self._command_toolbar_starting = None
                     self._pager_condition.notify_all()
                 reserved = False
@@ -2620,20 +2662,29 @@ class Cmd:
         # Ctrl-C finds done is undone before it goes on. A toolbar left running would keep the terminal, and a
         # reservation left held would keep the toolbar and the pager's own display from starting again.
         try:
-            with self._display_protection, self._pager_condition:
+            if (
+                self._command_toolbar_disabled
+                or self.main_session.bottom_toolbar is None
+                or not self._is_tty_session(self.main_session)
+                or self._is_dumb_terminal_session(self.main_session)
+            ):
+                return None
+            with self._display_protection, self._pager_lock:
+                # Another thread which captures or redirects the output of a command is usually done with it at once, and the
+                # command which starts would go without its toolbar for as long as it takes.
+                thread = threading.get_ident()
+                self._pager_condition.wait_for(
+                    lambda: all(other == thread for other in self._toolbar_suspensions), timeout=0.1
+                )
                 if (
                     self._command_toolbar_starting is not None
                     or (self._command_toolbar is not None and self._command_toolbar is not self._pager_display)
                     or self._toolbar_suspensions
-                    or self._command_toolbar_disabled
-                    or self.main_session.bottom_toolbar is None
-                    or not self._is_tty_session(self.main_session)
-                    or self._is_dumb_terminal_session(self.main_session)
                 ):
                     return None
                 self._command_toolbar_starting = threading.get_ident()
                 reserved = True
-            with self._pager_condition:
+            with self._pager_lock:
                 self._close_pager_display()
             with self._display_protection:
                 try:
@@ -2671,15 +2722,18 @@ class Cmd:
     @contextlib.contextmanager
     def _command_toolbar_context(self) -> Generator[None]:
         """Display the toolbar around commands launched by the interactive command loop."""
-        # The toolbar starts inside the try which stops it, so that a Ctrl-C which arrives once it is returned finds it
-        # stopped too.
         toolbar: command_toolbar.CommandToolbar | None = None
-        try:
-            toolbar = self._start_command_toolbar()
-            yield
-        finally:
+
+        def stop() -> None:
             if toolbar is not None:
                 self._stop_command_toolbar(toolbar)
+
+        # The toolbar starts inside the block which stops it, so that a Ctrl-C which arrives once it is returned finds it
+        # stopped too.
+        finish = self._display_protection.finishing(stop)
+        with finish, finish:
+            toolbar = self._start_command_toolbar()
+            yield
 
     def get_rprompt(self) -> AnyFormattedText:
         """Provide text to populate the prompt-toolkit right prompt.
@@ -3625,8 +3679,9 @@ class Cmd:
             redir_saved_state: utils.RedirectionSavedState | None = None
 
             try:
-                # Get sigint protection while we set up redirection
-                with self.sigint_protection:
+                # Get sigint protection while we set up redirection. A handler other than cmd2's is held off as well: what
+                # restores self.stdout would be lost if it raised before that has been returned.
+                with self._display_protection:
                     if py_bridge_call:
                         # Start saving command's stdout at this point
                         self.stdout.pause_storage = False  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
@@ -3722,9 +3777,9 @@ class Cmd:
 
         # The terminal is not this thread's to take. A toolbar which another thread's command shows stays, and so does a
         # pager which someone is reading. A display sets the terminal back as it stops, and none starts while the
-        # condition is held. A display's own thread, where a toolbar's callback can run a command, is in its display.
+        # lock is held. A display's own thread, where a toolbar's callback can run a command, is in its display.
         if not command_toolbar.on_display_thread():
-            with self._pager_condition:
+            with self._pager_lock:
                 if self._command_toolbar is None and self._command_toolbar_starting is None and self._pager_display is None:
                     self._restore_terminal_settings()
         return self._call_cmdfinalization_hooks(stop, statement)
@@ -3943,10 +3998,9 @@ class Cmd:
         :return: the state to restore when the command finishes
         :raises RedirectionError: if an error occurs trying to pipe or redirect
         """
-        # Let a standalone pager deliver any pending text and restore stdout before saving it.
         # Prevent a new display from borrowing stdout until _redirecting is set.
         if self.allow_redirection and statement.redirector:
-            with self._suspend_pager_display():
+            with self._suspend_pager_display(close=False):
                 return self._setup_redirection(statement)
         return self._setup_redirection(statement)
 
@@ -4097,7 +4151,7 @@ class Cmd:
                         encoding="utf-8",
                     )
 
-                self.stdout = new_stdout
+                self._replace_stream(self, "stdout", new_stdout)
                 setup_stack.pop_all()
 
                 # Keep the toolbar suspended, the UTF-8 console and the pipeline's job control until _restore_output() reaps
@@ -4124,7 +4178,7 @@ class Cmd:
 
                 redir_saved_state.redirecting = True
 
-                self.stdout = new_stdout
+                self._replace_stream(self, "stdout", new_stdout)
 
             else:
                 # Redirecting to a paste buffer
@@ -4143,7 +4197,7 @@ class Cmd:
                 new_stdout = cast(TextIO, tempfile.TemporaryFile(mode="w+"))  # noqa: SIM115
                 redir_saved_state.redirecting = True
 
-                self.stdout = new_stdout
+                self._replace_stream(self, "stdout", new_stdout)
 
                 if statement.redirector == constants.REDIRECTION_APPEND:
                     self.stdout.write(current_paste_buffer)
@@ -4172,7 +4226,7 @@ class Cmd:
                 if saved_redir_state.redirecting:
                     # Restore self.stdout first, so that a failure to end the redirection cannot leave it in place
                     redirected_stdout = self.stdout
-                    self.stdout = cast(TextIO, saved_redir_state.saved_self_stdout)
+                    self._replace_stream(self, "stdout", saved_redir_state.saved_self_stdout)
                     pipe_proc_reader = self._cur_pipe_proc_reader
 
                     # A terminal pipeline has the terminal before its consumer reads EOF, which may set its terminal modes as

@@ -12,8 +12,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator
-from concurrent.futures import Future
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from types import FrameType
 from typing import TYPE_CHECKING, Any, TextIO, TypeVar, cast
 
 from prompt_toolkit.application import Application, create_app_session, run_in_terminal
@@ -349,17 +348,52 @@ class _ContextStdoutProxy(StdoutProxy):
         return get_cwidth(_ESCAPE_RE.sub("", line))
 
 
+class OtherSigintHandler:
+    """Hold off a SIGINT handler other than cmd2's, which only cmdloop() installs, and tell it afterwards of a Ctrl-C.
+
+    Python's own handler raises KeyboardInterrupt wherever the main thread is. Only the main thread uses this, as Python
+    runs signal handlers there, and lets no other thread replace one.
+    """
+
+    def __init__(self, cmd: "Cmd") -> None:
+        """Start with no handler held off."""
+        self._cmd = cmd
+        self._handler: Callable[[int, FrameType | None], Any] | None = None
+        self._held: tuple[int, FrameType | None] | None = None
+
+    def hold_off(self) -> None:
+        """Replace the handler, unless it is cmd2's."""
+        handler = signal.getsignal(signal.SIGINT)
+        # What is not callable ignores the signal, or has it end the process.
+        if callable(handler) and handler != self._cmd.sigint_handler:
+            self._held = None
+            signal.signal(signal.SIGINT, self._hold)
+            self._handler = handler
+
+    def _hold(self, signum: int, frame: FrameType | None) -> None:
+        self._held = (signum, frame)
+
+    def put_back(self) -> None:
+        """Put back the handler which was replaced, and call it if a Ctrl-C has arrived since."""
+        handler, self._handler = self._handler, None
+        if handler is not None:
+            signal.signal(signal.SIGINT, handler)
+            if self._held is not None:
+                handler(*self._held)
+
+
 class SigintHold:
     """Hold a Ctrl-C back while the main thread does something short which an exception must not cut short.
 
     Unlike Cmd.sigint_protection, which ignores a Ctrl-C, this acts on it as the block ends.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cmd: "Cmd") -> None:
         """Start with nothing held back."""
         # Only the main thread uses these, as Python runs signal handlers there.
         self._depth = 0
         self._held: Callable[[], None] | None = None
+        self._other_handler = OtherSigintHandler(cmd)
 
     def hold(self, handle: Callable[[], None]) -> bool:
         """Keep what a signal handler has to do until the block ends.
@@ -375,15 +409,19 @@ class SigintHold:
     def __enter__(self) -> None:
         """Begin to hold a Ctrl-C back, if this is the main thread."""
         if threading.current_thread() is threading.main_thread():
+            if not self._depth:
+                self._other_handler.hold_off()
             self._depth += 1
 
     def __exit__(self, *args: object) -> None:
         """Act on a Ctrl-C which was held back."""
         if threading.current_thread() is threading.main_thread():
             self._depth -= 1
-            if not self._depth and self._held is not None:
-                handle, self._held = self._held, None
-                handle()
+            if not self._depth:
+                self._other_handler.put_back()
+                if self._held is not None:
+                    handle, self._held = self._held, None
+                    handle()
 
 
 class ToolbarStream:
@@ -393,6 +431,8 @@ class ToolbarStream:
         """Wrap a terminal stream while preserving its ordinary file attributes."""
         self.original = original
         self.proxy: StdoutProxy | None = None
+        # Whether the display has stopped, and this is of no more use
+        self.stopped = False
         # Shared with the toolbar so a write from another thread cannot land on a proxy
         # that is being closed. Such a write is accepted by the dead proxy and discarded.
         self._lock = lock
@@ -422,6 +462,13 @@ class ToolbarStream:
     def __getattr__(self, name: str) -> Any:
         """Delegate file attributes to the original terminal stream."""
         return getattr(self.original, name)
+
+
+def without_stopped_display(stream: Any) -> Any:
+    """Return the stream which a display that has stopped wrapped, or the stream itself if no such display did."""
+    while isinstance(stream, ToolbarStream) and stream.stopped:
+        stream = stream.original
+    return stream
 
 
 class _ToolbarBuffer:
@@ -477,7 +524,7 @@ class CommandToolbar:
         # A temporary display can be asked to give up the terminal even while it is starting.
         self.pager_close_requested = threading.Event()
         # The threads with a pager open in this display, the last of them on top, and how many threads are about to pause
-        # it. Both change only while the application's _pager_condition is held.
+        # it. Both change only while the application's _pager_lock is held.
         self._paging: list[int] = []
         self._pausers = 0
         # Held while the display is paused, resumed or stopped, which more than one thread can ask for. The suspensions
@@ -489,7 +536,7 @@ class CommandToolbar:
         self._context = contextvars.copy_context()
         self._thread: threading.Thread | None = None
         self._streams: list[ToolbarStream] = []
-        self.sigint_hold = SigintHold()
+        self.sigint_hold = SigintHold(cmd)
         self._proxy: StdoutProxy | None = None
         self._lock = threading.RLock()
         self._pausing = False
@@ -613,10 +660,13 @@ class CommandToolbar:
             self.stop()
             raise
 
-    @staticmethod
-    def _restore_stream(obj: Any, name: str, stream: ToolbarStream) -> None:
-        if getattr(obj, name) is stream:
-            setattr(obj, name, stream.original)
+    def _restore_stream(self, obj: Any, name: str, stream: ToolbarStream) -> None:
+        # Another thread can have replaced it meanwhile to capture or redirect a command's output. It puts back the original
+        # then, once it finds that this display has stopped.
+        with self.cmd._pager_lock:
+            stream.stopped = True
+            if getattr(obj, name) is stream:
+                setattr(obj, name, stream.original)
 
     def _resume(self) -> None:
         if self._failed:
@@ -867,15 +917,20 @@ class CommandToolbar:
 
     def _call_in_ui(self, func: Callable[[], _R]) -> _R:
         """Change UI state on its event loop, propagating failures to the command."""
-        result: Future[_R] = Future()
+        values: list[_R] = []
+        errors: list[BaseException] = []
+        # Given up once func has returned. A Ctrl-C which arrives while the main thread waits for a Future or an Event can
+        # leave the lock within it held, and the display's thread would wait for that for good. This is only a lock.
+        unanswered = threading.Lock()
+        unanswered.acquire()
 
         def call() -> None:
             try:
-                value = func()
+                values.append(func())
             except BaseException as exc:  # noqa: BLE001
-                result.set_exception(exc)
-            else:
-                result.set_result(value)
+                errors.append(exc)
+            finally:
+                unanswered.release()
 
         loop = self.app.loop
         stopped = loop is None
@@ -891,20 +946,11 @@ class CommandToolbar:
             if self._error is not None:
                 raise self._error
             raise _NotRunningError("Toolbar is not running")
-        while True:
-            try:
-                value = result.result(timeout=0.1)
-            except FutureTimeoutError:
-                if result.done():
-                    # The callback finished while this poll was expiring, or raised a
-                    # TimeoutError of its own -- indistinguishable here, because
-                    # concurrent.futures.TimeoutError is TimeoutError on Python 3.11+.
-                    # Ask the future for its outcome rather than re-raising this poll's
-                    # timeout, which would report a failure for a call that succeeded.
-                    return result.result()
-                self._check_running()
-            else:
-                return value
+        while not unanswered.acquire(timeout=0.1):
+            self._check_running()
+        if errors:
+            raise errors.pop()
+        return values.pop()
 
     def _check_running(self) -> None:
         if self._thread is None or not self._thread.is_alive():
@@ -926,9 +972,14 @@ class CommandToolbar:
             self.cmd._disable_pager_display(exc)
             return None
 
+    @property
+    def _is_for_this_thread(self) -> bool:
+        """Whether this display was started for a pager of the current thread, and not for a command or another thread."""
+        return self.cmd._pager_display is self and self.cmd._pager_display_owner == threading.get_ident()
+
     def _direct_stream(self) -> TextIO:
         """Return the stream which output written directly instead of being paged goes to."""
-        return self.cmd.stdout if self.stream is None else self.stream
+        return self.stream if self.stream is not None and self._is_for_this_thread else self.cmd.stdout
 
     def _direct_output(self, text: str) -> str:
         """Prepare the terminal text for both measurement and writing. The pager is given _pager_text() instead."""
@@ -983,7 +1034,7 @@ class CommandToolbar:
         reserved_rows = toolbar_height or int(text.endswith("\n"))
         if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop, may_continue_a_line=True):
             return False
-        if self._stack is not None and self.cmd._pager_display is self:
+        if self._stack is not None and self._is_for_this_thread:
             # A temporary display was started for the pager, and the text fits after all: the toolbar is shorter than
             # when it was last drawn, or the terminal grew. Wait for stop() to restore stdout, so that the display's
             # proxy cannot end an unfinished line as it stops.
@@ -1056,7 +1107,13 @@ class CommandToolbar:
             eager=True,
         )(self._suspend_binding)
         with self._paging_here():
-            if self._pausers or not self._show_pager(pager):
+            try:
+                shown = not self._pausers and self._show_pager(pager)
+            except _NotRunningError:
+                if self._is_for_this_thread or not self.pager_close_requested.is_set():
+                    raise
+                shown = False
+            if not shown:
                 # As from a display of the pager's own, the text is written before the next reader has the terminal.
                 self.write_output(text)
 
@@ -1103,11 +1160,17 @@ class CommandToolbar:
             self.app.renderer.request_absolute_cursor_position()
             self.app.invalidate()
 
+        # Given up once the pager has closed. It is a lock for the reason _call_in_ui() gives.
+        still_open = threading.Lock()
+        still_open.acquire()
+
         def close() -> None:
             # Switch bindings before the next key is processed, preserving
             # typeahead sent in the same terminal read as the pager's quit key.
             leave()
-            pager.closed.set()
+            if not pager.closed.is_set():
+                pager.closed.set()
+                still_open.release()
 
         pager.on_close = close
         input_ended = False
@@ -1115,11 +1178,11 @@ class CommandToolbar:
         try:
             self._call_in_ui(enter)
             try:
-                while not pager.closed.wait(0.1):
+                while not still_open.acquire(timeout=0.1):
                     self._check_running()
                     # A pager which opened over another one gives the application back that one's settings, so it closes
                     # first.
-                    if self.pager_close_requested.is_set() or (self._pausers and self._paging[-1] == threading.get_ident()):
+                    if (self.pager_close_requested.is_set() or self._pausers) and self._paging[-1] == threading.get_ident():
                         break
             except EOFError as exc:
                 if exc is self._error:
@@ -1184,44 +1247,58 @@ class CommandToolbar:
         display had paused, the main prompt would be left with them. Once it had also resumed, the pager's thread would
         wait for good for keys which no longer reach it.
         """
-        condition = self.cmd._pager_condition
         counted = False
-        try:
-            with self.cmd._display_protection, condition:
+
+        def let_pagers_open() -> None:
+            if counted:
+                with self.cmd._pager_lock:
+                    self._pausers -= 1
+
+        finish = self.cmd._display_protection.finishing(let_pagers_open)
+        with finish, finish:
+            with self.cmd._display_protection, self.cmd._pager_lock:
                 self._pausers += 1
                 counted = True
-            with condition:
+            with self.cmd._pager_lock:
                 # A thread cannot wait for a pager of its own, as when a signal handler it runs suspends the toolbar.
-                condition.wait_for(lambda: all(thread == threading.get_ident() for thread in self._paging))
+                self.cmd._pager_condition.wait_for(lambda: all(thread == threading.get_ident() for thread in self._paging))
             yield
-        finally:
-            if counted:
-                with self.cmd._display_protection, condition:
-                    self._pausers -= 1
 
     @contextlib.contextmanager
     def _paging_here(self) -> Generator[None]:
         """Keep other threads from pausing this display until the current thread has given back what its pager borrows."""
-        condition = self.cmd._pager_condition
         registered = False
-        try:
-            with self.cmd._display_protection, condition:
+
+        def let_the_display_pause() -> None:
+            if registered:
+                with self.cmd._pager_lock:
+                    self._paging.remove(threading.get_ident())
+                    self.cmd._pager_condition.notify_all()
+
+        finish = self.cmd._display_protection.finishing(let_the_display_pause)
+        with finish, finish:
+            with self.cmd._display_protection, self.cmd._pager_lock:
                 if self._proxy is None:
                     raise _NotRunningError("The display paused before the pager opened")
                 self._paging.append(threading.get_ident())
                 registered = True
             yield
-        finally:
-            if registered:
-                with self.cmd._display_protection, condition:
-                    self._paging.remove(threading.get_ident())
-                    condition.notify_all()
 
     @contextlib.contextmanager
     def suspend(self) -> Generator[None]:
         """Temporarily restore ordinary terminal access, including nested suspensions and those of several threads."""
         counted = False
-        try:
+
+        def end_suspension() -> None:
+            if counted:
+                with self._pause_lock:
+                    self._suspensions -= 1
+                    if self._resume_after_suspensions and not self._suspensions:
+                        self._resume_after_suspensions = False
+                        self._resume_unless_stopped()
+
+        finish = self.cmd._display_protection.finishing(end_suspension)
+        with finish, finish:
             with self._pagers_closed(), self.cmd._display_protection, self._pause_lock:
                 self._suspensions += 1
                 counted = True
@@ -1229,13 +1306,6 @@ class CommandToolbar:
                     self._pause()
                     self._resume_after_suspensions = True
             yield
-        finally:
-            if counted:
-                with self.cmd._display_protection, self._pause_lock:
-                    self._suspensions -= 1
-                    if self._resume_after_suspensions and not self._suspensions:
-                        self._resume_after_suspensions = False
-                        self._resume_unless_stopped()
 
     def _resume_unless_stopped(self) -> None:
         """Resume the display after a suspension, unless its command has ended meanwhile."""

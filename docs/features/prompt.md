@@ -205,8 +205,12 @@ finishes.
 
 Calls to `ppaged()` during the suspension use the [external pager](./os.md#external-pagers). If
 suspensions nest or overlap, the toolbar comes back, and the built-in pager can open its own display
-again, only after all suspensions end. A command which finishes on another thread closes no pager
-and hides no toolbar.
+again, only after all suspensions end.
+
+A command which runs on another thread closes no pager and hides no toolbar unless it suspends the
+toolbar, even if its output is captured through `PyBridge` or redirected to a file. If it calls
+`ppaged()` while the built-in pager is open, short output is printed above the pager, and longer
+output opens in a second pager on top of the first.
 
 Suspending matters for subprocesses even when they only print. While the toolbar is displayed, the
 terminal is in raw mode, so the kernel generates no signals from keystrokes. cmd2 sends `Ctrl-C` on
