@@ -8,7 +8,7 @@
       application enables the toolbar:
         - `get_bottom_toolbar()` is now also called from a background thread while a command runs.
           Keep it fast, and use a lock when it reads state which a command or another thread
-          modifies.
+          modifies. Do not run commands from it, such as through `PyBridge`.
         - `Cmd.read_input()` and `Cmd.read_secret()` now keep the toolbar visible while they wait
           for input, refreshing at the same `refresh_interval` as the main prompt. `Cmd.select()`
           still hides it, since prompt-toolkit's `choice()` offers no way to configure a refresh
@@ -19,23 +19,33 @@
           the terminal in the new `Cmd.suspend_bottom_toolbar()` context manager.
         - A line of output left unfinished when a command ends is ended there, so the next prompt
           starts on a new line.
-    - **Built-in pager.** While the bottom toolbar is running, `Cmd.ppaged()` now shows long output
-      in a pager built into cmd2, so the toolbar stays visible and refreshing instead of the
-      terminal being handed to an external pager. See the
-      [Built-in pager](docs/features/os.md#built-in-pager) documentation for its keys and known
-      limits.
+    - **Built-in pager.** `Cmd.ppaged()` can now show long output in a pager built into cmd2 instead
+      of handing the terminal to an external pager. It is the default in an application which
+      enables the bottom toolbar, where the toolbar now stays visible and refreshing while output is
+      paged, and on Windows, where the external pager (`more`) always wraps and can lose text which
+      is not ASCII. See the [Built-in pager](docs/features/os.md#built-in-pager) documentation for
+      its keys and known limits.
         - It scrolls and searches with the keys of `less`, such as `Space`/`b`, `j`/`k`, `g`/`G`,
           `/`, `?`, `n`/`N`, and `q` to close. A search finds plain text as it is typed, and has no
           regular expressions.
         - `chop=True` truncates long lines and scrolls them sideways on every platform, including
           Windows, where the default external pager (`more`) always wraps. A chopped line which goes
           on to the right is marked with `>`, as in `less`.
-        - Output which already fits on the screen is printed directly rather than paged.
+        - When the output fits on the screen, `ppaged()` prints it directly. Without a toolbar, a
+          final newline needs a row for the cursor. With `end=""`, output can use the last row and
+          the next write can continue on the same line.
         - The pager takes over the whole screen, so unlike the default `less -RXF`, it leaves none
           of the output in the terminal's scrollback once it is closed.
-        - Set `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop`
-          commands. Applications which do not enable the bottom toolbar are not affected, and use
-          the external pager as before.
+        - Set `self.use_builtin_pager = True` to use the built-in pager on any platform, with or
+          without a toolbar. Set it to `False` to use the external `pager`/`pager_chop` commands.
+          This remains the default on macOS and Linux when the toolbar is disabled.
+        - `ppaged()` uses the external pager while a prompt is waiting for input or inside
+          `suspend_bottom_toolbar()`, even without a toolbar. If the built-in pager is open on
+          another thread, suspension closes it before handing over the terminal. If the first page
+          hasn't appeared yet, cmd2 prints the text directly.
+        - If the built-in pager cannot measure or start its own display, cmd2 reports the error once
+          and uses the external pager. If the toolbar fails after startup, cmd2 uses the external
+          pager for the rest of that command.
         - A theme can change two new styles: `Cmd2Style.PAGER_SEARCH_CURRENT`, for the search match
           the pager last went to, and `Cmd2Style.PAGER_LINE_CONTINUES`, for the `>` on a chopped
           line.

@@ -1978,6 +1978,32 @@ def test_restore_termios_settings(base_app, monkeypatch, is_tty, settings_set, r
         termios_mock.tcsetattr.assert_not_called()
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
+def test_restore_termios_settings_is_left_to_a_display_on_its_own_thread(base_app, monkeypatch) -> None:
+    """A command run from the toolbar's callback finishes on the display's own thread, which reads keys in raw mode.
+
+    Restoring the settings there would leave the display a cooked terminal, so the display, which sets the terminal back
+    as it stops, is left to do it.
+    """
+    from cmd2 import command_toolbar
+
+    termios_mock = mock.MagicMock()
+    termios_mock.error = OSError
+    monkeypatch.setitem(sys.modules, "termios", termios_mock)
+    base_app._initial_termios_settings = ["dummy settings"]
+    monkeypatch.setattr(base_app.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(base_app.stdin, "fileno", lambda: 0)
+
+    def run_on_display_thread() -> None:
+        command_toolbar._display_thread.active = True
+        base_app.onecmd_plus_hooks("help")
+
+    thread = threading.Thread(target=run_on_display_thread)
+    thread.start()
+    thread.join()
+    termios_mock.tcsetattr.assert_not_called()
+
+
 def test_sigint_handler(base_app) -> None:
     # No KeyboardInterrupt should be raised when using sigint_protection
     with base_app.sigint_protection:
@@ -4838,6 +4864,28 @@ def test_ppaged_no_pager(outsim_app) -> None:
     assert out == msg + end
 
 
+@pytest.mark.parametrize("pager", ["none needed", "cannot be run"])
+def test_ppaged_prints_through_an_override_of_poutput_when_nothing_pages(request, monkeypatch, pager) -> None:
+    """An application which formats or captures its output in poutput() still gets what ppaged() prints unpaged."""
+    if pager == "none needed":
+        app = request.getfixturevalue("outsim_app")
+        shown = app.stdout.getvalue
+    else:
+        app, shown = request.getfixturevalue("paging_app")
+        app.pager = "cmd2-no-such-pager-program"
+    poutput = app.poutput
+    printed = []
+
+    def capture(*objects, **kwargs) -> None:
+        printed.append(objects)
+        poutput(*objects, **kwargs)
+
+    monkeypatch.setattr(app, "poutput", capture)
+    app.ppaged("testing...")
+    assert printed == [("testing...",)]
+    assert shown() == "testing...\n"
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="termios is not available on Windows")
 @pytest.mark.parametrize("has_tcsetpgrp", [True, False])
 def test_ppaged_terminal_restoration(outsim_app, monkeypatch, has_tcsetpgrp) -> None:
@@ -4889,7 +4937,7 @@ def test_ppaged_terminal_restoration(outsim_app, monkeypatch, has_tcsetpgrp) -> 
         os.tcsetpgrp.assert_called_once_with(0, 123)
         # SIGTTOU is blocked for this thread alone, not ignored for the whole process.
         signal_mock.pthread_sigmask.assert_any_call(signal_mock.SIG_BLOCK, {signal_mock.SIGTTOU})
-        signal_mock.signal.assert_not_called()
+        assert signal_mock.SIGTTOU not in [call.args[0] for call in signal_mock.signal.call_args_list]
 
     termios_mock.tcsetattr.assert_called_once_with(0, termios_mock.TCSANOW, dummy_settings)
 

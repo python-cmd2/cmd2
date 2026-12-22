@@ -106,6 +106,12 @@ class PyBridge:
         if echo is None:
             echo = self.cmd_echo
 
+        # Keep any display from starting while the streams are captured, since it would replace them as well.
+        with self._cmd_app._suspend_pager_display(close=False):
+            return self._run_command(command, echo=echo)
+
+    def _run_command(self, command: str, *, echo: bool) -> CommandResult:
+        """Run a command with application stdout and process stderr captured."""
         # This will be used to capture _cmd_app.stdout
         copy_cmd_stdout = StdSim(cast(TextIO | StdSim, self._cmd_app.stdout), echo=echo)
 
@@ -119,7 +125,7 @@ class PyBridge:
 
         stop = False
         try:
-            self._cmd_app.stdout = cast(TextIO, copy_cmd_stdout)
+            self._cmd_app._replace_stream(self._cmd_app, "stdout", copy_cmd_stdout)
 
             with redirect_stderr(cast(IO[str], copy_stderr)):
                 stop = self._cmd_app.onecmd_plus_hooks(
@@ -129,7 +135,8 @@ class PyBridge:
                 )
         finally:
             with self._cmd_app.sigint_protection:
-                self._cmd_app.stdout = cast(TextIO, copy_cmd_stdout.inner_stream)
+                self._cmd_app._replace_stream(self._cmd_app, "stdout", copy_cmd_stdout.inner_stream)
+                self._cmd_app._replace_stream(sys, "stderr", copy_stderr.inner_stream)
                 self.stop = stop or self.stop
 
         # Save the result

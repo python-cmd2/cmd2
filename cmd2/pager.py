@@ -472,8 +472,12 @@ def _widest_emoji(match: re.Match[str]) -> str:
     return "\u3000" if _char_width(char) == 1 else char
 
 
-def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
+def output_fits(text: str, columns: int, rows: int, *, chop: bool, may_continue_a_line: bool = False) -> bool:
     """Check rendered line heights, including wrapping and wide Unicode characters.
+
+    Text which may begin partway along a row, after a line which earlier output left unfinished, has its first line
+    given a row more to wrap onto, unless that line is empty. Whatever column it begins in, the line takes one row more
+    at most than it would from the first.
 
     What fits is written to the terminal, which can draw an emoji made of several characters on more columns
     than they take one by one, or on fewer. It is measured by the most that any terminal draws it on.
@@ -482,6 +486,8 @@ def output_fits(text: str, columns: int, rows: int, *, chop: bool) -> bool:
     Pager's widgets and key bindings, which would only be built to be thrown away.
     """
     plain = _styled_and_plain(text)[1]
+    if may_continue_a_line and plain and not plain.startswith("\n"):
+        rows -= 1
     if plain.count("\n") >= rows:
         # Every line takes a row at least, so no line needs to be measured.
         return False

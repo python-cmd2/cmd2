@@ -240,19 +240,19 @@ the entire stack trace will be displayed.
 
 If you know you are going to generate a lot of output, you may want to display it in a way that the
 user can scroll forwards and backwards through it. If you pass all of the output to be displayed in
-a single call to [ppaged][cmd2.Cmd.ppaged], it will be piped to an operating system appropriate
-shell command to page the output. On Windows, the output is piped to
-[more](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/more); on
-Unix-like operating systems like MacOS and Linux, it is piped to
-[less](https://man7.org/linux/man-pages/man1/less.1.html).
+a single call to [ppaged][cmd2.Cmd.ppaged], it is shown in a pager.
 
-While the [bottom toolbar](./prompt.md#bottom-toolbar) is running, the output is shown in an
-[built-in pager](./os.md#built-in-pager) instead, which keeps the toolbar visible.
+On Windows, and in an application which enables the [bottom toolbar](./prompt.md#bottom-toolbar),
+that is the [built-in pager](./os.md#built-in-pager) of `cmd2`, which keeps the toolbar visible.
+Elsewhere the output is piped to an external pager,
+[less](https://man7.org/linux/man-pages/man1/less.1.html). Set `self.use_builtin_pager` to choose
+one or the other yourself. The external pager is the command in `self.pager`, which on Windows is
+[more](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/more).
 
 Lines longer than the screen width are wrapped by default. Pass `chop=True` to truncate them
 instead, which suits wide tables. The rest of each line can be reached with the left and right arrow
 keys, and the built-in pager and `less` both show a `>` at the right edge of a line which has more
-to the right. The default pager on Windows, `more`, always wraps.
+to the right. The external pager of Windows, `more`, always wraps.
 
 ## Colored Output
 
