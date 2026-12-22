@@ -704,54 +704,17 @@ class StatementParser:
         :param tokens: the tokens as parsed by shlex
         :return: a new list of tokens, further split using punctuation
         """
-        # Using a set for faster lookups
-        punctuation = {*self.terminators, *constants.REDIRECTION_CHARS}
+        punctuation = "".join(re.escape(char) for char in (*self.terminators, *constants.REDIRECTION_CHARS) if len(char) == 1)
 
-        punctuated_tokens = []
+        # A run of one punctuation character, or text in which quoted sections can contain any character. A quote without
+        # its closing quote in the same token, as where shlex has ended the token at whitespace, is an ordinary character.
+        pattern = re.compile(rf"""([{punctuation}])\1*|(?:"[^"]*"|'[^']*'|[^{punctuation}])+""")
 
-        for cur_initial_token in tokens:
-            # Save tokens up to 1 character in length or quoted tokens. No need to parse these.
-            if len(cur_initial_token) <= 1 or cur_initial_token[0] in constants.QUOTES:
-                punctuated_tokens.append(cur_initial_token)
-                continue
-
-            # The token being built and the punctuation character of its run, if it is a punctuation run
-            new_token = ""
-            cur_punc = ""
-
-            # The quote character of the quoted section being scanned. shlex keeps quotes embedded in
-            # a token such as --sep=";", and punctuation inside them is literal.
-            cur_quote = ""
-
-            for cur_index, cur_char in enumerate(cur_initial_token):
-                if cur_quote:
-                    new_token += cur_char
-                    if cur_char == cur_quote:
-                        cur_quote = ""
-                    continue
-
-                # A quote only opens a quoted section when this token also contains its closing quote. shlex
-                # splits a quoted section containing whitespace into separate tokens, leaving the quotes unpaired.
-                if cur_char in constants.QUOTES and cur_initial_token.find(cur_char, cur_index + 1) != -1:
-                    if cur_punc:
-                        punctuated_tokens.append(new_token)
-                        new_token = ""
-                        cur_punc = ""
-                    cur_quote = cur_char
-                elif cur_char in punctuation:
-                    # Each run of the same punctuation character is a single token
-                    if cur_char != cur_punc:
-                        if new_token:
-                            punctuated_tokens.append(new_token)
-                            new_token = ""
-                        cur_punc = cur_char
-                elif cur_punc:
-                    punctuated_tokens.append(new_token)
-                    new_token = ""
-                    cur_punc = ""
-
-                new_token += cur_char
-
-            punctuated_tokens.append(new_token)
+        punctuated_tokens: list[str] = []
+        for token in tokens:
+            if len(token) <= 1 or token[0] in constants.QUOTES:
+                punctuated_tokens.append(token)
+            else:
+                punctuated_tokens.extend(match.group() for match in pattern.finditer(token))
 
         return punctuated_tokens

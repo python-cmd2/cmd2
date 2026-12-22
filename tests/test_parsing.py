@@ -433,6 +433,24 @@ def test_redirect_then_append(parser) -> None:
     assert statement.redirect_to == "file.txt"
 
 
+@pytest.mark.parametrize("terminator", ["^", "]", "-", "\\", "."])
+def test_split_on_punctuation_takes_any_character_as_a_terminator(terminator) -> None:
+    """A terminator can be a character which has a meaning in a regular expression."""
+    parser = StatementParser(terminators=["&", terminator, "z"])
+    line = f'ab{terminator}{terminator}c&d"{terminator}"e'
+    assert parser.split_on_punctuation([line]) == ["ab", terminator * 2, "c", "&", f'd"{terminator}"e']
+
+
+def test_split_on_punctuation_leaves_longer_terminators_whole() -> None:
+    """A terminator of several characters is recognized as a token of its own, and does not split one which has its letters."""
+    parser = StatementParser(terminators=["END", ";"])
+    assert parser.split_on_punctuation(["SEND;END"]) == ["SEND", ";", "END"]
+
+
+def test_split_on_punctuation_leaves_a_token_which_begins_with_a_quote(parser) -> None:
+    assert parser.split_on_punctuation(["'a|b'", '"a|b', '"a"|b', ""]) == ["'a|b'", '"a|b', '"a"|b', ""]
+
+
 def test_parse_embedded_quoted_punctuation(parser) -> None:
     # An option value such as --sep=";" must not end the command or start a redirection
     statement = parser.parse('export --sep=";" --filter="a|b" > "out.csv"')
