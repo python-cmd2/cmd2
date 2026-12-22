@@ -92,6 +92,13 @@
     - `@with_annotated` commands now receive a new empty list each time an `append`, `extend`, or
       `append_const` option without a default is omitted. Previously, a command which modified that
       list changed what later calls received.
+    - Quotes around part of an argument now protect redirection characters and command terminators.
+      Previously, `mycommand --opt="age>30"` wrote its output to a file named `30"`, and
+      `mycommand --opt="a|b"` tried to run `b"` as a shell command.
+        - These quotes still remain part of the argument, and whitespace between them still ends it.
+          Quote the whole value to avoid both, as in `mycommand --opt "a | b"`.
+        - A pair of apostrophes in one argument counts as quotes too, so `say don't>can't` no longer
+          redirects to a file.
     - Macros now expand correctly when an argument such as `{1}` is followed by an escaped one such
       as `{{1}}`, and when the value of an argument contains placeholder text. For example, after
       `macro create fake {1} "{{1}}"`, `fake help` now runs `help "{1}"`. Previously, it tried to
