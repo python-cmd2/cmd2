@@ -22,6 +22,7 @@ from unittest import mock
 import pytest
 from prompt_toolkit.application import create_app_session, get_app
 from prompt_toolkit.data_structures import Size
+from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.input.typeahead import get_typeahead
 from prompt_toolkit.keys import Keys
@@ -3551,69 +3552,281 @@ def test_pager_does_not_open_in_a_toolbar_which_is_about_to_be_suspended(paging_
         assert output.getvalue().count(LONG_OUTPUT) == 1
 
 
-@pytest.mark.parametrize("display", ["command toolbar", "pager"])
-def test_suspension_closes_the_pagers_of_several_threads_from_the_top(paging_app, monkeypatch, display) -> None:
-    """Each gives the application back the settings it found, which are those of the pager it opened over."""
-    app, pipe, _ = paging_app
-    ui = app.main_session.app
-
-    def settings() -> tuple:
-        return (ui.layout, ui.key_bindings, ui.full_screen, ui.renderer.full_screen, ui.editing_mode)
-
-    before = settings()
-    with background_pager(app, pipe, monkeypatch) as first, ThreadPoolExecutor() as executor:
-        below = ui.layout
-        second = executor.submit(app.ppaged, LONG_OUTPUT)
-        assert wait_while_running(lambda seconds: until(lambda: ui.layout is not below and shows_pager(ui), seconds))
-        with app.suspend_bottom_toolbar():
-            first.result(timeout=5)
-            second.result(timeout=5)
-            assert not ui.is_running
-            assert display == "command toolbar" or settings() == before
-        assert ui.is_running == (display == "command toolbar")
-        assert settings() == before
+def display_settings(ui) -> tuple:
+    """What a pager changes of the application it is shown in."""
+    return (ui.layout, ui.key_bindings, ui.full_screen, ui.renderer.full_screen, ui.editing_mode)
 
 
-@pytest.mark.parametrize("display", ["pager"])
-def test_pager_below_another_one_waits_for_that_to_close(paging_app, monkeypatch) -> None:
-    """However long the one on top takes to notice that it is to close, the one below it closes after it."""
-    app, pipe, _ = paging_app
+@contextlib.contextmanager
+def two_pagers(app, pipe, monkeypatch, closes_first) -> Iterator[tuple[Future, Future]]:
+    """Open pagers on two threads. Once both are to close, one waits for the other, "below" or "on top", to do so."""
     ui = app.main_session.app
     with background_pager(app, pipe, monkeypatch) as first, ThreadPoolExecutor() as executor:
-        display = app._command_toolbar
+        display, layout = app._command_toolbar, ui.layout
         [below] = display._paging
-        layout = ui.layout
         second = executor.submit(app.ppaged, LONG_OUTPUT)
         assert wait_while_running(lambda seconds: until(lambda: ui.layout is not layout and shows_pager(ui), seconds))
-        check_running, release = display._check_running, threading.Event()
-        looked = []
+        check_running = display._check_running
 
-        def hold_the_one_on_top() -> None:
-            if threading.get_ident() != below:
-                assert release.wait(5)
-            elif display._pausers or display.pager_close_requested.is_set():
-                looked.append(list(display._paging))
+        def check_in_order() -> None:
+            closes = display._pausers or display.pager_close_requested.is_set() or not display._thread.is_alive()
+            if closes and (threading.get_ident() == below) != (closes_first == "below"):
+                until(lambda: len(display._paging) < 2, 5)
             check_running()
 
-        monkeypatch.setattr(display, "_check_running", hold_the_one_on_top)
+        monkeypatch.setattr(display, "_check_running", check_in_order)
+        yield first, second
 
-        def suspend() -> None:
-            with app.suspend_bottom_toolbar():
-                pass
 
-        suspending = executor.submit(suspend)
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+@pytest.mark.parametrize("closes_first", ["below", "on top"])
+def test_suspension_closes_the_pagers_of_several_threads(paging_app, monkeypatch, display, closes_first) -> None:
+    """The application has its own settings back after the last of them, whichever that is."""
+    app, pipe, output = paging_app
+    ui = app.main_session.app
+    before = display_settings(ui)
+    with two_pagers(app, pipe, monkeypatch, closes_first) as pagers:
+        with app.suspend_bottom_toolbar():
+            for pager in pagers:
+                pager.result(timeout=5)
+            assert not ui.is_running
+            assert display == "command toolbar" or display_settings(ui) == before
+        assert ui.is_running == (display == "command toolbar")
+        assert display_settings(ui) == before
+    # Both were on the screen, so neither is written as well
+    assert LONG_OUTPUT not in output.getvalue()
+
+
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+@pytest.mark.parametrize("closes_first", ["below", "on top"])
+def test_display_which_fails_under_two_pagers_gives_back_its_settings(paging_app, monkeypatch, closes_first) -> None:
+    """The main prompt would be left with a pager's otherwise, such as its emacs keys for someone who uses vi's."""
+    app, pipe, _ = paging_app
+    ui = app.main_session.app
+    monkeypatch.setattr(ui, "editing_mode", EditingMode.VI)
+    with mock.patch("subprocess.Popen"), two_pagers(app, pipe, monkeypatch, closes_first) as pagers:
+        fail_display(app)
+        for pager in pagers:
+            pager.result(timeout=5)
+        # The external pager which takes over has the terminal lent to it, so the application is the main prompt's again.
+        assert ui.layout is app.main_session.layout
+        assert (ui.full_screen, ui.renderer.full_screen, ui.editing_mode) == (False, False, EditingMode.VI)
+
+
+def fail_display(app) -> None:
+    """Have the running display stop after an error, as one which the toolbar's callback raises."""
+    loop = app.main_session.app.loop
+    loop.call_soon_threadsafe(app._command_toolbar._loop_error, loop, {"exception": RuntimeError("callback failed")})
+
+
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_pagers_which_open_at_the_same_moment_close_one_by_one(paging_app, monkeypatch) -> None:
+    """The one below has the screen and the keys back then, though it was not open yet as the other thread began."""
+    app, pipe, _ = paging_app
+    ui = app.main_session.app
+    app.use_builtin_pager = True
+    show, call_in_ui = command_toolbar.CommandToolbar._show_pager, command_toolbar.CommandToolbar._call_in_ui
+    opening, both = threading.local(), threading.Barrier(2)
+
+    def note_and_show(self, pager) -> bool:
+        opening.now = True
+        return show(self, pager)
+
+    def open_together(self, func) -> object:
+        if getattr(opening, "now", False):
+            opening.now = False
+            both.wait(5)
+            if threading.get_ident() != self._paging[0]:
+                assert until(lambda: self._open_pagers, 5)
+        return call_in_ui(self, func)
+
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "_show_pager", note_and_show)
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "_call_in_ui", open_together)
+    with ThreadPoolExecutor() as executor, background_pager_which_starts(app, pipe, monkeypatch, executor) as first:
+        assert until(lambda: both.n_waiting, 5)
+        pagers = [first, executor.submit(app.ppaged, LONG_OUTPUT)]
+        display = app._command_toolbar
         try:
-            # The one below looks whether it is to close every 0.1 seconds
-            assert until(lambda: len(looked) >= 2, 5)
+            assert until(lambda: len(display._open_pagers) == 2, 5)
+            for left in (1, 0):
+                assert shows_pager(ui)
+                send_keys(app, pipe, "q")
+                assert until(lambda left=left: sum(not pager.done() for pager in pagers) == left, 5)
         finally:
-            release.set()
-        for thread in (second, first, suspending):
-            thread.result(timeout=5)
+            display.pager_close_requested.set()
+
+
+def test_command_whose_shared_display_failed_starts_none_of_its_own(plain_app, monkeypatch) -> None:
+    """The rest of the command uses the external pager, as it does on the thread which the display was started for."""
+    app, pipe, _ = plain_app
+    ui = app.main_session.app
+
+    def page_twice(_) -> None:
+        app.ppaged(LONG_OUTPUT)
+        app.ppaged(LONG_OUTPUT)
+
+    monkeypatch.setattr(app, "do_pages", page_twice, raising=False)
+    with (
+        mock.patch("subprocess.Popen") as external,
+        background_pager(app, pipe, monkeypatch) as first,
+        ThreadPoolExecutor() as executor,
+    ):
+        below = ui.layout
+        command = executor.submit(app.onecmd_plus_hooks, "pages")
+        assert wait_while_running(lambda seconds: until(lambda: ui.layout is not below and shows_pager(ui), seconds))
+        with mock.patch.object(app, "_page_on_own_display", return_value=False) as starts:
+            fail_display(app)
+            first.result(timeout=5)
+            command.result(timeout=5)
+        starts.assert_not_called()
+        assert external.call_count >= 2
+
+
+def test_output_paged_as_the_pager_of_another_thread_closes_is_written(plain_app, monkeypatch) -> None:
+    """The display ends with the pager it was started for, before anyone can have read the one which has just opened."""
+    app, pipe, output = plain_app
+    ui = app.main_session.app
+    with (
+        mock.patch("subprocess.Popen") as external,
+        background_pager(app, pipe, monkeypatch) as first,
+        ThreadPoolExecutor() as executor,
+    ):
+        display, below = app._command_toolbar, ui.layout
+        show, stop, drawn = display._show_pager, display.stop, threading.Event()
+
+        def show_late(pager) -> bool:
+            send_keys(app, pipe, "q")
+            assert until(lambda: display._paging == [threading.get_ident()], 5)
+            return show(pager)
+
+        def stop_late() -> None:
+            assert drawn.wait(5)
+            stop()
+
+        def observe(_) -> None:
+            if ui.layout is not below and shows_pager(ui):
+                drawn.set()
+
+        monkeypatch.setattr(display, "_show_pager", show_late)
+        monkeypatch.setattr(display, "stop", stop_late)
+        ui.after_render += observe
+        try:
+            second = executor.submit(app.ppaged, "\n".join(f"line {number}" for number in range(100)))
+            second.result(timeout=5)
+            first.result(timeout=5)
+        finally:
+            ui.after_render -= observe
+        external.assert_not_called()
+    assert output.getvalue().count("line 50\n") == 1
+
+
+@pytest.mark.parametrize("display", ["command toolbar", "pager"])
+def test_output_which_fits_stays_out_of_what_another_thread_captures(paging_app, monkeypatch) -> None:
+    """A third thread can replace self.stdout while a second one pages its output beside the pager of the first."""
+    app, pipe, output = paging_app
+    fits, captured = command_toolbar.CommandToolbar.write_if_fits, io.StringIO()
+
+    def write_while_captured(self, *args, **kwargs) -> bool:
+        with mock.patch.object(app, "stdout", captured):
+            return fits(self, *args, **kwargs)
+
+    with background_pager(app, pipe, monkeypatch) as paging:
+        monkeypatch.setattr(command_toolbar.CommandToolbar, "write_if_fits", write_while_captured)
+        run_on_another_thread(app.ppaged, "done")
+        send_keys(app, pipe, "q")
+        paging.result(timeout=5)
+    assert not captured.getvalue()
+    # Suspending the toolbar writes what is on its way to the terminal.
+    with app.suspend_bottom_toolbar():
+        assert output.getvalue().count("done\n") == 1
+
+
+def test_output_for_the_stream_a_display_has_wrapped_since_goes_through_the_wrapper(plain_app, monkeypatch) -> None:
+    """ppaged() can have begun just before another thread's display started, which draws on that stream."""
+    app, pipe, output = plain_app
+    with background_pager(app, pipe, monkeypatch) as paging:
+        assert app.stdout.original is output
+        with mock.patch.object(app.stdout, "write", wraps=app.stdout.write) as write:
+            run_on_another_thread(lambda: app._command_toolbar.page("done\n", chop=False, stream=output))
+        write.assert_called_once_with("done\n")
+        send_keys(app, pipe, "q")
+        paging.result(timeout=5)
+
+
+def test_output_paged_by_a_signal_handler_beside_its_threads_own_pager_is_kept(plain_app, monkeypatch) -> None:
+    """Python runs the handler while the main thread waits for the pager. All of it is written once that has closed."""
+    app, pipe, output = plain_app
+    with background_pager(app, pipe, monkeypatch) as paging:
+        display = app._command_toolbar
+        check_running, handled = display._check_running, threading.Event()
+
+        def run_handler() -> None:
+            check_running()
+            if not handled.is_set():
+                handled.set()
+                app.ppaged("status one")
+                app.ppaged("status two")
+
+        monkeypatch.setattr(display, "_check_running", run_handler)
+        assert handled.wait(5)
+        assert "status" not in output.getvalue()
+        send_keys(app, pipe, "q")
+        paging.result(timeout=5)
+    assert "status one\nstatus two\n" in output.getvalue()
+
+
+def test_input_which_arrives_as_the_display_closes_is_no_failure(plain_app, monkeypatch, capsys) -> None:
+    """On a legacy Windows console, that is the q which closed the pager being let go of.
+
+    prompt-toolkit waits for input there on a thread of the loop's executor, and starts another wait for what comes next.
+    """
+    app, pipe, _ = plain_app
+    with background_pager(app, pipe, monkeypatch) as paging:
+        display, loop = app._command_toolbar, app.main_session.app.loop
+        closing, refused = threading.Event(), []
+        shut_down = loop.shutdown_default_executor
+
+        async def shut_down_and_note(*args) -> None:
+            closing.set()
+            await shut_down(*args)
+
+        def wait_again() -> None:
+            try:
+                loop.run_in_executor(None, closing.wait, 5)
+            except RuntimeError as exc:
+                refused.append(exc)
+                raise
+
+        def wait_for_input() -> None:
+            assert closing.wait(5)
+            # The loop refuses more work once it has begun to wait for this thread
+            until(lambda: getattr(loop, "_executor_shutdown_called", True), 5)
+            loop.call_soon_threadsafe(wait_again)
+
+        monkeypatch.setattr(loop, "shutdown_default_executor", shut_down_and_note)
+        loop.call_soon_threadsafe(loop.run_in_executor, None, wait_for_input)
+        send_keys(app, pipe, "q")
+        paging.result(timeout=5)
+        assert refused
+        assert not display.failed
+    assert not capsys.readouterr().err
+
+
+def test_ctrl_c_which_was_held_back_is_dropped_if_another_one_raises_first(plain_app) -> None:
+    """Whoever goes on after the KeyboardInterrupt has been told. A later write is not to raise it again."""
+    app, _, _ = plain_app
+    hold, handled = command_toolbar.SigintHold(app), []
+    second = mock.patch.object(hold._other_handler, "put_back", side_effect=KeyboardInterrupt)
+    with second, pytest.raises(KeyboardInterrupt), hold:
+        assert hold.hold(lambda: handled.append("first"))
+    with hold:
+        pass
+    assert not handled
 
 
 @pytest.mark.parametrize("display", ["command toolbar", "pager"])
 def test_output_paged_on_another_thread_which_fits_leaves_the_pager_open(paging_app, monkeypatch) -> None:
-    """It is written above the pager, as poutput() would write it, and no external pager takes the terminal for it."""
+    """It is written as poutput() would write it, and no external pager takes the terminal for it."""
     app, pipe, output = paging_app
     with mock.patch("subprocess.Popen") as external, background_pager(app, pipe, monkeypatch) as paging:
         with mock.patch.object(app.stdout, "write", wraps=app.stdout.write) as write:
@@ -3641,8 +3854,10 @@ def test_output_paged_on_another_thread_opens_over_the_pager(paging_app, monkeyp
         below = ui.layout
         second = executor.submit(app.ppaged, LONG_OUTPUT)
         assert wait_while_running(lambda seconds: until(lambda: ui.layout is not below and shows_pager(ui), seconds))
-        send_keys(app, pipe, "q")
-        second.result(timeout=5)
+        with mock.patch.object(ui.output, "quit_alternate_screen") as leaves_the_screen:
+            send_keys(app, pipe, "q")
+            second.result(timeout=5)
+        leaves_the_screen.assert_not_called()
         assert ui.layout is below
         assert not first.done()
         send_keys(app, pipe, "q")
@@ -3659,16 +3874,6 @@ def test_output_paged_as_a_display_of_another_thread_is_to_close_is_written(plai
         ThreadPoolExecutor() as executor,
     ):
         display = app._command_toolbar
-        size, requested = display.pager_size, threading.Event()
-
-        def request_first() -> Size:
-            # The pager which is open notices within 0.1 seconds. It is not on top then, so it waits for this one.
-            result = size()
-            if threading.current_thread() is not threading.main_thread() and not requested.is_set():
-                requested.set()
-            return result
-
-        monkeypatch.setattr(display, "pager_size", request_first)
         show = display._show_pager
 
         def request_and_show(pager) -> bool:

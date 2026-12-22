@@ -209,7 +209,7 @@ again, only after all suspensions end.
 
 A command which runs on another thread closes no pager and hides no toolbar unless it suspends the
 toolbar, even if its output is captured through `PyBridge` or redirected to a file. If it calls
-`ppaged()` while the built-in pager is open, short output is printed above the pager, and longer
+`ppaged()` while the built-in pager is open, short output is there once the pager closes, and longer
 output opens in a second pager on top of the first.
 
 Suspending matters for subprocesses even when they only print. While the toolbar is displayed, the

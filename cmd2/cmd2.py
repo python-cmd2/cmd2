@@ -2299,8 +2299,9 @@ class Cmd:
 
             if builtin_pager is not None:
                 if builtin_pager is toolbar:
-                    if builtin_pager.page(output, chop=chop):
+                    if builtin_pager.page(output, chop=chop, stream=stdout):
                         return
+                    self._note_pager_failure(builtin_pager)
                 elif self._page_on_own_display(builtin_pager, output, chop=chop):
                     return
             # Either the built-in pager is not used, or its display could not start, or stopped after an error while
@@ -2582,8 +2583,7 @@ class Cmd:
         def give_up_reservation() -> None:
             with self._pager_lock:
                 if self._pager_display is display:
-                    if display.failed and self._pager_failure.in_command is not None:
-                        self._pager_failure.in_command = True
+                    self._note_pager_failure(display)
                     if self._command_toolbar is display:
                         self._command_toolbar = None
                     self._pager_display = None
@@ -2610,6 +2610,11 @@ class Cmd:
                 display.write_output(text)
                 return True
             return False
+
+    def _note_pager_failure(self, display: command_toolbar.CommandToolbar) -> None:
+        """Have the rest of the current thread's command use the external pager if this display failed."""
+        if display.failed and self._pager_failure.in_command is not None:
+            self._pager_failure.in_command = True
 
     def _run_pager_display(self, display: command_toolbar.CommandToolbar, text: str, *, chop: bool) -> bool:
         """Use the reserved terminal and restore it before falling back to another output method."""

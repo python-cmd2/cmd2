@@ -418,9 +418,10 @@ class SigintHold:
         if threading.current_thread() is threading.main_thread():
             self._depth -= 1
             if not self._depth:
+                # Taken first, as another Ctrl-C can raise from here on. It would be left for a later write to act on.
+                handle, self._held = self._held, None
                 self._other_handler.put_back()
-                if self._held is not None:
-                    handle, self._held = self._held, None
+                if handle is not None:
                     handle()
 
 
@@ -526,6 +527,11 @@ class CommandToolbar:
         # The threads with a pager open in this display, the last of them on top, and how many threads are about to pause
         # it. Both change only while the application's _pager_lock is held.
         self._paging: list[int] = []
+        # The layout and key bindings of each pager which is open, the last of them on top, and what gives the application
+        # back what the first of them changed. They change on the display's own thread, or with _pager_lock held once that
+        # thread has ended.
+        self._open_pagers: list[tuple[Layout, KeyBindings]] = []
+        self._under_pagers = contextlib.ExitStack()
         self._pausers = 0
         # Held while the display is paused, resumed or stopped, which more than one thread can ask for. The suspensions
         # which are in force are counted, and whether the first of them paused the display for the last to resume.
@@ -784,6 +790,11 @@ class CommandToolbar:
         ``_resume()`` raises it if the display has not finished starting. After that,
         ``_app_exited()`` reports it once.
         """
+        if "handle" in context and not self.app.is_running:
+            # A callback failed once the application had ended, which is no failure of the display. On a legacy Windows
+            # console, letting go of the key which closed the pager is input as well. prompt-toolkit then goes on to wait
+            # for more, which the loop refuses while it closes.
+            return
         if self._error is None:
             self._error = context.get("exception") or RuntimeError(context.get("message", "unknown error"))
         self._exit()
@@ -894,7 +905,7 @@ class CommandToolbar:
             # The text has been taken as shown, so it is written whatever else failed.
             if self._pending_output is not None:
                 text, self._pending_output = self._pending_output, None
-                self.cmd._write_pager_output(text, self._direct_stream())
+                self.cmd._write_pager_output(text, self._direct_stream(None))
 
         # Any step can fail, as writing what is left of a stream's output does once the terminal has gone away. Each is
         # still taken before the error is raised, so the main prompt's application and the streams are given back.
@@ -977,14 +988,20 @@ class CommandToolbar:
         """Whether this display was started for a pager of the current thread, and not for a command or another thread."""
         return self.cmd._pager_display is self and self.cmd._pager_display_owner == threading.get_ident()
 
-    def _direct_stream(self) -> TextIO:
-        """Return the stream which output written directly instead of being paged goes to."""
-        return self.stream if self.stream is not None and self._is_for_this_thread else self.cmd.stdout
+    def _direct_stream(self, stream: TextIO | None) -> TextIO:
+        """Return what to write to for output which is written directly instead of being paged.
 
-    def _direct_output(self, text: str) -> str:
+        :param stream: the stream which the output is for, or None for the one this display was started with
+        """
+        if stream is None:
+            stream = self.cmd.stdout if self.stream is None else self.stream
+        # The display can have wrapped it since. Text written to the wrapper goes above the display.
+        # A ToolbarStream takes the place of a stream without being one to a type checker.
+        return next((cast(TextIO, wrapper) for wrapper in self._streams if wrapper.original is stream), stream)
+
+    def _direct_output(self, text: str, stream: TextIO) -> str:
         """Prepare the terminal text for both measurement and writing. The pager is given _pager_text() instead."""
         text = writable(text, styled=not is_legacy_console(self.app.output))
-        stream = self._direct_stream()
         encoding = getattr(stream, "encoding", None)
         if not isinstance(encoding, str) or text.isascii():
             return text
@@ -1022,13 +1039,17 @@ class CommandToolbar:
                     return text.encode(encoding, errors="backslashreplace").decode(encoding)
         return text
 
-    def write_output(self, text: str) -> None:
+    def write_output(self, text: str, stream: TextIO | None = None) -> None:
         """Write the captured text safely, stripping styles on legacy consoles."""
-        self.cmd._write_pager_output(self._direct_output(text), self._direct_stream())
+        stream = self._direct_stream(stream)
+        self.cmd._write_pager_output(self._direct_output(text, stream), stream)
 
-    def write_if_fits(self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0) -> bool:
+    def write_if_fits(
+        self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0, stream: TextIO | None = None
+    ) -> bool:
         """Write text directly if it fits with room for the toolbar and cursor."""
-        text = self._direct_output(text)
+        stream = self._direct_stream(stream)
+        text = self._direct_output(text, stream)
         # output_fits() drops the final newline. The cursor can share the first toolbar row. Earlier output, which need
         # not have gone through cmd2, may have left the cursor partway along its row, where the text's first line begins.
         reserved_rows = toolbar_height or int(text.endswith("\n"))
@@ -1037,17 +1058,19 @@ class CommandToolbar:
         if self._stack is not None and self._is_for_this_thread:
             # A temporary display was started for the pager, and the text fits after all: the toolbar is shorter than
             # when it was last drawn, or the terminal grew. Wait for stop() to restore stdout, so that the display's
-            # proxy cannot end an unfinished line as it stops.
-            self._pending_output = text
+            # proxy cannot end an unfinished line as it stops. A signal handler can have paged some while the pager is open.
+            self._pending_output = (self._pending_output or "") + text
         else:
-            self.cmd._write_pager_output(text, self._direct_stream())
+            self.cmd._write_pager_output(text, stream)
         return True
 
-    def page(self, text: str, *, chop: bool) -> bool:
+    def page(self, text: str, *, chop: bool, stream: TextIO | None = None) -> bool:
         """Show a pager above the same toolbar without starting another input reader.
 
         :param text: what to show, rendered for a terminal of pager_columns() columns
         :param chop: True to cut lines off at the edge of the screen, False to wrap them
+        :param stream: where the text goes if it is written directly. None for the stream which the display was started
+                       with, or cmd.stdout for the command toolbar.
         :return: False if the display failed or gave up the terminal before showing the text.
                  The caller then needs to deliver the text another way. True otherwise.
         """
@@ -1055,7 +1078,7 @@ class CommandToolbar:
         if size is None:
             return False
         try:
-            self._page(text, size, chop=chop)
+            self._page(text, size, chop=chop, stream=stream)
         except BaseException as exc:
             if exc is self._error:
                 # The display stopped after an error of its own, such as one from the toolbar's callback, and has
@@ -1074,7 +1097,7 @@ class CommandToolbar:
             raise
         return True
 
-    def _page(self, text: str, size: Size, *, chop: bool) -> None:
+    def _page(self, text: str, size: Size, *, chop: bool, stream: TextIO | None) -> None:
         """Write the text if it fits on the screen, and show it in a pager until that is closed if not."""
 
         def measure_toolbar() -> int:
@@ -1095,7 +1118,7 @@ class CommandToolbar:
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.
         toolbar_height = self._call_in_ui(measure_toolbar)
-        if self.write_if_fits(text, size, chop=chop, toolbar_height=toolbar_height):
+        if self.write_if_fits(text, size, chop=chop, toolbar_height=toolbar_height, stream=stream):
             return
 
         pager = Pager(self._pager_text(text), chop=chop)
@@ -1115,7 +1138,7 @@ class CommandToolbar:
                 shown = False
             if not shown:
                 # As from a display of the pager's own, the text is written before the next reader has the terminal.
-                self.write_output(text)
+                self.write_output(text, stream)
 
     def _show_pager(self, pager: Pager) -> bool:
         """Show a pager until it is closed, by its reader or for another thread which is about to pause the display.
@@ -1123,42 +1146,31 @@ class CommandToolbar:
         :param pager: a pager which has not been shown
         :return: False if the display is to pause and the pager has not been drawn, True otherwise
         """
-        layout = Layout(HSplit([pager.container, self.toolbar]), focused_element=pager.text)
-        previous = (self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen)
-        entered = False
-        # Open for as long as the pager has a screen of its own to draw on and erase.
-        own_screen = contextlib.ExitStack()
+        opened = (Layout(HSplit([pager.container, self.toolbar]), focused_element=pager.text), pager.bindings)
 
         def enter() -> None:
-            nonlocal entered
             if self.pager_close_requested.is_set():
                 raise _NotRunningError("The terminal was requested before the pager opened")
-            entered = True
             # A display started for the pager is on the alternate screen already, and stays there.
             self.app.renderer.erase(leave_alternate_screen=False)
-            own_screen.enter_context(erasing_from_the_second_column(self.app.renderer))
-            own_screen.enter_context(moving_down_without_line_breaks(self.app.renderer))
-            self.app.layout = layout
-            self.app.key_bindings = pager.bindings
-            self.app.editing_mode = EditingMode.EMACS
-            self.app.full_screen = self.app.renderer.full_screen = True
+            self._open_pagers.append(opened)
+            if len(self._open_pagers) == 1:
+                self._lend_to_pagers()
+            self.app.layout, self.app.key_bindings = opened
             self.app.invalidate()
 
         def leave() -> None:
-            nonlocal entered
-            if not entered:
-                return
-            entered = False
-            try:
-                # Only the command toolbar's display goes back to the screen the pager was opened from.
-                self.app.renderer.erase(leave_alternate_screen=not previous[3])
-            finally:
-                own_screen.close()
-            self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
-            self.app.renderer.full_screen = self.app.full_screen
-            self._forget_merged_bindings()
-            self.app.renderer.request_absolute_cursor_position()
-            self.app.invalidate()
+            if self._open_pagers and self._open_pagers[-1] is opened:
+                try:
+                    # Only the command toolbar's display goes back to the screen the pager was opened from.
+                    last = len(self._open_pagers) == 1
+                    self.app.renderer.erase(leave_alternate_screen=last and self.cmd._pager_display is not self)
+                finally:
+                    self._forget_pager(opened)
+                self.app.renderer.request_absolute_cursor_position()
+                self.app.invalidate()
+            else:
+                self._forget_pager(opened)
 
         # Given up once the pager has closed. It is a lock for the reason _call_in_ui() gives.
         still_open = threading.Lock()
@@ -1180,9 +1192,7 @@ class CommandToolbar:
             try:
                 while not still_open.acquire(timeout=0.1):
                     self._check_running()
-                    # A pager which opened over another one gives the application back that one's settings, so it closes
-                    # first.
-                    if (self.pager_close_requested.is_set() or self._pausers) and self._paging[-1] == threading.get_ident():
+                    if self.pager_close_requested.is_set() or self._pausers:
                         break
             except EOFError as exc:
                 if exc is self._error:
@@ -1206,10 +1216,8 @@ class CommandToolbar:
                     stopped = True
             if stopped:
                 # The application's shutdown already reset the renderer.
-                own_screen.close()
-                self.app.layout, self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
-                self.app.renderer.full_screen = self.app.full_screen
-                self._forget_merged_bindings()
+                with self.cmd._pager_lock:
+                    self._forget_pager(opened)
 
         # Check after leaving the layout so a pending redraw cannot race this decision.
         # Each pager has a fresh window whose render_info is unset until it is drawn. A display whose input ended
@@ -1221,7 +1229,37 @@ class CommandToolbar:
                 # The text has not been shown, and page() has it delivered another way.
                 raise EOFError
             return not self._pausers
-        return True
+        # The thread which this display was started for can be done with it just as another one opens a pager there. Nobody
+        # has asked for the terminal then, nor closed that pager, so its text counts as not shown.
+        borrowed = self.cmd._pager_display is self and not self._is_for_this_thread
+        return pager.closed.is_set() or self.pager_close_requested.is_set() or not (borrowed and self._pausers)
+
+    def _lend_to_pagers(self) -> None:
+        """Set the application up for pagers, until the last of them has closed."""
+        renderer = self.app.renderer
+        lent = self._under_pagers
+        for name in ("layout", "key_bindings", "editing_mode", "full_screen"):
+            lent.callback(setattr, self.app, name, getattr(self.app, name))
+        lent.callback(setattr, renderer, "full_screen", self.app.full_screen)
+        # Pagers have a screen of their own to draw on and erase.
+        lent.enter_context(erasing_from_the_second_column(renderer))
+        lent.enter_context(moving_down_without_line_breaks(renderer))
+        self.app.editing_mode = EditingMode.EMACS
+        self.app.full_screen = renderer.full_screen = True
+
+    def _forget_pager(self, opened: tuple[Layout, KeyBindings]) -> None:
+        """Give the application to the pager which is on top without this one, or back to the display after the last.
+
+        The pagers of several threads can open at the same moment, and close in any order.
+        """
+        if opened not in self._open_pagers:
+            return
+        self._open_pagers.remove(opened)
+        if self._open_pagers:
+            self.app.layout, self.app.key_bindings = self._open_pagers[-1]
+        else:
+            self._under_pagers.close()
+        self._forget_merged_bindings()
 
     def _forget_merged_bindings(self) -> None:
         """Have prompt-toolkit let go of the key bindings it has merged, once a pager's are among them.
