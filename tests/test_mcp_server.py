@@ -5,7 +5,9 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import http.client
 import importlib.util
+import inspect
 import io
 import itertools
 import json
@@ -209,6 +211,25 @@ def test_argument_note_of_an_awkward_shape() -> None:  # Review Focus 5
     assert styled == '--color: one of red; parser default "red"'  # Review Focus 3
     positional = _note("\x1b[1mcolor\x1b[0m", default="x", nargs="?")
     assert positional == 'color: parser default "x"'
+
+
+def test_note_gives_the_default_of_an_option_which_takes_no_value() -> None:
+    # Neither usage nor help shows any of these.
+    assert _note("--color", action=argparse.BooleanOptionalAction, default=True) == "--color, --no-color: parser default true"
+    assert (
+        _note("--color", action=argparse.BooleanOptionalAction, default=False) == "--color, --no-color: parser default false"
+    )
+    assert _note("--fast", action="store_const", const="fast", default="slow") == '--fast: parser default "slow"'
+    assert _note("-v", action="count", default=2) == "-v: parser default 2; may be given more than once"
+    assert _note("--on", action="store_true", default=True) == "--on: parser default true"
+
+
+def test_note_leaves_out_the_default_of_a_plain_flag() -> None:
+    assert _note("--on", action="store_true") is None
+    assert _note("--off", action="store_false") is None
+    assert _note("--const", action="store_const", const=True, default=False) is None
+    assert _note("--either", action=argparse.BooleanOptionalAction) is None  # it has none
+    assert _note("-v", action="count", default=0) == "-v: may be given more than once"
 
 
 class ParserApp(cmd2.Cmd):
@@ -628,7 +649,7 @@ class SnapshotApp(ParserApp):
         pass
 
     @cmd2.with_annotated
-    def do_scale(self, service: str, replicas: int) -> None:
+    def do_scale(self, service: str, replicas: int, wait: bool = True) -> None:
         pass
 
     def do_secret(self, _: cmd2.Statement) -> None:
@@ -647,6 +668,10 @@ class SnapshotApp(ParserApp):
 
     def help_status(self) -> None:
         pass
+
+
+def _own_help(name: str) -> str:
+    return f'The application prints its own help for it. To read that, type "help {name}" at the prompt.'
 
 
 def _names(snapshot: Any) -> set[str]:
@@ -681,7 +706,7 @@ def test_snapshot_commands_with_no_parser() -> None:
     snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
     status = snapshot.descriptions["status"]
     assert (status.has_parser, status.notes, status.summary) == (False, (), "Show the status.")
-    assert status.help == "Show the status.\n\nNothing is contacted."
+    assert status.help == f"Show the status.\n\nNothing is contacted.\n\n{_own_help('status')}"
     assert snapshot.descriptions["note"].has_parser is False
     bare = snapshot.descriptions["bare"]  # Review Focus 5
     assert (bare.summary, bare.help, bare.error) == ("", "", None)
@@ -689,8 +714,8 @@ def test_snapshot_commands_with_no_parser() -> None:
 
 def test_snapshot_annotated_command() -> None:
     scale = snapshot_api.build_snapshot(SnapshotApp(), 1).descriptions["scale"]
-    assert _usage(scale) == "Usage: scale [-h] service replicas"
-    assert scale.notes == ("replicas: type int",)
+    assert _usage(scale) == "Usage: scale [-h] [--wait | --no-wait] service replicas"
+    assert scale.notes == ("replicas: type int", "--wait, --no-wait: parser default true")
 
 
 def test_snapshot_leaves_out_hidden_and_disabled_commands() -> None:
@@ -718,7 +743,7 @@ def test_multiline_rules_only_name_published_commands() -> None:
     app.disable_command("gated", "disabled")
     snapshot = snapshot_api.build_snapshot(app, 1, leave_out=["bare"])
     assert snapshot.typing.multiline_commands == ("note",)
-    assert "over several lines, until a terminator: note\n" in snapshot_api.answer_help(snapshot)
+    assert "over several lines, until a terminator or a blank line: note\n" in snapshot_api.answer_help(snapshot)
 
 
 def test_command_lookup_errors_are_reported_without_losing_other_descriptions() -> None:
@@ -835,9 +860,51 @@ def test_help_with_no_command_lists_what_else_can_be_typed_and_how() -> None:
     rules = text[text.index("Typing a command line:") :].splitlines()
     assert rules[1:] == [
         "  A command ends at the end of its line, or at a terminator: ;",
-        "  These commands go on over several lines, until a terminator: note",
+        "  These commands go on over several lines, until a terminator or a blank line: note",
         '  Output can be redirected: "> file", ">> file" and "| shell command".',
     ]
+
+
+def test_help_lists_no_shortcut_to_a_command_which_it_leaves_out() -> None:
+    shortcuts = {"!": "shell", "@": "run_script", "?": "help", "+": "status now", "-": "short", "=": "twice 1", "%": "note"}
+    app = SnapshotApp(shortcuts=shortcuts)
+    app.onecmd_plus_hooks("alias create short status")
+    app.onecmd_plus_hooks("macro create twice {1} {1}")
+    app.hidden_commands.append("shell")
+    app.disable_command("run_script", "not now")
+    snapshot = snapshot_api.build_snapshot(app, 1, leave_out=["note"])
+    listed = {each.shortcut: each.command for each in snapshot.shortcuts}
+    assert listed == {"?": "help", "+": "status now", "-": "short", "=": "twice 1"}
+
+
+def test_help_gives_each_command_one_line_of_the_list() -> None:
+    def fails() -> cmd2.Cmd2ArgumentParser:
+        raise RuntimeError("a defect\nover two lines")
+
+    class LinesApp(cmd2.Cmd):
+        def do_two(self, _: cmd2.Statement) -> None:
+            """Show the first line,
+            and the second.
+
+            This is another paragraph.
+            """
+
+        @cmd2.with_argparser(fails)
+        def do_wrong(self, _: argparse.Namespace) -> None:
+            pass
+
+    listed = [line.split(None, 1) for line in _overview(LinesApp()).splitlines() if line.startswith("  ")]
+    assert ["two", "Show the first line, and the second. (free-form arguments)"] in listed
+    assert ["wrong", "This command could not be described: RuntimeError: a defect over two lines"] in listed
+
+
+def test_help_says_that_a_blank_line_ends_a_multiline_command() -> None:
+    # It always does: a client which did not know would suggest a statement which runs before it is finished.
+    lines = _overview(SnapshotApp(multiline_commands=["note"])).splitlines()
+    assert "  These commands go on over several lines, until a terminator or a blank line: note" in lines
+    lines = _overview(SnapshotApp(multiline_commands=["note"], terminators=[])).splitlines()
+    assert "  These commands go on over several lines, until a blank line: note" in lines
+    assert "  A command ends at the end of its line" in lines
 
 
 def test_help_with_no_command_leaves_out_the_sections_which_are_empty() -> None:
@@ -912,9 +979,37 @@ def test_help_for_a_command_names_its_subcommands() -> None:
 def test_help_for_a_command_with_no_parser_is_its_docstring() -> None:
     snapshot = snapshot_api.build_snapshot(SnapshotApp(), 1)
     free_form = "It has no argument parser: everything typed after its name is given to it as text."
-    assert snapshot_api.answer_help(snapshot, "status") == f"Show the status.\n\nNothing is contacted.\n\n{free_form}"
+    assert snapshot_api.answer_help(snapshot, "note") == f"Keep a note.\n\n{free_form}"
     assert snapshot_api.answer_help(snapshot, "bare") == f'"bare" has no help text.\n\n{free_form}'
     assert snapshot_api.answer_help(snapshot, "broken") == "This command could not be described: RuntimeError: boom"
+
+
+def test_help_says_where_to_read_what_a_help_function_prints() -> None:
+    class HelpFunctionsApp(cmd2.Cmd):
+        """At the prompt, "help undocumented" and "help topic" print what these functions print."""
+
+        def do_undocumented(self, _: cmd2.Statement) -> None:
+            pass
+
+        def help_undocumented(self) -> None:
+            raise AssertionError("the help function was called")
+
+        def help_topic(self) -> None:
+            raise AssertionError("the help function was called")
+
+        @cmd2.with_argparser(cmd2.Cmd2ArgumentParser(description="Parsed."))
+        def do_parsed(self, _: argparse.Namespace) -> None:
+            pass
+
+        def help_parsed(self) -> None:
+            """Never used: "help parsed" prints the help of the parser."""
+
+    snapshot = snapshot_api.build_snapshot(HelpFunctionsApp(), 1)
+    undocumented = snapshot_api.answer_help(snapshot, "undocumented")
+    assert undocumented.startswith(f"{_own_help('undocumented')}\n\nIt has no argument parser")
+    assert "no help text" not in undocumented
+    assert snapshot_api.answer_help(snapshot, " topic ") == f'"topic" is a help topic, not a command. {_own_help("topic")}'
+    assert "prints its own help" not in snapshot_api.answer_help(snapshot, "parsed")
 
 
 def test_help_says_first_that_the_description_is_out_of_date() -> None:
@@ -1255,6 +1350,94 @@ def test_a_blank_line_and_a_syntax_error_publish_once(line: str) -> None:
     first = app._mcp.mcp_snapshot.generation
     app.onecmd_plus_hooks(line)
     assert (app._mcp.mcp_snapshot.generation, app._mcp._mcp_depth) == (first + 1, 0)
+
+
+@contextlib.contextmanager
+def _ctrl_c_as_a_command_ends(app: Any, depth: int) -> Iterator[list[bool]]:
+    """Press Ctrl-C once, as a command at a depth of commands is about to record that it has ended."""
+    source, first = inspect.getsourcelines(cmd2.Cmd.onecmd_plus_hooks)
+    target = max(first + number for number, text in enumerate(source) if text.strip().startswith("mcp._mcp_depth"))
+    pressed: list[bool] = []
+
+    def trace(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code is not cmd2.Cmd.onecmd_plus_hooks.__code__:
+            return None
+        if event == "line" and frame.f_lineno == target and app._mcp._mcp_depth == depth and not pressed:
+            pressed.append(True)
+            app.sigint_handler(signal.SIGINT, None)  # raises KeyboardInterrupt, as it does where the signal arrives
+        return trace
+
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        yield pressed
+    finally:
+        sys.settrace(previous)
+
+
+def test_ctrl_c_as_an_inner_command_ends_does_not_freeze_the_description(tmp_path: Path) -> None:
+    script = tmp_path / "script.txt"
+    script.write_text("shortcuts\n", encoding="utf-8")
+    app = RebuildApp()
+    app.mcp_start()
+    with _ctrl_c_as_a_command_ends(app, depth=2) as pressed:
+        app.onecmd_plus_hooks(f"run_script {su.quote(str(script))}")
+    assert pressed
+    assert app._mcp._mcp_depth == 0
+    app.onecmd_plus_hooks("load")
+    assert "extra" in _listed(app)
+
+
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_ctrl_c_which_ends_the_loop_does_not_freeze_the_next_one() -> None:
+    app = RebuildApp(stdin=io.StringIO("shortcuts\n"))
+    with _ctrl_c_as_a_command_ends(app, depth=1) as pressed, pytest.raises(KeyboardInterrupt):
+        app.cmdloop()
+    assert pressed
+    assert app._mcp._mcp_depth == 0
+
+
+def test_a_command_on_another_thread_does_not_hold_back_the_description() -> None:
+    class WatchApp(RebuildApp):
+        def do_watch(self, _: cmd2.Statement) -> None:
+            self.watching.set()
+            assert self.finish.wait(10)
+
+    app = WatchApp()
+    app.watching, app.finish = threading.Event(), threading.Event()
+    app.mcp_start()
+    built_on = []
+    build = app._mcp._mcp_build
+    app._mcp._mcp_build = lambda: (built_on.append(threading.get_ident()), build())[1]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        watch = executor.submit(app.onecmd_plus_hooks, "watch")
+        try:
+            assert app.watching.wait(10)
+            app.onecmd_plus_hooks("load")
+            assert "extra" in _listed(app)  # while watch still runs
+        finally:
+            app.finish.set()
+        watch.result(timeout=10)
+        app._mcp._mcp_loops += 1  # as in a command loop: a start from another thread builds nothing either
+        executor.submit(app.mcp_start).result(timeout=10)
+        app._mcp._mcp_loops -= 1
+    assert built_on == [threading.get_ident()]  # parsers are only read where the application uses them
+
+
+def test_commands_refresh_the_description_on_the_thread_which_started_the_server() -> None:
+    app = RebuildApp()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(app.mcp_start).result(timeout=10)
+        executor.submit(app.onecmd_plus_hooks, "load").result(timeout=10)
+    assert "extra" in _listed(app)
+
+
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_commands_refresh_the_description_on_the_thread_of_the_loop() -> None:
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        app = executor.submit(RebuildApp, stdin=io.StringIO("load\n")).result(timeout=10)
+    app.cmdloop()
+    assert "extra" in _listed(app)
 
 
 @pytest.mark.parametrize("registered", ["during construction", "after"])
@@ -2126,6 +2309,15 @@ def serving(sdk: None) -> Iterator[Any]:
     assert app.mcp_url is not None, app.mcp_status()
     yield app
     app.mcp_stop()
+
+
+def test_a_client_is_refused_a_stream_which_would_hold_up_the_stop(serving) -> None:
+    # A client of the TypeScript SDK asks for one with GET once it has connected. Before version 2.4 of the Python SDK, the
+    # server opened it and never sent anything, and quitting waited out the whole timeout for it to end.
+    client = http.client.HTTPConnection("127.0.0.1", serving._mcp._mcp_run.port, timeout=10)
+    with contextlib.closing(client):
+        client.request("GET", "/mcp", headers={"Accept": "text/event-stream"})
+        assert client.getresponse().status == 405
 
 
 class ProbeApp(LoopApp):

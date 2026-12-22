@@ -3739,10 +3739,12 @@ class Cmd:
         previous_pager_failure = self._pager_failure.in_command
         self._pager_failure.in_command = False
 
-        mcp = self._mcp
-        if mcp is not None:
-            mcp._mcp_depth += 1
+        mcp = self._mcp if self._mcp is not None and self._mcp.on_command_thread() else None
+        mcp_depth = mcp._mcp_depth if mcp is not None else 0
         try:
+            if mcp is not None:
+                mcp._mcp_depth = mcp_depth + 1
+
             # Convert the line into a Statement
             statement = self._input_line_to_statement(line)
 
@@ -3854,7 +3856,8 @@ class Cmd:
             finally:
                 self._pager_failure.in_command = previous_pager_failure
                 if mcp is not None:
-                    mcp._mcp_depth -= 1
+                    # Not one less than it is: where Ctrl-C came just before a nested command got here, it is one too many.
+                    mcp._mcp_depth = mcp_depth
                     mcp._mcp_rebuild()
 
         return stop

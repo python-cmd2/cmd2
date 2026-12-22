@@ -59,7 +59,8 @@ The `help` tool takes one optional argument, `command`.
   current definitions of aliases and macros, and the rules for entering command lines.
 - With a command or subcommand path such as `server tag add`, it returns that command's usage and
   help text, as `help server tag add` shows them at the prompt. For commands without a parser, it
-  returns the docstring.
+  returns the docstring. It never calls a `help_*()` method, whose text may be computed. For a
+  command or a help topic which has one, it says to type `help` and the name at the prompt.
 
 Help text does not say everything about an argument. After a command's help, the tool adds a line
 for each argument about which something is missing: choices that a metavar hides, the type, the
@@ -109,19 +110,20 @@ change to the parser's arguments, groups, subcommands, usage, description, or ep
 parser class overrides `format_help()` to add text which changes by itself, clients keep seeing the
 text from the first time.
 
-Hidden, disabled, and explicitly excluded commands are omitted from command discovery. The listener
-binds to IPv4 loopback and has no authentication. Other users and processes on the same machine can
-read the published metadata, including help text, parser defaults, and alias and macro expansions.
-Check those values for secrets before enabling discovery. Excluding a command does not redact an
-alias or macro that mentions it.
+Hidden, disabled, and explicitly excluded commands are omitted from command discovery, and so are
+shortcuts to them. The listener binds to IPv4 loopback and has no authentication. Other users and
+processes on the same machine can read the published metadata, including help text, parser defaults,
+and alias and macro expansions. Check those values for secrets before enabling discovery. Excluding
+a command does not redact an alias or macro that mentions it.
 
 ## Embedded command loops
 
 An application that supplies its own loop can manage the listener explicitly. Configure a port when
 constructing the application, then call `mcp_start()` on the command thread so it can read the
-application's parsers. Run commands through `onecmd_plus_hooks()` to refresh the snapshot after each
-command. When you start the listener yourself, you also own its shutdown, including if you call
-`cmdloop()` while it is running.
+application's parsers. Run commands through `onecmd_plus_hooks()` on that thread to refresh the
+snapshot after each command. Commands which run on another thread do not refresh it. When you start
+the listener yourself, you also own its shutdown, including if you call `cmdloop()` while it is
+running.
 
 ```python
 import cmd2

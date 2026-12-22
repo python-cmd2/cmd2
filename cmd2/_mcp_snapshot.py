@@ -19,6 +19,7 @@ from rich.text import Text
 from . import string_utils as su
 from . import utils
 from .argparse_utils import Cmd2ArgumentParser
+from .constants import HELP_FUNC_PREFIX
 from .parsing import shlex_split
 from .rich_utils import Cmd2HelpFormatter, HelpFormatterRenderable
 
@@ -117,6 +118,13 @@ def _shown_name(action: argparse.Action) -> str:
     return plain_text(action.dest if metavar is None else metavar)
 
 
+def _is_plain_flag(action: argparse.Action) -> bool:
+    """Return whether an option is simply off, or not counted, unless it is given, so that its default says nothing."""
+    if isinstance(action, argparse._StoreConstAction):  # store_true and store_false are two of these
+        return isinstance(action.const, bool) and action.default is (not action.const)
+    return isinstance(action, argparse._CountAction) and action.default == 0
+
+
 def argument_note(action: argparse.Action, listed: tuple[tuple[str, ...] | None, bool] | None = None) -> str | None:
     """Return one line which says what help leaves out about an argument, or None where help says it all.
 
@@ -144,8 +152,7 @@ def argument_note(action: argparse.Action, listed: tuple[tuple[str, ...] | None,
     if type_name is not None:
         parts.append(f"type {type_name}")
     default = _default_text(action)
-    # A flag which takes no value (store_true, count) has a default which says nothing that usage does not.
-    if default is not None and action.nargs != 0 and "%(default)" not in help_text:
+    if default is not None and not _is_plain_flag(action) and "%(default)" not in help_text:
         parts.append(f"parser default {default}")
     if isinstance(action, _REPEATABLE_ACTIONS):
         parts.append("may be given more than once")
@@ -506,6 +513,11 @@ def _unparsed_description(path: str, summary: str, help_text: str, error: str | 
     )
 
 
+def _own_help(name: str) -> str:
+    """Say where to read what a help function of the application prints. It is not called: it may do anything."""
+    return f'The application prints its own help for it. To read that, type "help {name}" at the prompt.'
+
+
 def _describe_command(app: "Cmd", name: str, previous: Mapping[str, Description]) -> tuple[Command, dict[str, Description]]:
     """Describe one command. Raise whatever cmd2 raises when it cannot be done."""
     func = app.get_command_func(name)
@@ -516,6 +528,8 @@ def _describe_command(app: "Cmd", name: str, previous: Mapping[str, Description]
     summary = _command_summary(func.__doc__, parser)
     if parser is None:
         text = plain_text(inspect.cleandoc(func.__doc__)) if func.__doc__ else ""
+        if hasattr(app, HELP_FUNC_PREFIX + name):
+            text = f"{text}\n\n{_own_help(name)}".lstrip()
         descriptions = {name: _unparsed_description(name, summary, text, None)}
     else:
         descriptions = describe_parser(parser, name, summary, previous)
@@ -568,6 +582,8 @@ def build_snapshot(
     parser = app.statement_parser
     topics = sorted((topic for topic in app.get_help_topics() if topic not in visible), key=sort_key)
 
+    typeable = {*included, *app.aliases, *app.macros}
+
     def by_name(item: tuple[str, object]) -> str:
         return sort_key(item[0])
 
@@ -579,7 +595,9 @@ def build_snapshot(
         descriptions=descriptions,
         help_topics=tuple(plain_text(topic) for topic in topics),
         shortcuts=tuple(
-            Shortcut(plain_text(shortcut), plain_text(command)) for shortcut, command in sorted(parser.shortcuts, key=by_name)
+            Shortcut(plain_text(shortcut), plain_text(command))
+            for shortcut, command in sorted(parser.shortcuts, key=by_name)
+            if command.partition(" ")[0] in typeable
         ),
         aliases=tuple(Alias(plain_text(n), plain_text(v)) for n, v in sorted(app.aliases.items(), key=by_name)),
         macros=tuple(
@@ -666,7 +684,8 @@ def _listed_command(command: Command, width: int) -> str:
             words.append(f"(subcommands: {', '.join(command.subcommands)})")
         if not command.has_parser:
             words.append("(free-form arguments)")
-    return f"  {command.name:<{width}}  {' '.join(words)}".rstrip()
+    # A summary may have several lines, as may an error. A line which was not indented would read as a category.
+    return f"  {command.name:<{width}}  {' '.join(' '.join(words).split())}".rstrip()
 
 
 def _pairs(heading: str, pairs: Iterable[tuple[str, str]]) -> list[str]:
@@ -702,7 +721,8 @@ def _overview(snapshot: Snapshot) -> str:
     ends = f", or at a terminator: {' '.join(typing.terminators)}" if typing.terminators else ""
     rules.append(f"  A command ends at the end of its line{ends}")
     if typing.multiline_commands:
-        rules.append(f"  These commands go on over several lines, until a terminator: {', '.join(typing.multiline_commands)}")
+        until = "a terminator or a blank line" if typing.terminators else "a blank line"
+        rules.append(f"  These commands go on over several lines, until {until}: {', '.join(typing.multiline_commands)}")
     if typing.allow_redirection:
         rules.append('  Output can be redirected: "> file", ">> file" and "| shell command".')
     else:
@@ -736,13 +756,20 @@ def answer_help(snapshot: Snapshot, command: str = "") -> str:
     With no command, list the commands by category, in the order help shows them, then the help topics which are not
     commands, the shortcuts, aliases and macros, and the rules for typing a command line. With a command, or a
     subcommand by its path as typed ("server tag add"), return its help, then what help leaves out: see Description.notes.
+    With a help topic, say how the person can read it.
 
     An answer from a snapshot which is out of date says so first. Raise UnknownCommandError for a path which names no
     command, and DescriptionUnavailableError, which says why, where the snapshot holds no description.
     """
     if snapshot.error is not None:
         raise DescriptionUnavailableError(f"No command can be described: {snapshot.error}")
-    text = _command_help(find_description(snapshot, command)) if command.strip() else _overview(snapshot)
+    asked = command.strip()
+    if not asked:
+        text = _overview(snapshot)
+    elif asked in snapshot.help_topics:
+        text = f'"{asked}" is a help topic, not a command. {_own_help(asked)}'
+    else:
+        text = _command_help(find_description(snapshot, command))
     if snapshot.stale_reason is not None:
         return f"{OUT_OF_DATE}{snapshot.stale_reason}\n\n{text}"
     return text

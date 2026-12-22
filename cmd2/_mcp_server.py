@@ -253,7 +253,7 @@ class McpServer:
     mcp_name: str
     mcp_leave_out: frozenset[str]  # commands which are never described
     mcp_build_error: str | None  # why the latest build failed as a whole; None once one has succeeded
-    _mcp_depth: int  # calls of onecmd_plus_hooks() in progress
+    _mcp_depth: int  # calls of onecmd_plus_hooks() in progress on the command thread
     _mcp_loops: int  # calls of cmdloop() in progress
     _mcp_starting: bool  # from the start of the outermost cmdloop() until preloop() has returned: nothing is built
     _mcp_run: _Run | None  # the latest run of the server; it stays after it is stopped, to say what became of it
@@ -273,13 +273,24 @@ class McpServer:
         self._mcp_loops = 0
         self._mcp_starting = False
         self._mcp_run = None
+        self._command_thread = threading.get_ident()
+
+    def on_command_thread(self) -> bool:
+        """Return whether this is the thread which runs the command loop, or else the one which started the server.
+
+        A command on another thread neither holds back the description while it runs nor builds one as it ends: parsers may
+        only be read on the thread where the application uses them.
+        """
+        return threading.get_ident() == self._command_thread
 
     @contextlib.contextmanager
     def command_loop(self) -> Generator[None]:
         """Manage the listener for an outermost command loop, respecting manual ownership."""
-        outermost = self._mcp_loops == 0 and self._mcp_depth == 0
+        depth = self._mcp_depth
+        outermost = self._mcp_loops == 0 and depth == 0
         owns_server = outermost and not self.active
         self._mcp_loops += 1
+        self._command_thread = threading.get_ident()
         try:
             if outermost:
                 self._mcp_starting = True
@@ -291,6 +302,7 @@ class McpServer:
             yield
         finally:
             self._mcp_loops -= 1
+            self._mcp_depth = depth  # a Ctrl-C which ends the loop can come before the end of a command puts it back
             if outermost:
                 self._mcp_starting = False
             if owns_server:
@@ -323,6 +335,8 @@ class McpServer:
         """
         was_active = self.active
         self.active = True
+        if self._mcp_loops == 0:
+            self._command_thread = threading.get_ident()
         try:
             self._mcp_rebuild()
         except KeyboardInterrupt:
@@ -559,6 +573,8 @@ class McpServer:
     def _mcp_rebuild(self) -> None:
         """Publish a new description, unless a command is in progress or preloop() has not returned. Never raises an Exception.
 
+        Does nothing on any thread but the command thread.
+
         A build which fails as a whole keeps the description there is, or, when there is none yet, publishes an empty one
         which carries the error. Each failure is reported once, and again only if it comes back after a success.
 
@@ -567,7 +583,7 @@ class McpServer:
         mcp_start() which the application calls itself, before cmdloop() or without it, comes before that, so Ctrl-C there
         raises KeyboardInterrupt, which leaves the start before it has taken anything.
         """
-        if not self.active or self._mcp_depth != 0 or self._mcp_starting:
+        if not self.active or self._mcp_depth != 0 or self._mcp_starting or not self.on_command_thread():
             return
         with self._app.sigint_protection:
             warnings: list[str] = []

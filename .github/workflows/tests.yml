@@ -80,9 +80,11 @@ jobs:
         run: uv run --no-default-groups --group test python -Xutf8 -m pytest tests
 
       # With use_oidc, the Codecov action asks GitHub for the OIDC token once, and a request which
-      # times out fails the job. So the token is fetched here, with retries, and given to both
-      # Codecov steps, which hand it to their uploader as they do the token use_oidc gets.
-      - name: Get a token for Codecov
+      # times out fails the job. So the token is fetched here, with retries, and given to the
+      # Codecov steps, which hand it to their uploader as they do the token use_oidc gets. The
+      # mcp-tests job runs this same step.
+      - &codecov-token
+        name: Get a token for Codecov
         id: codecov-token
         if: ${{ !cancelled() }}
         run: |
@@ -153,13 +155,14 @@ jobs:
       - name: Run MCP server and example tests
         run: >-
           uv run --no-sync python -Xutf8 -m pytest tests/test_mcp_server.py -rs
+      - *codecov-token
       - name: Upload MCP coverage to Codecov
         if: ${{ !cancelled() }}
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: coverage.xml
           flags: unittests
-          use_oidc: true
+          token: ${{ steps.codecov-token.outputs.token }}
 
   # Single stable status check for the whole test matrix, so branch protection
   # doesn't need updating every time the OS/Python matrix changes.
