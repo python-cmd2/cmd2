@@ -606,7 +606,8 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         if producer == "shell":
             # Ctrl-C reached the producer directly, as in a shell pipeline. It did not merely die of a broken pipe once the
             # pager was gone.
-            wait_until(last_result.exists)
+            # The file exists before cmd2 has written to it.
+            wait_until(lambda: last_result.exists() and last_result.read_text() != "")
             assert last_result.read_text() == repr(-signal.SIGINT)
         start = len(session.transcript)
         send("help quit\n")
