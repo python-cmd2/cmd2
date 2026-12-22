@@ -869,7 +869,9 @@ def test_ctrl_c_leaves_a_pager_on_another_thread_working_whichever_handler_it_ha
                 app.poutput("written beside the pager")
             assert happened == ["written", "Ctrl-C"]
             assert signal.getsignal(signal.SIGINT) is handler
-            assert not queue.mutex.locked()
+            # The display's own thread takes the lock for a moment as well, to get what was written
+            assert queue.mutex.acquire(timeout=5)
+            queue.mutex.release()
             send_keys(app, pipe, "q")
             paging.result(timeout=5)
     finally:
