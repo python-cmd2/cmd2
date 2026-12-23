@@ -1020,7 +1020,29 @@ def test_a_subcommand_which_cannot_be_described_leaves_the_rest_of_its_command_d
     assert snapshot_api.answer_help(snapshot, "server broken under") == why
 
 
-def test_a_default_which_changes_in_place_is_shown_as_it_is_now() -> None:
+@pytest.mark.parametrize("description", ["Use 50%! of %(prog)s", "Use 50% of %(prog)s"])  # a ValueError and a TypeError
+def test_a_subcommand_whose_description_cannot_be_expanded_does_not_hide_the_others(description) -> None:
+    parser = cmd2.Cmd2ArgumentParser()
+    subparsers = parser.add_subparsers()
+    subparsers.add_parser("first", help="It works.")
+    subparsers.add_parser("broken", description=description)  # with no help=, its summary comes from its description
+    subparsers.add_parser("last", help="It works too.")
+    described = snapshot_api.describe_parser(parser, "server", "")
+    assert described["server"].error is None
+    assert [(each.name, each.summary) for each in described["server"].subcommands] == [
+        ("first", "It works."),
+        ("broken", ""),
+        ("last", "It works too."),
+    ]
+    assert described["server broken"].error.startswith("This command could not be described: ")
+    assert described["server last"].error is None
+
+
+@pytest.mark.parametrize(
+    ("formatter", "text"),
+    [(cmd2.Cmd2HelpFormatter, "how much (default: %(default)s)"), (cmd2.ArgumentDefaultsCmd2HelpFormatter, "how much")],
+)
+def test_a_default_which_changes_in_place_is_shown_as_it_is_now(formatter, text) -> None:
     class Level:
         """A default whose repr() says nothing about its value."""
 
@@ -1030,12 +1052,12 @@ def test_a_default_which_changes_in_place_is_shown_as_it_is_now() -> None:
             return self.value
 
     level = Level()
-    parser = cmd2.Cmd2ArgumentParser()
-    parser.add_argument("--level", default=level, help="now %(default)s")
+    parser = cmd2.Cmd2ArgumentParser(formatter_class=formatter)
+    parser.add_argument("--level", default=level, help=text)
     first = snapshot_api.describe_parser(parser, "set_level", "")
-    assert "now low" in first["set_level"].help
+    assert "(default: low)" in first["set_level"].help
     level.value = "high"
-    assert "now high" in snapshot_api.describe_parser(parser, "set_level", "", first)["set_level"].help
+    assert "(default: high)" in snapshot_api.describe_parser(parser, "set_level", "", first)["set_level"].help
 
 
 class LoginApp(cmd2.Cmd):
@@ -1148,6 +1170,31 @@ def test_commands_which_the_same_function_made_are_not_taken_for_each_other(firs
     for name, option in (("first", first), ("second", second)):
         answer = snapshot_api.answer_help(snapshot, name)
         assert ("Take what is typed as text." if option is None else f"[{option} {option[2:].upper()}]") in answer
+
+
+def test_a_command_can_be_described_while_completion_builds_its_parser_on_another_thread() -> None:
+    class CompletedMeanwhile(dict):
+        """Stands in for what is kept to describe commands by. The command's own parser is built just as it is looked up."""
+
+        def __contains__(self, key: object) -> bool:
+            found = super().__contains__(key)
+            self.complete()
+            return found
+
+        def get(self, key: object, default: Any = None) -> Any:
+            found = super().get(key, default)
+            self.complete()
+            return found
+
+        def complete(self) -> None:
+            if self:
+                app.command_parsers.get(app.do_deploy)
+
+    app = LoginApp()
+    app.command_parsers.to_describe(app.do_deploy)
+    app.command_parsers._to_describe = CompletedMeanwhile(app.command_parsers._to_describe)
+    assert app.command_parsers.to_describe(app.do_deploy).prog == "deploy"
+    assert not app.command_parsers._to_describe
 
 
 def test_a_command_which_is_removed_leaves_no_parser_behind_to_describe_it_by() -> None:
@@ -1705,6 +1752,24 @@ def test_ctrl_c_while_the_server_stops_does_not_lose_the_exit_code() -> None:
     assert app.cmdloop() == 7
     run.worker.join.assert_called_once()
     assert run.stop_finished  # Ctrl-C ended the wait, and nothing else
+
+
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_ctrl_c_before_the_server_is_told_to_stop_does_not_leave_it_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = RebuildApp(stdin=io.StringIO("quit\n"))
+    run = app._mcp._mcp_run = server_api._Run(0)
+    run.server, run.worker = mock.Mock(should_exit=False), mock.Mock()
+    interrupts = iter([signal.SIGINT])
+    stop = app._mcp._mcp_stop
+
+    def interrupted() -> None:
+        for signum in interrupts:  # the first time only
+            signal.raise_signal(signum)
+        stop()
+
+    monkeypatch.setattr(app._mcp, "_mcp_stop", interrupted)
+    assert app.cmdloop() == 0
+    assert (run.server.should_exit, run.stop_finished, app._mcp.active) == (True, True, False)
 
 
 def test_a_command_on_another_thread_does_not_hold_back_the_description() -> None:

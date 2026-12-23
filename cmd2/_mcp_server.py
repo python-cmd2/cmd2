@@ -310,8 +310,12 @@ class McpServer:
                 self._mcp_starting = False
             if owns_server:
                 # Ctrl-C ends the wait for the server, not the application: cmdloop() has an exit code to return.
-                with contextlib.suppress(KeyboardInterrupt):
+                try:
                     self._app.mcp_stop()
+                except KeyboardInterrupt:
+                    # It may have come before the server was told to stop. A second stop does only what is left to do.
+                    with contextlib.suppress(KeyboardInterrupt):
+                        self._app.mcp_stop()
 
     def preloop_finished(self) -> None:
         """Publish a snapshot after a loop's preloop hooks and intro: the initial one, if the loop is the outermost."""

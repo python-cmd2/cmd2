@@ -340,8 +340,8 @@ def _fingerprint(parser: Cmd2ArgumentParser, listed: _Listed, *given: object) ->
         return text if text is None or isinstance(text, (str, Text)) else _formatted(parser, text)
 
     actions = [{**vars(action), "choices": listed[id(action)]} for action in parser._actions]
-    # Help shows the str() of a default, which can change where its repr() does not.
-    defaults = [str(action.default) for action in parser._actions if "%(default)" in str(action.help)]
+    # Help may show the str() of a default, which can change where its repr() does not.
+    defaults = [str(action.default) for action in parser._actions]
     groups = [(group.title, shown(group.description), len(group._group_actions)) for group in parser._action_groups]
     exclusive = [(group.required, len(group._group_actions)) for group in parser._mutually_exclusive_groups]
     texts = (parser.usage, shown(parser.description), shown(parser.epilog), parser.formatter_class)
@@ -363,12 +363,15 @@ def _render_description(
     notes.extend(note for action in described if (note := argument_note(action, listed[id(action)])) is not None)
     subcommands: list[Subcommand] = []
     required = False
-    with contextlib.suppress(ValueError):  # which says that the parser has no subcommands
-        action = parser.get_subparsers_action()
+    action = next((each for each in parser._actions if isinstance(each, argparse._SubParsersAction)), None)
+    if action is not None:
         required = bool(action.required)
         helps = {pseudo.dest: pseudo.help for pseudo in action._choices_actions}
         for name, *aliases in _shown_subcommands(action):
-            line = _first_line(helps.get(name)) or _parser_summary(action.choices[name], action.choices[name].prog)
+            line = _first_line(helps.get(name))
+            if not line:
+                with contextlib.suppress(Exception):  # describe_parser() reports it for the subcommand itself
+                    line = _parser_summary(action.choices[name], action.choices[name].prog)
             subcommands.append(Subcommand(name=plain_text(name), aliases=tuple(map(plain_text, aliases)), summary=line))
     return Description(
         path=path,

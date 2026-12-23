@@ -329,7 +329,9 @@ class CommandParsers:
         if id(spec) in self._parsers:
             return self._parsers[id(spec)][1]
 
-        if id(spec) not in self._to_describe:
+        # Read it once: completion can run on another thread, where get() may build the method's own and remove this one.
+        described = self._to_describe.get(id(spec))
+        if described is None:
             built: Cmd2ArgumentParser | Exception
             try:
                 built = self._build(command_method, spec)
@@ -339,9 +341,9 @@ class CommandParsers:
                 if isinstance(ex.code, int) and ex.code > 128:
                     raise  # from termination_signal_handler(), so it only happened to come while the factory ran
                 built = RuntimeError(f"its parser factory exited: {ex}")
-            self._to_describe[id(spec)] = (spec, built)
+            described = self._to_describe[id(spec)] = (spec, built)
 
-        found = self._to_describe[id(spec)][1]
+        found = described[1]
         if isinstance(found, Exception):
             raise found.with_traceback(None)  # or its traceback would get longer each time
         return found
