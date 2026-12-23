@@ -20,6 +20,7 @@ from prompt_toolkit.styles import Style
 
 from cmd2.toolbar.reserved_output import ReservedOutput
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
+from cmd2.toolbar.terminal_transaction import TerminalTransactionViolationError
 from cmd2.toolbar.toolbar_painter import ToolbarPainter
 
 from .support import TtyStringIO
@@ -952,5 +953,27 @@ class TestJobControl:
             assert calls == []
             assert harness.written() == ""
             assert harness.toolbar.is_active is True
+        finally:
+            harness.close()
+
+
+class TestReportingWhereNoLoopRuns:
+    """Where no event loop runs, the user is told at once, which is safe only outside the terminal's lock."""
+
+    def test_the_message_is_given_at_once(self) -> None:
+        harness = Harness()
+        try:
+            harness.toolbar._report("something happened")
+            assert harness.messages == ["something happened"]
+        finally:
+            harness.close()
+
+    def test_it_is_refused_inside_a_terminal_transaction(self) -> None:
+        """The streams take a lock of their own, which is not to be taken inside the terminal's."""
+        harness = Harness()
+        try:
+            with harness.toolbar.lock.transaction("test"), pytest.raises(TerminalTransactionViolationError):
+                harness.toolbar._report("something happened")
+            assert harness.messages == []
         finally:
             harness.close()

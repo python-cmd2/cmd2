@@ -33,7 +33,7 @@ from ..command_toolbar import suspend_process_group
 from .prompt_toolkit_bridge import PromptToolkitBridge
 from .reserved_output import ReservedOutput
 from .terminal_display import TerminalDisplay
-from .terminal_transaction import TerminalLock
+from .terminal_transaction import TerminalLock, assert_no_terminal_transaction
 from .toolbar_painter import ToolbarPainter
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -271,6 +271,9 @@ class ReservedToolbar:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            # Told at once, then, which is safe only outside the terminal's lock. Those who call this where no loop
+            # runs -- the end of a handoff, the start of a prompt -- do so after their transactions have ended.
+            assert_no_terminal_transaction("telling the user of the toolbar where no event loop runs")
             tell()
         else:
             loop.call_soon(tell)
