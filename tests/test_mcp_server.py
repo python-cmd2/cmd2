@@ -33,6 +33,7 @@ import pytest
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from rich import box
 from rich.console import Group
 from rich.panel import Panel
 from rich.table import Table
@@ -899,8 +900,9 @@ def test_help_gives_each_command_one_line_of_the_list() -> None:
     assert ["wrong", "This command could not be described: RuntimeError: a defect over two lines"] in listed
 
 
-def _table(*columns: str, **kwargs: Any) -> Table:
-    table = Table(*columns, **kwargs)
+def _table(*columns: str) -> Table:
+    # For an old Windows console, Rich draws most boxes with other characters, but not this one.
+    table = Table(*columns, box=box.SQUARE, border_style=cmd2.Cmd2Style.TABLE_BORDER)
     table.add_row(*["value"] * len(columns))
     return table
 
@@ -908,9 +910,7 @@ def _table(*columns: str, **kwargs: Any) -> Table:
 def test_a_description_which_is_a_table_is_rendered_as_help_renders_it() -> None:
     # Only the parser's formatter knows the styles of cmd2's theme. "help" shows both of these commands at the prompt.
     class TableApp(cmd2.Cmd):
-        @cmd2.with_argparser(
-            cmd2.Cmd2ArgumentParser(description=_table("Name", "Use", border_style=cmd2.Cmd2Style.TABLE_BORDER))
-        )
+        @cmd2.with_argparser(cmd2.Cmd2ArgumentParser(description=_table("Name", "Use")))
         def do_styled(self, _: argparse.Namespace) -> None:
             pass
 
@@ -918,7 +918,7 @@ def test_a_description_which_is_a_table_is_rendered_as_help_renders_it() -> None
         def _parent() -> cmd2.Cmd2ArgumentParser:
             parser = cmd2.Cmd2ArgumentParser(description="Parent.")
             subparsers = parser.add_subparsers()
-            subparsers.add_parser("child", description=_table("Kind", border_style=cmd2.Cmd2Style.TABLE_BORDER))
+            subparsers.add_parser("child", description=_table("Kind"))
             return parser
 
         @cmd2.with_argparser(_parent)
@@ -928,8 +928,8 @@ def test_a_description_which_is_a_table_is_rendered_as_help_renders_it() -> None
     snapshot = snapshot_api.build_snapshot(TableApp(), 1)
     assert not [command.error for each in snapshot.categories for command in each.commands if command.error is not None]
     # The summary is the first line which says something: not the border above it.
-    assert snapshot.descriptions["styled"].summary == "┃ Name  ┃ Use   ┃"
-    assert snapshot.descriptions["parent child"].summary == "┃ Kind  ┃"
+    assert snapshot.descriptions["styled"].summary == "│ Name  │ Use   │"
+    assert snapshot.descriptions["parent child"].summary == "│ Kind  │"
     assert "│ value │ value │" in snapshot_api.answer_help(snapshot, "styled")
 
 
