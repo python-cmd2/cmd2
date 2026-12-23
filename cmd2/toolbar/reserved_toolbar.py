@@ -318,13 +318,24 @@ class ReservedToolbar:
     def begin_prompt(self) -> bool:
         """Have the terminal ready for a prompt, after whatever the command wrote.
 
+        The rows are taken again and all of the toolbar is drawn again. The terminal can have lost
+        either, and nothing tells of it. A command can clear the screen or reset the terminal, as
+        ``clear`` and ``tput reset`` do. On Windows, a window can be made shorter and put back between
+        two looks at its size. Writing only what changed would leave most of the toolbar missing until
+        the next resize.
+
         :return: whether the prompt is drawn above reserved rows, which can have been given up just now
         """
-        bridge = self.bridge
-        if bridge is None:
+        bridge, display, painter = self.bridge, self._display, self._painter
+        if bridge is None or display is None or painter is None:
             return False
         bridge.finish_command_output()
-        self.renew()
+        try:
+            with self._lock.transaction("renew the reserved rows"):
+                display.renew_region()
+                painter.repaint()
+        except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
+            self._paint_failed(error)
         return self.bridge is not None
 
     def can_manage(self, session: "PromptSession[Any]") -> bool:
@@ -458,23 +469,6 @@ class ReservedToolbar:
                         with suppress(Exception):
                             self.stop()
                         raise
-
-    def renew(self) -> None:
-        """Take the rows again and draw all of the toolbar again, as a prompt begins.
-
-        The terminal can have lost either, and nothing tells of it. A command can clear the screen or
-        reset the terminal, as ``clear`` and ``tput reset`` do. On Windows, a window can be made shorter
-        and put back between two looks at its size. Writing only what changed would leave most of the
-        toolbar missing until the next resize.
-        """
-        if self._display is None or self._painter is None:
-            return
-        try:
-            with self._lock.transaction("renew the reserved rows"):
-                self._display.renew_region()
-                self._painter.repaint()
-        except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
-            self._paint_failed(error)
 
     def _invalidate_ownership(self, reason: str) -> None:
         """Discard everything that described the screen before ownership changed.
