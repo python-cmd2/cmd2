@@ -16,6 +16,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
+from prompt_toolkit.styles import Style
 
 from cmd2.toolbar.reserved_output import ReservedOutput
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
@@ -410,6 +411,24 @@ class TestFirstPaint:
                 ("class:bottom-toolbar", "class:bottom-toolbar.text"),
                 ("class:bottom-toolbar",),
             }
+        finally:
+            harness.close()
+
+    def test_a_style_of_the_session_is_used(self) -> None:
+        """An application can give its session a style of its own, which prompt-toolkit reads each time it draws."""
+        harness = Harness()
+        harness.session.style = Style.from_dict({"bottom-toolbar": "noreverse bg:#112233", "bottom-toolbar.text": "bold"})
+        try:
+            harness.toolbar.start()
+            painter = harness.toolbar.painter
+            prepared = painter.prepare(lambda: "STATUS")
+            text, padding = (prepared.attrs[prepared.frame.rows[0][column].style] for column in (0, 79))
+            assert (text.bgcolor, text.reverse, text.bold) == ("112233", False, True)
+            assert (padding.bgcolor, padding.reverse) == ("112233", False)
+
+            harness.session.style = Style.from_dict({"bottom-toolbar": "bg:#445566"})
+            prepared = painter.prepare(lambda: "STATUS")
+            assert prepared.attrs[prepared.frame.rows[0][0].style].bgcolor == "445566"
         finally:
             harness.close()
 

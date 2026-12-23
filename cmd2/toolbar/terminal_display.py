@@ -247,7 +247,7 @@ class PhysicalTerminal:
         # now rather than whenever something else happens to flush.
         self._output.flush()
 
-    def make_room_for_region(self, geometry: Geometry) -> None:
+    def make_room_below_cursor(self, rows: int) -> None:
         """Keep the cursor and preceding output above the band before narrowing margins.
 
         Full-screen margins must still be installed. Indexing down by the band's height
@@ -260,9 +260,8 @@ class PhysicalTerminal:
         physical row which may now belong to the band. Flush the adjustment before the
         margin operation, so a failure there cannot strand it in the backend's buffer.
 
-        :param geometry: the eligible geometry whose band needs room
+        :param rows: how many rows are to be free below the one the cursor is on
         """
-        rows = geometry.reserved_rows
         self._output.write_raw("\x1bD" * rows + f"\x1b[{rows}A")
         self._output.flush()
 
@@ -407,7 +406,7 @@ class TerminalDisplay:
             geometry = self._measure()
             if not geometry.is_eligible:
                 return False
-            self._terminal.make_room_for_region(geometry)
+            self._terminal.make_room_below_cursor(geometry.reserved_rows)
             self._terminal.install_region(geometry)
         except BaseException:
             # Give the lease back *first*. Cleanup can fail too -- a terminal that could not
@@ -476,11 +475,15 @@ class TerminalDisplay:
                 self._geometry = None
                 self._adapter = None
                 self._terminal.release_region()
+                # What is left of the toolbar would stay, and output be written over it. It is
+                # below the cursor's row, as it is after any other resize: see below.
+                self._terminal.make_room_below_cursor(1)
+                self._terminal.erase_below_cursor(cursor_row_is_fresh=cursor_row_is_fresh)
             return False
         if previous is None:
             # The guest may have scrolled to the physical bottom, just as the shell
             # that launched us may have done before the initial acquisition.
-            self._terminal.make_room_for_region(geometry)
+            self._terminal.make_room_below_cursor(geometry.reserved_rows)
         elif geometry.physical_size != previous.physical_size:
             # A resize. The terminal may have reset its margins or kept the old ones; either
             # way the old region no longer describes the screen, so start from full-screen
@@ -491,7 +494,7 @@ class TerminalDisplay:
             # the rows the new band will take. Making room scrolls that output up into the
             # usable region and moves the cursor with it, column intact, before the band is
             # installed over those rows and painted.
-            self._terminal.make_room_for_region(geometry)
+            self._terminal.make_room_below_cursor(geometry.reserved_rows)
             # The old band's text is still on the screen, and not necessarily on the rows it
             # was painted on: see erase_below_cursor(). It is below the cursor's row wherever
             # the terminal has put it, and so is nothing else: output goes on from the cursor,

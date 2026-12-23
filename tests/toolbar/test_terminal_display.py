@@ -6,6 +6,7 @@ defect it is named for is worse than no test, because it reports coverage that i
 """
 
 import io
+import re
 
 import pytest
 from prompt_toolkit.data_structures import Size
@@ -258,7 +259,9 @@ class TestTwoRowFloor:
         stream.truncate(0), stream.seek(0)
         assert not display.reconfigure()
         assert not display.is_reserved
-        assert stream.getvalue() == "\x1b7\x1b[r\x1b8", "margins must be restored, not narrowed"
+        written = stream.getvalue()
+        assert written.startswith("\x1b7\x1b[r\x1b8"), "margins must be restored first, and not narrowed"
+        assert not re.search(r"\x1b\[[0-9;]+r", written)
 
     def test_growing_back_above_the_floor_reacquires(self, reserved: int) -> None:
         output, _stream, screen = make_resizable_output(rows=reserved + 1, columns=80)

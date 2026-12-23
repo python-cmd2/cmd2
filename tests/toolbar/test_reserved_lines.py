@@ -78,6 +78,17 @@ class Rows:
         display = self.app._command_toolbar
         display._call_in_ui(display.app._on_resize)
 
+    def resize_before(self, output: str, rows: int, columns: int = 80) -> None:
+        """Resize while output is on its way, and have the display hear of it once that has arrived.
+
+        The size was the old one when cmd2 looked at it and wrote, and the new one by the time the terminal
+        got to what was written.
+        """
+        self.terminal.screen.resize(lines=rows, columns=columns)
+        self.terminal.screen.set_margins()
+        self.write(output)
+        self.resize(rows, columns)
+
     def read_prompt(self, text: str = "next") -> str:
         """Answer a main prompt once the terminal has reported where it is."""
         ui = self.app.main_session.app
@@ -313,22 +324,44 @@ class TestHeights:
             assert any(row.startswith(partial + " COMPLETE") for row in rows.shown)
             assert rows.is_reserved(lines + 2)
 
+    @pytest.mark.parametrize("left", [2, 3, 10])
+    @pytest.mark.parametrize("output", ["", "partial", "done\n", "done\npartial"])
+    def test_a_quiet_command_leaves_none_of_them_behind_on_the_way_back(self, make_rows, lines, left, output) -> None:
+        """What a terminal which became too short for the rows still shows of them is not output, and is not to stay."""
+        rows = make_rows(lines, lines + 2)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write(output)
+            rows.resize(lines + 1)
+            assert not rows.app.reserved_toolbar.is_active
+            rows.resize(lines + left)
+            assert wait_for(lambda: rows.is_reserved(lines + left))
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == output.split()
+
+    @pytest.mark.parametrize("ahead", ["", "late", "late\n"])
+    def test_output_in_a_terminal_too_short_for_them_is_not_written_over_them(self, make_rows, lines, ahead) -> None:
+        rows = make_rows(lines, lines + 2)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write("early\n")
+            rows.resize_before(ahead, lines + 1)
+            after = "".join(f" {number}\n" for number in range(5))
+            for line in after.splitlines(keepends=True):
+                rows.write(line)
+            written = ("early\n" + ahead + after).splitlines()
+            assert [row for row in rows.scrolled_off + rows.shown if row] == written
+
     @pytest.mark.parametrize("ahead", ["", "late", "late\n"])
     @pytest.mark.parametrize("height", [25, 30])
     def test_a_taller_window_keeps_nothing_of_the_old_rows(self, make_rows, lines, height, ahead) -> None:
         """They are above the new ones, or partly under them, and output goes on from where it was.
 
         A terminal sets its scroll region back to the whole screen when it is resized, so a line
-        which the command writes before cmd2 hears of it leaves the cursor on the first old row.
+        which the command wrote just before that leaves the cursor on the first old row.
         """
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
             before = "".join(f"out {number}\n" for number in range(40))
             rows.write(before)
-            resize(rows.harness, rows.terminal, height, 80)
-            rows.write(ahead)
-            display = rows.app._command_toolbar
-            display._call_in_ui(display.app._on_resize)
+            rows.resize_before(ahead, height)
             assert wait_for(lambda: rows.is_reserved(height))
             rows.write("end\n")
             assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == (before + ahead + "end").split("\n")
