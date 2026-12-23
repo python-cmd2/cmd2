@@ -1,6 +1,9 @@
-## 4.5.1 (TBD)
+## 4.6.0 (TBD)
 
 - Bug Fixes
+    - Commands which are made by the same function, such as a factory which returns a `do_*`
+      function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
+      of whichever of them was used first.
     - cmd2 no longer adds whitespace which was not typed when it puts a command line back together
       after splitting it. Previously, this changed the meaning of:
         - Shell commands, aliases and macros with text right after a closing quote. For example,
