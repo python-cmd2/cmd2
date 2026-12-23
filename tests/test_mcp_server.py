@@ -1141,13 +1141,13 @@ def _command_from_one_function(option: str | None) -> Callable[..., None]:
     return cmd2.with_argparser(parser)(do_generated)
 
 
-@pytest.mark.parametrize(("first", "second"), [(None, "--size"), ("--size", None)])
-def test_a_command_with_no_parser_is_not_taken_for_another_which_the_same_function_made(first, second) -> None:
+@pytest.mark.parametrize(("first", "second"), [(None, "--size"), ("--size", None), ("--size", "--color")])
+def test_commands_which_the_same_function_made_are_not_taken_for_each_other(first, second) -> None:
     commands = {"do_first": _command_from_one_function(first), "do_second": _command_from_one_function(second)}
     snapshot = snapshot_api.build_snapshot(type("GeneratedApp", (cmd2.Cmd,), commands)(), 1)
     for name, option in (("first", first), ("second", second)):
         answer = snapshot_api.answer_help(snapshot, name)
-        assert ("[--size SIZE]" in answer, "Take what is typed as text." in answer) == (option is not None, option is None)
+        assert ("Take what is typed as text." if option is None else f"[{option} {option[2:].upper()}]") in answer
 
 
 def test_a_command_which_is_removed_leaves_no_parser_behind_to_describe_it_by() -> None:
