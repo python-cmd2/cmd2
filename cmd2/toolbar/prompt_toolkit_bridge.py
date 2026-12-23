@@ -333,12 +333,28 @@ class PromptToolkitBridge:
         A guest program that took the terminal, or an erase that cleared the screen, has moved
         the cursor since. The line the verdict described may well be finished by now, and
         adding a newline for it would push the next prompt down by a blank line. Output the
-        guest itself left unfinished is not seen here -- it bypasses the serializer -- and is
-        the guest's to finish, as it was before the reservation existed.
+        guest itself left unfinished is not seen here -- it bypasses the serializer. Where the
+        cursor is once the guest is done tells of it: see ``note_line_left_unfinished``.
         """
         self._unfinished_command_output = False
         self._command_output_ended_a_line = False
         self._command_saved_the_cursor = False
+
+    def note_line_left_unfinished(self) -> None:
+        """Record that a guest gave the terminal back partway along a line.
+
+        Output which follows continues that line, and the next prompt or pager starts below it,
+        as with a line which the command itself left unfinished.
+
+        Called with the terminal's reply still to be reported, or on a console which needs no
+        asking. Output does not wait for a reply. If any has ended a line since the guest was
+        done, that line is finished, whatever the reply says of where the cursor was. A reply
+        which an erase has made untrue says nothing at all.
+        """
+        with self._lock.transaction("line left unfinished"):
+            erased = bool(self._pending_cpr) and self._pending_cpr[0] is None
+            if not erased and not self._command_output_ended_a_line:
+                self._unfinished_command_output = True
 
     def before_managed_write(self) -> None:
         """Have the rows of the toolbar out of the way of output which is about to be written.

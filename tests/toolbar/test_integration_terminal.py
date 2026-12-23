@@ -1,6 +1,7 @@
 """Reservation boundaries interpreted by a terminal, rather than a fixed row-one CPR stub."""
 
 import asyncio
+import contextlib
 import copy
 import io
 import re
@@ -8,6 +9,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
@@ -170,6 +172,36 @@ def terminal_harness(request):
         yield harness, stream
     finally:
         harness.close()
+
+
+@contextlib.contextmanager
+def answers_held_back(terminal, seconds: float | None = None) -> Iterator[None]:
+    """Have the terminal say where its cursor was only as this ends, or so long after the first time it is asked."""
+    answer = terminal.screen.write_process_input
+    held: list[str] = []
+    lock = threading.Lock()
+
+    def let_go() -> None:
+        with lock:
+            terminal.screen.write_process_input = answer
+            for data in held:
+                answer(data)
+            held.clear()
+
+    def hold(data: str) -> None:
+        with lock:
+            if terminal.screen.write_process_input is answer:
+                answer(data)
+                return
+            held.append(data)
+            if seconds is not None and len(held) == 1:
+                threading.Timer(seconds, let_go).start()
+
+    terminal.screen.write_process_input = hold
+    try:
+        yield
+    finally:
+        let_go()
 
 
 def read_prompt(harness, terminal, expected_toolbar="STATUS") -> None:
@@ -789,6 +821,96 @@ class TestPartialLines:
             harness.app.stdout.write("END\n")
             harness.app.stdout.flush()
             assert terminal.screen.display[0].startswith("PARTIALEND")
+
+    @pytest.mark.parametrize(
+        ("written", "shown"),
+        [
+            ("KEPT", ["KEPT", "TEST> next"]),
+            ("W" * 80, ["W" * 80, "TEST> next"]),
+            ("KEPT\n", ["KEPT", "TEST> next"]),
+            ("", ["TEST> next", ""]),
+        ],
+        ids=["unfinished", "as wide as the terminal", "finished", "nothing"],
+    )
+    def test_a_line_which_another_program_leaves_unfinished_is_above_the_next_prompt(
+        self, terminal_harness, written, shown
+    ) -> None:
+        """The prompt erases whole rows from the one the cursor is on, and what a program wrote bypasses the writer."""
+        harness, terminal = terminal_harness
+        with harness.app._reserved_toolbar_context():
+            with harness.app._command_toolbar_context(), harness.app.suspend_bottom_toolbar():
+                terminal.write(written)
+            read_prompt(harness, terminal)
+        assert [row.rstrip() for row in terminal.screen.display[:2]] == shown
+
+    @pytest.mark.parametrize("late", [False, True], ids=["answers first", "answers late"])
+    def test_output_which_follows_a_line_another_program_leaves_unfinished_continues_it(self, terminal_harness, late) -> None:
+        """An answer which the output has overtaken says nothing of the line the output has finished since."""
+        harness, terminal = terminal_harness
+        with harness.app._reserved_toolbar_context():
+            with harness.app._command_toolbar_context():
+                bridge = harness.app.reserved_toolbar.bridge
+                assert wait_for(lambda: not bridge._pending_cpr)
+                with answers_held_back(terminal) if late else contextlib.nullcontext():
+                    with harness.app.suspend_bottom_toolbar():
+                        terminal.write("KEPT")
+                    assert late or wait_for(lambda: not bridge._pending_cpr)
+                    harness.app.stdout.write("MORE\n")
+                    harness.app.stdout.flush()
+            read_prompt(harness, terminal)
+        assert [row.rstrip() for row in terminal.screen.display[:2]] == ["KEPTMORE", "TEST> next"]
+
+    @pytest.mark.parametrize("late", [False, True], ids=["answers first", "answers late"])
+    def test_a_line_which_another_program_leaves_unfinished_is_kept_by_the_pager(self, terminal_harness, late) -> None:
+        harness, terminal = terminal_harness
+        terminal.screen.models_alternate_screen = True
+        with harness.app._reserved_toolbar_context():
+            with harness.app._command_toolbar_context():
+                bridge = harness.app.reserved_toolbar.bridge
+                assert wait_for(lambda: not bridge._pending_cpr)
+                with answers_held_back(terminal, 0.05) if late else contextlib.nullcontext():
+                    with harness.app.suspend_bottom_toolbar():
+                        terminal.write("KEPT")
+                    assert late or wait_for(lambda: not bridge._pending_cpr)
+                    assert run_pager(harness, terminal)
+            read_prompt(harness, terminal)
+        assert [row.rstrip() for row in terminal.screen.display[:2]] == ["KEPT", "TEST> next"]
+
+    @pytest.mark.parametrize("written", ["", "\x1b[0m"], ids=["empty", "control sequence"])
+    def test_output_which_shows_nothing_does_not_hide_a_line_left_unfinished(self, terminal_harness, written) -> None:
+        """Every command ends with an empty write, which can overtake the terminal's answer."""
+        harness, terminal = terminal_harness
+        with harness.app._reserved_toolbar_context():
+            with harness.app._command_toolbar_context():
+                assert wait_for(lambda: not harness.app.reserved_toolbar.bridge._pending_cpr)
+                with answers_held_back(terminal):
+                    with harness.app.suspend_bottom_toolbar():
+                        terminal.write("KEPT")
+                    harness.app.stdout.write(written)
+            read_prompt(harness, terminal)
+        assert [row.rstrip() for row in terminal.screen.display[:2]] == ["KEPT", "TEST> next"]
+
+    @pytest.mark.parametrize(("written", "unfinished"), [("KEPT", True), ("KEPT\n", False)])
+    def test_a_windows_console_says_at_once_where_another_program_left_the_cursor(
+        self, monkeypatch, terminal_harness, written, unfinished
+    ) -> None:
+        """It needs no request, and the application's output is not the console's while rows are reserved."""
+        harness, terminal = terminal_harness
+
+        def screen_buffer_info() -> SimpleNamespace:
+            return SimpleNamespace(
+                dwCursorPosition=SimpleNamespace(X=terminal.screen.cursor.x),
+                srWindow=SimpleNamespace(Left=0, Top=0),
+                dwSize=SimpleNamespace(X=80, Y=24),
+            )
+
+        monkeypatch.setattr(harness.backend, "get_win32_screen_buffer_info", screen_buffer_info, raising=False)
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            assert wait_for(lambda: not harness.app.reserved_toolbar.bridge._pending_cpr)
+            with answers_held_back(terminal):
+                with harness.app.suspend_bottom_toolbar():
+                    terminal.write(written)
+                assert harness.app.reserved_toolbar.bridge.has_unfinished_command_output is unfinished
 
     def _write_partial_and_redraw(self, harness, terminal, text: str) -> None:
         frames = committed_frames(harness)

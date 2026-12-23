@@ -26,6 +26,9 @@
     - Commands which are made by the same function, such as a factory which returns a `do_*`
       function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
       of whichever of them was used first.
+    - With the bottom toolbar enabled, the last line of output from a shell command, a pipeline, or
+      another program which was given the terminal is no longer erased if it does not end with a
+      newline, as in `!printf foo`. What follows, such as the next prompt, starts on a new line.
     - The built-in pager (used by `Cmd.ppaged()`) now appears at once in reserved toolbar mode. Its
       first page had waited for the next toolbar refresh, and without a `refresh_interval` did not
       appear until a key was pressed.

@@ -1273,7 +1273,7 @@ class LegacyConsoleOutput(CursorOutput):
         self.size = Size(rows=24, columns=79)
 
     def get_win32_screen_buffer_info(self) -> SimpleNamespace:
-        return SimpleNamespace(dwSize=SimpleNamespace(X=80, Y=24))
+        return SimpleNamespace(dwSize=SimpleNamespace(X=80, Y=24), dwCursorPosition=SimpleNamespace(X=0, Y=0))
 
 
 class WindowsConsoleOutput(LegacyConsoleOutput):
@@ -2209,7 +2209,9 @@ class EscapeBlindOutput(RecordingOutput):
     """prompt-toolkit's Win32Output, as far as it can be told apart: a Windows console output with no vt100 output."""
 
     def get_win32_screen_buffer_info(self) -> SimpleNamespace:
-        return SimpleNamespace(dwSize=SimpleNamespace(X=self.size.columns + 1, Y=self.size.rows))
+        return SimpleNamespace(
+            dwSize=SimpleNamespace(X=self.size.columns + 1, Y=self.size.rows), dwCursorPosition=SimpleNamespace(X=0, Y=0)
+        )
 
 
 class EscapeAwareOutput(EscapeBlindOutput):
@@ -2539,6 +2541,110 @@ def test_long_output_leaves_the_line_it_continues_on_the_screen(monkeypatch, too
     # The pager opens and closes on the display's screen, which is left only as the display stops.
     written = terminal.getvalue()
     assert written.count("\x1b[?1049h") == written.count("\x1b[?1049l") == 1
+
+
+@contextlib.contextmanager
+def toolbar_on_an_emulated_terminal(size: Size) -> Iterator[tuple[Cmd, EmulatedTerminal]]:
+    """An application with a bottom toolbar on a terminal which keeps a screen, below a line which is there already."""
+    with create_pipe_input() as pipe:
+        terminal = EmulatedTerminal(pipe, size)
+        output = Vt100_Output(terminal, lambda: size)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = terminal
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar="STATUS")
+            terminal.write("before\n")
+            yield app, terminal
+
+
+@pytest.mark.parametrize("drawn", [True, False], ids=["toolbar drawn again", "command ends at once"])
+@pytest.mark.parametrize(
+    ("written", "shown", "next_row"),
+    [
+        pytest.param("Password:", ["Password:"], 2, id="unfinished"),
+        pytest.param("x" * 30, ["x" * 30], 2, id="as wide as the terminal"),
+        pytest.param("one\ntwo\nthree\nfour\nfive\nsix\nseven", ["six", "seven"], 7, id="unfinished on the last row"),
+        pytest.param("done\n", ["done"], 2, id="finished"),
+        pytest.param("", ["before"], 1, id="nothing"),
+    ],
+)
+def test_line_which_another_program_leaves_unfinished_is_kept(written, shown, next_row, drawn) -> None:
+    """The toolbar is drawn from the first column of the cursor's row, and erased from there as the command ends.
+
+    That took with it what a program had written on that row, such as the output of ``!printf foo``. What follows, which
+    is the next prompt here, goes on a row of its own, as it does after such output of cmd2's own.
+    """
+    with toolbar_on_an_emulated_terminal(Size(rows=8, columns=30)) as (app, terminal):
+        with app._command_toolbar_context():
+            with app.suspend_bottom_toolbar():
+                terminal.write(written)
+            if drawn:
+                draw_where_the_cursor_is_known(app._command_toolbar)
+                assert terminal.screen.display[-1].startswith("STATUS")
+        cursor = terminal.screen.cursor
+        rows = [row.rstrip() for row in terminal.screen.display]
+    assert (cursor.y, cursor.x) == (next_row, 0)
+    assert rows[next_row - len(shown) : next_row] == shown
+    assert not any(rows[next_row:])
+
+
+def test_output_which_follows_a_line_another_program_leaves_unfinished_is_written_below_it() -> None:
+    with toolbar_on_an_emulated_terminal(Size(rows=8, columns=30)) as (app, terminal), app._command_toolbar_context():
+        for name in ("one", "two"):
+            with app.suspend_bottom_toolbar():
+                terminal.write(name)
+            app.poutput(f"after {name}")
+    assert [row.rstrip() for row in terminal.screen.display[:6]] == ["before", "one", "after one", "two", "after two", ""]
+
+
+@pytest.mark.parametrize("drawn", [True, False], ids=["toolbar drawn first", "opens at once"])
+def test_line_which_another_program_leaves_unfinished_is_kept_by_a_pager(monkeypatch, drawn) -> None:
+    """The pager can open before the terminal has said where the program left the cursor."""
+    with toolbar_on_an_emulated_terminal(Size(rows=8, columns=30)) as (app, terminal):
+
+        def quit_pager(ui) -> None:
+            if ui.full_screen:
+                send_keys(app, app.main_session.input, "q")
+
+        app.main_session.app.after_render += quit_pager
+        with app._command_toolbar_context():
+            display = app._command_toolbar
+            with app.suspend_bottom_toolbar():
+                terminal.write("Password:")
+            if drawn:
+                draw_where_the_cursor_is_known(display)
+            assert display.page("line\n" * 50, chop=False)
+            draw_where_the_cursor_is_known(display)
+        assert "\x1b[?1049h" in terminal.getvalue()
+    assert [row.rstrip() for row in terminal.screen.display[:3]] == ["before", "Password:", ""]
+
+
+@pytest.mark.parametrize(("column", "written"), [(3, ["\r\n"]), (0, [])])
+def test_line_which_another_program_leaves_unfinished_on_a_windows_console_is_ended(column, written) -> None:
+    """A Windows console is asked where its cursor is, and answers at once."""
+    position = 0
+    raw = []
+
+    class Console(WindowsConsoleOutput):
+        def get_win32_screen_buffer_info(self) -> SimpleNamespace:
+            info = super().get_win32_screen_buffer_info()
+            info.dwCursorPosition.X = position
+            return info
+
+        def write_raw(self, data: str) -> None:
+            raw.append(data)
+
+    stream = Terminal()
+    with create_pipe_input() as pipe:
+        output = Console(stream)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = stream
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar="STATUS")
+            with app._command_toolbar_context(), app.suspend_bottom_toolbar():
+                assert raw == []
+                position = column
+    assert raw == written
 
 
 @pytest.mark.parametrize(

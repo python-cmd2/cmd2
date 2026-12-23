@@ -291,7 +291,10 @@ to its own process group, which reaches a subprocess your command started and wa
 Output which stops in the middle of a line, such as `Working...` or a progress line redrawn with
 carriage returns, stays on the screen and is continued by the output which follows it. A line still
 unfinished when the command ends, or when the toolbar is hidden for one of the operations above, is
-ended there, so whatever comes next starts on a new line.
+ended there, so whatever comes next starts on a new line. So is a line which another program, such
+as a shell command, leaves unfinished when it gives the terminal back. In reserved rendering both
+are ended only before the next prompt or the built-in pager, and until then whatever comes next
+continues the line.
 
 The command toolbar is used by the interactive command loop, including startup commands and scripts
 launched from that loop. It is disabled for non-interactive input. Calls to `onecmd_plus_hooks()`

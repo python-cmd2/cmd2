@@ -24,6 +24,7 @@ from prompt_toolkit.filters import Condition, to_filter
 from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer
 from prompt_toolkit.output import Output
@@ -47,6 +48,9 @@ _STARTUP_TIMEOUT = 10.0
 #: How long to wait for the display's thread to finish. Bounded for the same reason: a render
 #: callback blocked inside it would otherwise hold whoever is tearing the display down.
 _SHUTDOWN_TIMEOUT = 10.0
+
+#: How long a pager waits for the terminal to say where its cursor is, which is as long as prompt-toolkit does
+_CURSOR_REPORT_TIMEOUT = 1.0
 
 # Control sequences, operating system commands, and two-character escapes: text which takes
 # no room on the screen.
@@ -683,6 +687,8 @@ class CommandToolbar:
         else:
             self._layout = self._legacy_layout()
         self._display_stack: contextlib.ExitStack | None = None
+        # Whether the terminal has yet to say if whatever had it before the display left the cursor partway along a line.
+        self._line_may_be_unfinished = False
         bindings = KeyBindings()
 
         @bindings.add("<any>")
@@ -719,6 +725,24 @@ class CommandToolbar:
             # redraws the toolbar after the process resumes.
             event.app.suspend_to_background()
 
+        @bindings.add(Keys.CPRResponse, save_before=lambda _: False)
+        def cursor_reported(event: KeyPressEvent) -> None:
+            # The display asks for this as it starts. It waits for the answer before it draws the toolbar, writes output
+            # above it or stops, so nothing has moved the cursor yet. With reserved rows only stopping waits for it, and
+            # the bridge knows whether there has been output since.
+            row, column = map(int, event.data[2:-1].split(";"))
+            if self._line_may_be_unfinished:
+                if column > 1:
+                    bridge = self._reserved_bridge()
+                    if bridge is not None:
+                        bridge.note_line_left_unfinished()
+                    else:
+                        self._end_line()
+                        row = min(row + 1, self.app.output.get_size().rows)
+                # Last, for a pager which waits for it
+                self._line_may_be_unfinished = False
+            event.app.renderer.report_absolute_cursor_row(row)
+
         self._bindings = bindings
         self._suspend_binding = suspend
 
@@ -726,6 +750,27 @@ class CommandToolbar:
     def _suspend_to_background(suspend_group: bool = True) -> None:
         """Suspend like upstream's ``Application.suspend_to_background()``, from any thread."""
         run_in_terminal(functools.partial(suspend_process_group, suspend_group))
+
+    def _end_line(self) -> None:
+        """Give the display rows of its own, below a line which something else left unfinished.
+
+        A renderer takes the cursor to be in the first column when it begins. It draws the toolbar from the start of that
+        row, and erases it from there, which would take with it what a program such as ``printf foo`` wrote on the row.
+        """
+        output = self.app.output
+        output.write_raw("\r\n")
+        output.flush()
+
+    def _wait_to_know_of_an_unfinished_line(self) -> None:
+        """Wait until the terminal has said whether the display began partway along a line, if rows are reserved.
+
+        A pager's first erase deletes that line unless it is known of. Without reserved rows it erases from the cursor on.
+        A terminal which does not answer is given as long as prompt-toolkit gives it.
+        """
+        deadline = time.monotonic() + _CURSOR_REPORT_TIMEOUT
+        while self._line_may_be_unfinished and self._reserved_bridge() is not None and time.monotonic() < deadline:
+            self._check_running()
+            time.sleep(0.005)
 
     def _display_started(self, app: Application[str]) -> None:  # noqa: ARG002
         """Report that the display is up and has finished its first frame."""
@@ -894,6 +939,20 @@ class CommandToolbar:
             renderer.full_screen = True
             stack.enter_context(erasing_from_the_second_column(renderer))
             stack.enter_context(moving_down_without_line_breaks(renderer))
+        self._line_may_be_unfinished = False
+        if not own_screen:
+            reserved = self.cmd.reserved_toolbar
+            # The application's own output is not the console's while rows are reserved.
+            output = self.app.output if reserved is None or bridge is None else reserved.display.terminal.output
+            screen_buffer_info = getattr(output, "get_win32_screen_buffer_info", None)
+            if screen_buffer_info is None:
+                self._line_may_be_unfinished = True
+            elif screen_buffer_info().dwCursorPosition.X:
+                # A Windows console answers at once, and the toolbar is in the first frame there.
+                if bridge is not None:
+                    bridge.note_line_left_unfinished()
+                else:
+                    self._end_line()
         self.app.after_render += self._display_started
         stack.callback(self.app.after_render.remove_handler, self._display_started)
         # This is for the proxy, which a display that starts with reserved rows can fall back to.
@@ -1623,6 +1682,7 @@ class CommandToolbar:
         input_ended = False
 
         try:
+            self._wait_to_know_of_an_unfinished_line()
             self._call_in_ui(enter)
             try:
                 while not still_open.acquire(timeout=0.1):
