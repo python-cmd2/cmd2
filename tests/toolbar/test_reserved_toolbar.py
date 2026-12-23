@@ -35,6 +35,8 @@ class Harness:
         self.pipe = self._pipe.__enter__()
         self.session: PromptSession[str] = PromptSession(input=self.pipe, output=self.backend, bottom_toolbar="STATUS")
         self.toolbar = ReservedToolbar(self.session, lambda: self.session.bottom_toolbar)
+        self.messages: list[str] = []
+        self.toolbar.message_handler = self.messages.append
         self.clear()
 
     def close(self) -> None:
@@ -79,7 +81,7 @@ def test_failed_reacquisition_releases_bindings_without_masking_the_guest(monkey
             assert harness.toolbar.bridge is None
             assert harness.app.output is harness.backend
             assert display.lease_depth == 0
-            assert isinstance(harness.toolbar.take_pending_error(), OSError)
+            assert [("resume failed" in message) for message in harness.messages] == ([True] if guest_fails else [])
     finally:
         harness.close()
 
@@ -654,18 +656,6 @@ class TestRefreshFailure:
         finally:
             harness.close()
 
-    def test_the_failure_is_reported_once(self) -> None:
-        harness = self.make()
-        try:
-            harness.toolbar.start()
-            harness.stream.fail_next()
-            harness.session.bottom_toolbar = "CHANGED"
-            harness.toolbar.refresh()
-            assert isinstance(harness.toolbar.take_pending_error(), OSError)
-            assert harness.toolbar.take_pending_error() is None
-        finally:
-            harness.close()
-
     def test_a_terminal_that_keeps_failing_gives_the_rows_back(self) -> None:
         """A terminal that fails twice is not coming back; legacy rendering is the fallback."""
         harness = Harness()
@@ -685,6 +675,7 @@ class TestRefreshFailure:
             assert harness.toolbar.is_active is False
             # The native toolbar renders again, which is what "fall back" means here.
             assert container.filter() is True
+            assert harness.messages == ["Bottom toolbar lost its reserved rows after an error: OSError('terminal went away')"]
         finally:
             harness.close()
 
@@ -696,7 +687,6 @@ class TestRefreshFailure:
             harness.session.bottom_toolbar = "ONE"
             harness.stream.fail_next()
             assert harness.toolbar.refresh() is False
-            harness.toolbar.take_pending_error()
 
             harness.session.bottom_toolbar = "TWO"
             assert harness.toolbar.refresh() is True
@@ -706,45 +696,27 @@ class TestRefreshFailure:
             assert harness.toolbar.refresh() is False
             # The success in between reset the count, so this is failure one again.
             assert harness.toolbar.is_active is True
+            assert harness.messages == []
         finally:
             harness.close()
 
-    def test_nothing_is_pending_when_nothing_failed(self) -> None:
-        harness = Harness()
-        try:
-            harness.toolbar.start()
-            assert harness.toolbar.take_pending_error() is None
-        finally:
-            harness.close()
-
-    def test_an_unreported_content_error_survives_teardown(self) -> None:
-        """The painter is dropped on stop; an error it still held would go with it."""
+    def test_a_failing_content_callback_is_reported_once(self) -> None:
+        """The painter keeps the last frame and the rows, and the callback is tried again each time."""
+        calls: list[int] = []
 
         def boom() -> str:
+            calls.append(1)
             raise RuntimeError("callback failed")
 
         harness = Harness()
         try:
             harness.toolbar.start()
             harness.toolbar.content = boom
-            harness.toolbar.refresh()
-            harness.toolbar.stop()
-            assert isinstance(harness.toolbar.take_pending_error(), RuntimeError)
-        finally:
-            harness.close()
-
-    def test_a_failing_content_callback_is_reported_too(self) -> None:
-        """The painter keeps the last frame; the error still has to reach the user once."""
-
-        def boom() -> str:
-            raise RuntimeError("callback failed")
-
-        harness = Harness()
-        try:
-            harness.toolbar.start()
-            harness.toolbar.content = boom
-            assert harness.toolbar.refresh() is False
-            assert isinstance(harness.toolbar.take_pending_error(), RuntimeError)
+            for _ in range(3):
+                assert harness.toolbar.refresh() is False
+            assert len(calls) == 3
+            assert harness.toolbar.is_active is True
+            assert harness.messages == ["Bottom toolbar was not updated after an error: RuntimeError('callback failed')"]
         finally:
             harness.close()
 
@@ -829,7 +801,7 @@ class TestAbandonedEmission:
             bridge = harness.toolbar.bridge
             assert bridge is not None
             bridge.stop_reserved_emission(OSError("terminal went away"))
-            assert isinstance(harness.toolbar.take_pending_error(), OSError)
+            assert len(harness.messages) == 1
         finally:
             harness.close()
 

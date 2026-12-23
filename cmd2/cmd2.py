@@ -2634,7 +2634,8 @@ class Cmd:
         in that time is lost.
 
         If this callback raises an exception during a command, the error is reported once and the
-        command carries on without the toolbar.
+        command carries on without the toolbar. With reserved rendering the toolbar keeps its last
+        content instead, at the prompt too, until this callback works again.
 
         :return: Content to populate the bottom toolbar.
         """
@@ -2765,6 +2766,17 @@ class Cmd:
         """The reserved-row toolbar owning the terminal, or ``None`` in legacy mode."""
         return self._reserved_toolbar
 
+    def _show_toolbar_message(self, message: str) -> None:
+        """Show what is to be known about the reserved toolbar, where it does not go into the middle of a prompt.
+
+        :param message: an error which the application carries on after
+        """
+        if self._command_toolbar is not None and self._command_toolbar.is_active:
+            self.perror(message)
+        else:
+            # Above the main prompt, or the next one
+            self.add_alert(msg=Text(message, style=Cmd2Style.ERROR))
+
     @contextlib.contextmanager
     def _reserved_toolbar_context(self) -> Generator[None]:
         """Own the reserved-row toolbar for the lifetime of one command loop.
@@ -2793,6 +2805,7 @@ class Cmd:
             lambda: self.main_session.bottom_toolbar,
             reserved_rows=self._bottom_toolbar_reserved_lines,
         )
+        toolbar.message_handler = self._show_toolbar_message
         try:
             # Another thread can have a pager open in a display of its own, which has borrowed the application
             # that the reservation is bound to. No other can start once there is a reservation.

@@ -158,7 +158,8 @@ class PromptToolkitBridge:
         # Frames in a row whose preparation raised. A layout which raises every time is
         # retried only so often; see _retry_frame().
         self._failed_preparations = 0
-        self._pending_error: BaseException | None = None
+        # What the last preparation raised, until one succeeds
+        self._preparation_error: Exception | None = None
         self._prompt_anchor: int | None = None
         self._resynchronization_reason: str | None = None
         # One entry per outstanding request, in the order they went out. An entry is ``None``
@@ -174,7 +175,7 @@ class PromptToolkitBridge:
         # What this bridge put in their place, so teardown can tell its own replacements from
         # something another caller installed afterwards.
         self._installed: dict[str, Any] = {}
-        self._emission_stopped_handler: Callable[[], None] | None = None
+        self._emission_stopped_handler: Callable[[BaseException], None] | None = None
         self._frame_committed_handler: Callable[[], object] | None = None
         self._render_attempted_handler: Callable[[], object] | None = None
         # Whether the last thing this bridge tried to emit actually reached the terminal, or
@@ -252,14 +253,6 @@ class PromptToolkitBridge:
             owner=self._owner_generation,
             terminal=self._terminal_generation,
         )
-
-    def take_pending_error(self) -> BaseException | None:
-        """Take the failure waiting to be reported, if there is one.
-
-        :return: the error to report once, or ``None``
-        """
-        error, self._pending_error = self._pending_error, None
-        return error
 
     # -- invalidation ----------------------------------------------------------------------
 
@@ -435,28 +428,28 @@ class PromptToolkitBridge:
         """
         self._render_suppressed = suppressed
 
-    def set_emission_stopped_handler(self, handler: "Callable[[], None]") -> None:
+    def set_emission_stopped_handler(self, handler: "Callable[[BaseException], None]") -> None:
         """Install what to call when reserved rendering has to be abandoned.
 
         The owner of the reservation is what runs here: rendering cannot resume until the rows
         have been given back and this bridge unbound, and only the owner can do either.
 
-        :param handler: called once, when emission is abandoned
+        :param handler: called once, when emission is abandoned, with the error it was abandoned
+            for. The terminal's lock can be held then.
         """
         self._emission_stopped_handler = handler
 
     def stop_reserved_emission(self, error: BaseException) -> None:
         """Abandon reserved rendering after a failure that could not be cleaned up.
 
-        :param error: what went wrong, to be reported once
+        :param error: what went wrong, for the owner to report
         """
         if self._reserved_emission_stopped:
             return
         self._reserved_emission_stopped = True
-        self._pending_error = error
         self._retire()
         if self._emission_stopped_handler is not None:
-            self._emission_stopped_handler()
+            self._emission_stopped_handler(error)
 
     def set_prompt_anchor(self, physical_row: int) -> None:
         """Record the physical row the prompt starts on.
@@ -488,10 +481,15 @@ class PromptToolkitBridge:
         another until a key or a refresh timer caused one.
 
         A frame whose preparation keeps raising is retried only a few times. Its layout is
-        broken until something changes, and whatever changes it causes a frame of its own.
+        broken until something changes, and whatever changes it causes a frame of its own. The
+        error goes where it goes when the renderer raises it without a bridge: out of the
+        render, to whoever runs the application. Kept here instead, it would leave a prompt or a
+        pager which is not on the screen waiting for its keys, and nobody told why.
+
+        :raises Exception: what the last of several preparations in a row raised
         """
-        if self._failed_preparations > _MAX_PREPARATION_RETRIES:
-            return
+        if self._failed_preparations > _MAX_PREPARATION_RETRIES and self._preparation_error is not None:
+            raise self._preparation_error
         self._redraw_pending = True
         if self._redraw_scheduler is not None:
             self._redraw_scheduler()
@@ -672,6 +670,7 @@ class PromptToolkitBridge:
         :param app: the application being rendered
         :param layout: the layout to render
         :return: whether the frame was emitted
+        :raises Exception: what preparing the frame raised, if it did so to the last
         """
         for _ in range(_LAST_FRAME_ATTEMPTS):
             self._reconfigure_if_resized()
@@ -683,6 +682,8 @@ class PromptToolkitBridge:
             prepared = self.prepare(app, layout, is_done=True)
             if prepared is not None and self.commit(prepared):
                 return True
+        if self._preparation_error is not None:
+            raise self._preparation_error
         return False
 
     def _reconfigure_if_resized(self) -> None:
@@ -886,7 +887,7 @@ class PromptToolkitBridge:
         try:
             render(app, app.layout if layout is None else layout, is_done)
         except Exception as error:  # noqa: BLE001 - a layout callback must not end a command
-            self._pending_error = error
+            self._preparation_error = error
             self._failed_preparations += 1
             self._forget_screen_switch(in_alternate_screen)
             self.require_resynchronization("preparing the frame raised")
@@ -895,6 +896,7 @@ class PromptToolkitBridge:
             self._renderer.output = original
             self._preparing = False
         self._failed_preparations = 0
+        self._preparation_error = None
 
         with self._lock.transaction("publish"):
             # Checking and publishing are one step. Apart, they are two, and a writer that
@@ -956,8 +958,10 @@ class PromptToolkitBridge:
                 replaying = True
                 prepared.batch.replay(self._display.output)
                 self._display.output.flush()
-            except Exception as error:  # noqa: BLE001 - the terminal's state is now unknown
-                self._pending_error = error
+            except Exception:  # noqa: BLE001 - the terminal's state is now unknown
+                # Not reported: the frame is drawn again once the terminal is in a known state.
+                # A terminal which cannot be put into one has the reservation given up, and what
+                # kept it from being is what is reported then.
                 if not replaying:
                     # None of the frame was sent, so the screen is the one it was before, and
                     # the renderer is told so. Left believing the frame's switch to the

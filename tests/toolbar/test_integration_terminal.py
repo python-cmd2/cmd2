@@ -1375,17 +1375,16 @@ class TestPager:
     """The built-in pager renders a full screen of its own, so its frames must not be
     suppressed the way an ordinary command's empty frames are."""
 
-    def test_abandoning_reservation_restores_legacy_display_and_routing(self, terminal_harness) -> None:
+    def test_abandoning_reservation_restores_legacy_display_and_routing(self, terminal_harness, monkeypatch) -> None:
         harness, terminal = terminal_harness
         with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
             reserved = harness.app.reserved_toolbar
             display = harness.app._command_toolbar
 
-            class BrokenContent:
-                def __pt_formatted_text__(self):
-                    raise ValueError("cannot format toolbar")
+            def paint(prepared):
+                raise OSError("cannot paint toolbar")
 
-            reserved.content = BrokenContent
+            monkeypatch.setattr(reserved.painter, "paint", paint)
 
             def fail():
                 reserved.refresh()

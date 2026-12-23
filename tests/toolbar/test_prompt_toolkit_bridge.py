@@ -167,14 +167,13 @@ class TestPreparation:
         assert prepared is not None
         assert prepared.batch.facts.size == Size(rows=23, columns=40)
 
-    def test_a_failing_preparation_reports_and_asks_for_resynchronization(self) -> None:
+    def test_a_failing_preparation_asks_for_resynchronization(self) -> None:
         def boom() -> str:
             raise RuntimeError("layout failed")
 
         harness = Harness(content=boom)
         assert harness.prepare() is None
         assert harness.bridge.needs_resynchronization is True
-        assert isinstance(harness.bridge.take_pending_error(), RuntimeError)
         assert harness.written() == ""
 
     def test_no_frame_is_prepared_while_resynchronization_is_owed(self) -> None:
@@ -280,7 +279,6 @@ class TestPartialCommitFailure:
         assert harness.bridge.commit(prepared) is False
         harness.backend.write_raw = real_write  # type: ignore[method-assign]
 
-        assert isinstance(harness.bridge.take_pending_error(), OSError)
         assert harness.bridge.needs_resynchronization is True
         assert harness.renderer._last_screen is None
         emitted = harness.clear()
@@ -336,7 +334,6 @@ class TestPartialCommitFailure:
 
         self.fail_once(harness.display, "clear_deferred_band")
         assert harness.bridge.commit(prepared) is False
-        assert isinstance(harness.bridge.take_pending_error(), OSError)
         assert harness.bridge.needs_resynchronization is True
         assert harness.renderer._in_alternate_screen is False
         # No switch was sent, so none is undone
@@ -364,7 +361,6 @@ class TestPartialCommitFailure:
 
         self.fail_once(harness.backend, fails)
         assert harness.bridge.commit(prepared) is False
-        assert isinstance(harness.bridge.take_pending_error(), OSError)
         emitted = harness.clear()
         assert emitted.count("\x1b[?1049l") == 1
         if fails == "enter_alternate_screen":
@@ -1266,16 +1262,15 @@ class TestRenderInterception:
         the application. It is an abandonment like any other: the owner is told, and nothing
         is drawn from a guessed origin."""
         harness = self.bound()
-        stopped: list[bool] = []
-        harness.bridge.set_emission_stopped_handler(lambda: stopped.append(True))
+        stopped: list[BaseException] = []
+        harness.bridge.set_emission_stopped_handler(stopped.append)
         harness.bridge.forget_prompt_anchor()
         harness.backend.enable_cpr = False
         harness.bridge.require_resynchronization("a command wrote")
         with set_app(harness.app):
             harness.renderer.render(harness.app, harness.app.layout)
-        assert stopped == [True]
+        assert [type(error) for error in stopped] == [ReservedModeFailureError]
         assert harness.bridge.reserved_emission_stopped is True
-        assert isinstance(harness.bridge.take_pending_error(), ReservedModeFailureError)
         assert harness.stream_recorder.getvalue() == ""
 
     def test_a_suppressed_render_paints_the_toolbar_and_emits_no_frame(self) -> None:
@@ -1551,7 +1546,10 @@ class TestRenderInterception:
         harness.bridge.unbind()
 
     def test_a_frame_which_keeps_failing_is_not_retried_without_end(self) -> None:
-        """A layout callback which always raises must not turn into a redraw loop."""
+        """A layout callback which always raises must not turn into a redraw loop.
+
+        Its error leaves the last attempt, as it leaves the renderer without a bridge.
+        """
         redraws: list[int] = []
 
         def content() -> str:
@@ -1567,7 +1565,7 @@ class TestRenderInterception:
                 harness.renderer.render(harness.app, harness.app.layout)
 
         harness.bridge.set_redraw_scheduler(redraw)
-        with set_app(harness.app):
+        with set_app(harness.app), pytest.raises(RuntimeError, match="never renders"):
             harness.renderer.render(harness.app, harness.app.layout)
         assert 1 <= len(redraws) <= 3
         harness.bridge.unbind()
@@ -1715,11 +1713,11 @@ class TestReviewRegressionsRoundThree:
         assert harness.display.is_reserved is True
 
     def test_abandoning_emission_tells_the_owner_to_release(self) -> None:
-        released: list[int] = []
+        released: list[BaseException] = []
         harness = self.bound()
-        harness.bridge.set_emission_stopped_handler(lambda: released.append(1))
+        harness.bridge.set_emission_stopped_handler(released.append)
         harness.bridge.stop_reserved_emission(OSError("terminal went away"))
-        assert released == [1]
+        assert [str(error) for error in released] == ["terminal went away"]
 
     def test_a_failed_erase_still_invalidates(self) -> None:
         """Review finding: it emitted something before it raised, and moved the cursor."""
@@ -1788,19 +1786,18 @@ class TestReviewRegressionsRoundThree:
 
     def test_abandoning_emission_twice_notifies_once(self) -> None:
         """The owner releases once; telling it again would release a reservation it re-took."""
-        released: list[int] = []
+        released: list[BaseException] = []
         harness = self.bound()
-        harness.bridge.set_emission_stopped_handler(lambda: released.append(1))
+        harness.bridge.set_emission_stopped_handler(released.append)
         harness.bridge.stop_reserved_emission(OSError("terminal went away"))
         harness.bridge.stop_reserved_emission(OSError("and again"))
-        assert released == [1]
-        assert str(harness.bridge.take_pending_error()) == "terminal went away"
+        assert [str(error) for error in released] == ["terminal went away"]
 
     def test_a_failed_cleanup_tells_the_owner_to_release(self) -> None:
         """Review finding: the one path that really abandons emission skipped the transition."""
-        released: list[int] = []
+        released: list[BaseException] = []
         harness = self.bound()
-        harness.bridge.set_emission_stopped_handler(lambda: released.append(1))
+        harness.bridge.set_emission_stopped_handler(released.append)
 
         prepared = harness.bridge.prepare(harness.app)
         assert prepared is not None
@@ -1808,7 +1805,7 @@ class TestReviewRegressionsRoundThree:
         assert harness.bridge.commit(prepared) is False
 
         assert harness.bridge.reserved_emission_stopped is True
-        assert released == [1]
+        assert [type(error) for error in released] == [OSError]
 
     @pytest.mark.parametrize("operation", ["clear", "erase"])
     def test_a_reply_in_transit_when_the_screen_cleared_is_not_reused(self, operation) -> None:

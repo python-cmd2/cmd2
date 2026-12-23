@@ -388,6 +388,10 @@ class ToolbarPainter:
     def prepare(self, content: "Callable[[], AnyFormattedText]") -> PreparedFrame | None:
         """Evaluate the toolbar's content once and lay it out, off the terminal lock.
 
+        The content can be a callback itself, as the one an application gives its session is, and
+        its styles are looked up in rules of the application's. Whatever any of it raises is the
+        application's error and not the terminal's, which nothing has been sent to.
+
         :param content: the callback returning the toolbar's formatted text
         :return: the prepared frame, or ``None`` if there is no reservation to paint, or
             evaluation failed, or a previous failure is still waiting to be reported
@@ -399,24 +403,24 @@ class ToolbarPainter:
         if geometry is None:
             return None
         try:
-            text = content()
+            frame = ToolbarFrame.build(
+                content(),
+                width=geometry.columns,
+                height=geometry.reserved_rows,
+                default_style=self._default_style,
+                text_style=self._text_style,
+            )
+            styles = {cell.style for row in frame.rows for cell in row}
+            attrs = {style: self._style.get_attrs_for_style_str(style) for style in styles}
         except Exception as error:  # noqa: BLE001 - a toolbar callback must not end a command
             # The last good frame stays on screen. A toolbar that blanks itself because a
             # callback raised is a worse failure than a stale one, and the command that was
             # running is not this callback's to interrupt.
             self._pending_error = error
             return None
-        frame = ToolbarFrame.build(
-            text,
-            width=geometry.columns,
-            height=geometry.reserved_rows,
-            default_style=self._default_style,
-            text_style=self._text_style,
-        )
-        styles = {cell.style for row in frame.rows for cell in row}
         return PreparedFrame(
             frame=frame,
-            attrs={style: self._style.get_attrs_for_style_str(style) for style in styles},
+            attrs=attrs,
             color_depth=self._color_depth,
             generation=geometry.generation,
         )

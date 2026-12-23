@@ -208,7 +208,12 @@ callback read state which commands keep up to date instead.
     Copy what you need while holding the lock, release it, and then prompt or page.
 
 If `get_bottom_toolbar()` raises an exception while a command is running, `cmd2` reports the error
-once and the command carries on without the toolbar.
+once and the command carries on without the toolbar. In reserved rendering, at the prompt as well as
+during a command, the toolbar goes on showing its last content instead, and is updated again as soon
+as the method works. `cmd2` reports such an error once in each run of the command loop.
+
+If the terminal does not accept the reserved toolbar itself, `cmd2` gives the reserved rows back,
+says why, and draws the toolbar as in `LEGACY` rendering from then on.
 
 !!! note
 
