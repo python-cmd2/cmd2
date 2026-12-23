@@ -162,6 +162,12 @@ while the command prints output.
 During command execution, `get_bottom_toolbar()` runs in a background UI thread. Keep the callback
 fast and use a lock when reading state that a command or another thread modifies.
 
+Do not run commands from `get_bottom_toolbar()`, such as through `PyBridge` or
+`onecmd_plus_hooks()`. During a command, the callback runs at the same time as that command, and the
+two share the application's state, such as `self.stdout`. A command run through `PyBridge` replaces
+`self.stdout` while it runs, so output which the other command writes in that time is lost. Have the
+callback read state which commands keep up to date instead.
+
 !!! warning
 
     A command must not hold a lock which `get_bottom_toolbar()` acquires while it calls anything
@@ -196,11 +202,11 @@ once and the command carries on without the toolbar.
 
 ### Commands That Take Over the Terminal
 
-While the toolbar is running, `ppaged()` uses an embedded pager which keeps the same toolbar visible
+While the toolbar is running, `ppaged()` uses a built-in pager which keeps the same toolbar visible
 and refreshing instead of handing the terminal to an external pager. Short output is printed
 directly above the toolbar, and longer output becomes a scrollable, searchable view. Set
 `self.use_builtin_pager = False` to opt out and use your configured external `pager`/`pager_chop`
-commands. See [Embedded pager](./os.md#embedded-pager) for the key bindings and full details.
+commands. See [Built-in pager](./os.md#built-in-pager) for the key bindings and full details.
 
 cmd2 temporarily hides the toolbar for external pagers, Python environments, and shell commands. It
 also hides it while a command's output is piped to another process, since that process may be
@@ -221,6 +227,22 @@ with self.suspend_bottom_toolbar():
     answer = input("Continue? ")
 ```
 
+Use this context even if your application has no toolbar. If the built-in pager is open on another
+thread, in the toolbar or in a display of its own, `suspend_bottom_toolbar()` closes the pager and
+waits for the terminal before your code runs. If the pager has yet to show the text, cmd2 prints it
+before handing over the terminal. Leaving the context does not reopen the pager. When a pipeline
+takes over the terminal from the pager, cmd2 restores the original output stream after the pipeline
+finishes.
+
+Calls to `ppaged()` during the suspension use the [external pager](./os.md#external-pagers). If
+suspensions nest or overlap, the toolbar comes back, and the built-in pager can open its own display
+again, only after all suspensions end.
+
+A command which runs on another thread closes no pager and hides no toolbar unless it suspends the
+toolbar, even if its output is captured through `PyBridge` or redirected to a file. If it calls
+`ppaged()` while the built-in pager is open, short output is there once the pager closes, and longer
+output opens in a second pager on top of the first.
+
 Suspending matters for subprocesses even when they only print. While the toolbar is displayed, the
 terminal is in raw mode, so the kernel generates no signals from keystrokes. cmd2 sends `Ctrl-C` on
 to its own process group, which reaches a subprocess your command started and waits on, but `Ctrl-\`
@@ -233,7 +255,13 @@ ended there, so whatever comes next starts on a new line.
 
 The command toolbar is used by the interactive command loop, including startup commands and scripts
 launched from that loop. It is disabled for non-interactive input. Calls to `onecmd_plus_hooks()`
-outside the command loop do not start a toolbar.
+outside the command loop do not start a toolbar. The one exception is the built-in pager, which
+shows the toolbar there too, for as long as it is open.
+
+In a terminal whose `TERM` is `dumb` or `unknown`, such as the shell mode of Emacs, `prompt-toolkit`
+draws a plain prompt without the toolbar, since such a terminal cannot move its cursor. `cmd2` then
+shows no toolbar while commands run either, and `ppaged()` uses the external pager. This does not
+apply where `self.stdout` is not `sys.stdout`, since `prompt-toolkit` then draws the prompt in full.
 
 ### Scrolling Back Through History
 

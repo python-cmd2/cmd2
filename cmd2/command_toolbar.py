@@ -12,13 +12,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator
-from concurrent.futures import Future
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from types import FrameType
 from typing import TYPE_CHECKING, Any, TextIO, TypeVar, cast
 
 from prompt_toolkit.application import Application, create_app_session, run_in_terminal
 from prompt_toolkit.application.current import _current_app_session, get_app_session
 from prompt_toolkit.cache import SimpleCache
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.filters import Condition, to_filter
 from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
@@ -164,11 +164,8 @@ def erasing_from_the_second_column(renderer: Renderer) -> Generator[None]:
         corner = "\x1b[H" if _on_own_screen(renderer) else ""
         output.write_raw(corner + ERASE_DOWN_FROM_FIRST_COLUMN)
 
-    vars(output)["erase_down"] = erase_down
-    try:
+    with _replacing(output, "erase_down", erase_down):
         yield
-    finally:
-        vars(output).pop("erase_down", None)
 
 
 @contextlib.contextmanager
@@ -199,11 +196,23 @@ def moving_down_without_line_breaks(renderer: Renderer) -> Generator[None]:
         else:
             write(data)
 
-    vars(output)["write"] = write_or_move_down
+    with _replacing(output, "write", write_or_move_down):
+        yield
+
+
+@contextlib.contextmanager
+def _replacing(output: Output, name: str, method: Callable[..., None]) -> Generator[None]:
+    """Replace a method of one output, and put back whatever it had before, which may be an earlier replacement."""
+    own = vars(output)
+    earlier = own.get(name)
+    own[name] = method
     try:
         yield
     finally:
-        vars(output).pop("write", None)
+        if earlier is None:
+            own.pop(name, None)
+        else:
+            own[name] = earlier
 
 
 def is_legacy_console(output: Output) -> bool:
@@ -215,6 +224,11 @@ def is_legacy_console(output: Output) -> bool:
     :param output: the output of a prompt-toolkit application
     """
     return hasattr(output, "get_win32_screen_buffer_info") and not hasattr(output, "vt100_output")
+
+
+def writes_above_toolbar(stream: object) -> bool:
+    """Return whether what is written to a stream goes above a displayed toolbar."""
+    return isinstance(stream, ToolbarStream) and (stream.proxy is not None or stream.serializer is not None)
 
 
 def pipe_target(stream: Any) -> Any:
@@ -242,6 +256,19 @@ class _DisplayStillRunningError(RuntimeError):
     """
 
 
+# Set while output is written above the toolbar, for which the display keeps the terminal raw.
+_writing_above_toolbar: contextvars.ContextVar[bool] = contextvars.ContextVar("_writing_above_toolbar", default=False)
+
+# Marks a display's own thread, where its callbacks run, such as the bottom toolbar's. A context variable would not do:
+# what another thread asks of the display's event loop runs in a copy of that thread's context.
+_display_thread = threading.local()
+
+
+def on_display_thread() -> bool:
+    """Whether this is a display's own thread, which has to keep running for that display to start or to stop."""
+    return getattr(_display_thread, "active", False)
+
+
 class _ContextStdoutProxy(StdoutProxy):
     """Print above the toolbar from its isolated application session, keeping unfinished lines.
 
@@ -252,11 +279,14 @@ class _ContextStdoutProxy(StdoutProxy):
     a row of its own, and it is continued from where it stopped when more output arrives.
     """
 
-    def __init__(self, toolbar_rows: Callable[[], int] = lambda: 1) -> None:
+    def __init__(self, toolbar_rows: Callable[[], int] = lambda: 1, *, own_screen: bool = False) -> None:
         """Start printing above a toolbar.
 
         :param toolbar_rows: returns how many rows the toolbar takes below the output
+        :param own_screen: True if the display draws on the alternate screen from its start to its stop, so that nothing
+                           is drawn below the output
         """
+        self._own_screen = own_screen
         # The line which output last left unfinished, exactly as written. Set before the
         # base class starts the thread which reads it.
         self._unfinished = ""
@@ -278,6 +308,13 @@ class _ContextStdoutProxy(StdoutProxy):
             output = self._output
             # See the base class: Windows resets autowrap at each flush.
             output.enable_autowrap()
+            if self._own_screen:
+                # The terminal puts the cursor back where the last output left it as the display leaves the alternate
+                # screen for this. That can be partway along a line written before the display started. The text goes on
+                # from there, and nothing drawn would erase a line which it leaves unfinished.
+                output.write_raw(text)
+                output.flush()
+                return
             if self._unfinished:
                 # The cursor is at the start of the row below the unfinished line. Go back
                 # to the row its last carriage return left it on, and write the rest of
@@ -299,7 +336,17 @@ class _ContextStdoutProxy(StdoutProxy):
         if loop is None:
             write_and_flush()
         else:
-            loop.call_soon_threadsafe(lambda: run_in_terminal(write_and_flush, in_executor=False))
+            loop.call_soon_threadsafe(self._write_in_terminal, write_and_flush)
+
+    @staticmethod
+    def _write_in_terminal(write: Callable[[], None]) -> None:
+        """Run write in the terminal as run_in_terminal() does, but with the terminal left raw while it writes."""
+        # run_in_terminal() runs it in a task, which starts with a copy of this context.
+        token = _writing_above_toolbar.set(True)
+        try:
+            run_in_terminal(write, in_executor=False)
+        finally:
+            _writing_above_toolbar.reset(token)
 
     @staticmethod
     def _last_line(text: str) -> str:
@@ -352,6 +399,83 @@ class _ContextStdoutProxy(StdoutProxy):
         return get_cwidth(_ESCAPE_RE.sub("", line))
 
 
+class OtherSigintHandler:
+    """Hold off a SIGINT handler other than cmd2's, which only cmdloop() installs, and tell it afterwards of a Ctrl-C.
+
+    Python's own handler raises KeyboardInterrupt wherever the main thread is. Only the main thread uses this, as Python
+    runs signal handlers there, and lets no other thread replace one.
+    """
+
+    def __init__(self, cmd: "Cmd") -> None:
+        """Start with no handler held off."""
+        self._cmd = cmd
+        self._handler: Callable[[int, FrameType | None], Any] | None = None
+        self._held: tuple[int, FrameType | None] | None = None
+
+    def hold_off(self) -> None:
+        """Replace the handler, unless it is cmd2's."""
+        handler = signal.getsignal(signal.SIGINT)
+        # What is not callable ignores the signal, or has it end the process.
+        if callable(handler) and handler != self._cmd.sigint_handler:
+            self._held = None
+            signal.signal(signal.SIGINT, self._hold)
+            self._handler = handler
+
+    def _hold(self, signum: int, frame: FrameType | None) -> None:
+        self._held = (signum, frame)
+
+    def put_back(self) -> None:
+        """Put back the handler which was replaced, and call it if a Ctrl-C has arrived since."""
+        handler, self._handler = self._handler, None
+        if handler is not None:
+            signal.signal(signal.SIGINT, handler)
+            if self._held is not None:
+                handler(*self._held)
+
+
+class SigintHold:
+    """Hold a Ctrl-C back while the main thread does something short which an exception must not cut short.
+
+    Unlike Cmd.sigint_protection, which ignores a Ctrl-C, this acts on it as the block ends.
+    """
+
+    def __init__(self, cmd: "Cmd") -> None:
+        """Start with nothing held back."""
+        # Only the main thread uses these, as Python runs signal handlers there.
+        self._depth = 0
+        self._held: Callable[[], None] | None = None
+        self._other_handler = OtherSigintHandler(cmd)
+
+    def hold(self, handle: Callable[[], None]) -> bool:
+        """Keep what a signal handler has to do until the block ends.
+
+        :param handle: called at the end of the block
+        :return: False if the main thread is not in such a block, so the handler has to do it now
+        """
+        if not self._depth:
+            return False
+        self._held = handle
+        return True
+
+    def __enter__(self) -> None:
+        """Begin to hold a Ctrl-C back, if this is the main thread."""
+        if threading.current_thread() is threading.main_thread():
+            if not self._depth:
+                self._other_handler.hold_off()
+            self._depth += 1
+
+    def __exit__(self, *args: object) -> None:
+        """Act on a Ctrl-C which was held back."""
+        if threading.current_thread() is threading.main_thread():
+            self._depth -= 1
+            if not self._depth:
+                # Taken first, as another Ctrl-C can raise from here on. It would be left for a later write to act on.
+                handle, self._held = self._held, None
+                self._other_handler.put_back()
+                if handle is not None:
+                    handle()
+
+
 class ToolbarStream:
     """Keep a stable stream identity across suspensions and cmd2 redirections.
 
@@ -363,14 +487,22 @@ class ToolbarStream:
     is what a suspended toolbar leaves behind.
     """
 
-    def __init__(self, original: TextIO, lock: "threading.RLock") -> None:
+    def __init__(self, original: TextIO, lock: "threading.RLock", sigint_hold: SigintHold) -> None:
         """Wrap a terminal stream while preserving its ordinary file attributes."""
         self.original = original
         self.proxy: StdoutProxy | None = None
         self.serializer: SerializedTerminalWriter | None = None
+        # Whether the display has stopped, and this is of no more use
+        self.stopped = False
         # Shared with the toolbar so a write from another thread cannot land on a proxy
         # that is being closed. Such a write is accepted by the dead proxy and discarded.
         self._lock = lock
+        # The proxy puts text in a queue.Queue. An exception raised within its put() can leave the lock of the queue
+        # held, and a signal handler which writes while put() has it waits for it. No more could be written after either.
+        # A serialized write has the lock of the terminal, which the display's thread also waits for, and an exception can
+        # leave that held as well. It keeps count of where the cursor is, too, which a write cut short would make wrong.
+        # A write to the terminal itself can wait for the terminal, so a Ctrl-C must be able to end that.
+        self._sigint_hold = sigint_hold
         self.buffer = _ToolbarBuffer(self)
 
     def write(self, data: str) -> int:
@@ -378,7 +510,10 @@ class ToolbarStream:
         with self._lock:
             serializer = self.serializer
             if serializer is None:
-                return (self.proxy or self.original).write(data)
+                if self.proxy is None:
+                    return self.original.write(data)
+                with self._sigint_hold:
+                    return self.proxy.write(data)
         # Chosen and performed in one acquisition, or performed after a single one. Deciding
         # under the lock, releasing it, and then taking it again to act would let the
         # destination change in between -- a serializer installed in that gap would be
@@ -387,20 +522,33 @@ class ToolbarStream:
         # The serializer runs after the release because it takes the terminal lock, which is
         # the last lock in the output path: carrying a routing lock into it is the deadlock
         # the ordering rule exists to prevent.
-        return serializer.write(data)
+        with self._sigint_hold:
+            return serializer.write(data)
 
     def flush(self) -> None:
         """Flush the currently active output stream."""
         with self._lock:
             serializer = self.serializer
             if serializer is None:
-                (self.proxy or self.original).flush()
+                if self.proxy is None:
+                    self.original.flush()
+                else:
+                    with self._sigint_hold:
+                        self.proxy.flush()
                 return
-        serializer.flush()
+        with self._sigint_hold:
+            serializer.flush()
 
     def __getattr__(self, name: str) -> Any:
         """Delegate file attributes to the original terminal stream."""
         return getattr(self.original, name)
+
+
+def without_stopped_display(stream: Any) -> Any:
+    """Return the stream which a display that has stopped wrapped, or the stream itself if no such display did."""
+    while isinstance(stream, ToolbarStream) and stream.stopped:
+        stream = stream.original
+    return stream
 
 
 class _ToolbarBuffer:
@@ -438,15 +586,42 @@ class CommandToolbar:
     proxy so that it appears above the toolbar.
     """
 
-    def __init__(self, cmd: "Cmd") -> None:
-        """Configure a command display using the main prompt's terminal and settings."""
+    def __init__(self, cmd: "Cmd", *, stream: TextIO | None = None) -> None:
+        """Configure a command display using the main prompt's terminal and settings.
+
+        :param cmd: the application whose main prompt's terminal the display borrows
+        :param stream: where output goes which is written directly instead of being paged, such as output which fits
+                       on the screen. None for whatever cmd.stdout is at the time, as for the command toolbar, whose
+                       output follows a command's redirection.
+        """
         self.cmd = cmd
+        self.stream = stream
         self._stack: contextlib.ExitStack | None = None
+        self._pending_output: str | None = None
         self._keys: list[KeyPress] = []
         self._error: BaseException | None = None
         self._ready = threading.Event()
+        # A temporary display can be asked to give up the terminal even while it is starting.
+        self.pager_close_requested = threading.Event()
+        # The threads with a pager open in this display, the last of them on top, and how many threads are about to pause
+        # it. Both change only while the application's _pager_lock is held.
+        self._paging: list[int] = []
+        # The layout and key bindings of each pager which is open, the last of them on top, and what gives the application
+        # back what the first of them changed. They change on the display's own thread, or with _pager_lock held once that
+        # thread has ended.
+        self._open_pagers: list[tuple[Layout, KeyBindings]] = []
+        self._under_pagers = contextlib.ExitStack()
+        self._pausers = 0
+        # Held while the display is paused, resumed or stopped, which more than one thread can ask for. The suspensions
+        # which are in force are counted, and whether the first of them paused the display for the last to resume.
+        self._pause_lock = threading.RLock()
+        self._suspensions = 0
+        self._resume_after_suspensions = False
+        # What the display's thread and proxy run in, whose current application session is the main prompt's terminal.
+        self._context = contextvars.copy_context()
         self._thread: threading.Thread | None = None
         self._streams: list[ToolbarStream] = []
+        self.sigint_hold = SigintHold(cmd)
         self._proxy: StdoutProxy | None = None
         self._serialized = False
         self._lock = threading.RLock()
@@ -456,9 +631,8 @@ class CommandToolbar:
         # context that never entered the session does not fall back to creating a new output --
         # which, on a Windows runner with no real console, raises.
         self._app_session: Any = None
-        # Whether the built-in pager is on screen, and whether a reservation abandoned while it
-        # was owe a legacy fallback once it closes. Both are read on the display's loop.
-        self._paging = False
+        # Whether a reservation abandoned while a pager was open owes a legacy fallback once the
+        # last pager closes. This is read on the display's loop.
         self._legacy_fallback_pending = False
         # Set once the display has stopped after an error. It is reported once and not
         # restarted, so a callback which keeps failing cannot repeat that at every pause.
@@ -583,6 +757,12 @@ class CommandToolbar:
         """Return how many rows the toolbar took when it was last drawn."""
         return self._toolbar_height
 
+    def toolbar_rows_to_leave(self) -> int:
+        """Return how many rows to leave for the toolbar without measuring it: as many as it last took, at least one."""
+        if self.cmd.main_session.bottom_toolbar is None:
+            return 0
+        return max(1, self._toolbar_rows())
+
     def start(self) -> None:
         """Start rendering and protect terminal output."""
         stack = contextlib.ExitStack()
@@ -603,10 +783,11 @@ class CommandToolbar:
             for obj, name in ((self.cmd, "stdout"), (sys, "stdout"), (sys, "stderr")):
                 stream = getattr(obj, name)
                 if stream.isatty():
-                    wrapper = ToolbarStream(stream, self._lock)
+                    wrapper = ToolbarStream(stream, self._lock, self.sigint_hold)
                     self._streams.append(wrapper)
                     setattr(obj, name, cast(TextIO, wrapper))
                     stack.callback(self._restore_stream, obj, name, wrapper)
+            self._context = contextvars.copy_context()
             self._resume()
         except BaseException:
             # A cleanup that cannot finish is reported by the state it leaves behind -- the
@@ -616,10 +797,13 @@ class CommandToolbar:
                 self.stop()
             raise
 
-    @staticmethod
-    def _restore_stream(obj: Any, name: str, stream: ToolbarStream) -> None:
-        if getattr(obj, name) is stream:
-            setattr(obj, name, stream.original)
+    def _restore_stream(self, obj: Any, name: str, stream: ToolbarStream) -> None:
+        # Another thread can have replaced it meanwhile to capture or redirect a command's output. It puts back the original
+        # then, once it finds that this display has stopped.
+        with self.cmd._pager_lock:
+            stream.stopped = True
+            if getattr(obj, name) is stream:
+                setattr(obj, name, stream.original)
 
     def _watch_for_resizes(self, stack: contextlib.ExitStack) -> None:
         """Have the display hear of a resize at once, for as long as it holds a reservation.
@@ -677,11 +861,28 @@ class CommandToolbar:
         # This layout, the main prompt's, and each pager's all have windows of their own.
         stack.callback(setattr, self.app, "layout", self.app.layout)
         self._apply_display_layout()
-        for name, value in (("key_bindings", self._bindings), ("erase_when_done", erase_when_done)):
+        settings: list[tuple[str, object]] = [("key_bindings", self._bindings), ("erase_when_done", erase_when_done)]
+        # A display started for the pager draws on the terminal's alternate screen from its start to its stop. On the
+        # screen the pager was opened from, it would draw from the first column of the cursor's row and erase from there
+        # as it stopped, taking with it a line which earlier output left unfinished. Leaving the alternate screen puts
+        # back that screen and the cursor as they were, and output written meanwhile goes there as it does for the pager.
+        # No such display is started while rows are reserved for the toolbar.
+        own_screen = self.cmd._pager_display is self
+        if own_screen:
+            settings.append(("full_screen", True))
+        for name, value in settings:
             stack.callback(setattr, self.app, name, getattr(self.app, name))
             setattr(self.app, name, value)
+        if own_screen:
+            renderer = self.app.renderer
+            stack.callback(setattr, renderer, "full_screen", renderer.full_screen)
+            renderer.full_screen = True
+            stack.enter_context(erasing_from_the_second_column(renderer))
+            stack.enter_context(moving_down_without_line_breaks(renderer))
         self.app.after_render += self._display_started
         stack.callback(self.app.after_render.remove_handler, self._display_started)
+        # This is for the proxy, which a display that starts with reserved rows can fall back to.
+        self._keep_terminal_raw_while_writing(stack)
         if bridge is not None:
             # Set before the worker's first frame, including after a guest handoff.
             # Recovery at that frame must restore command modes without homing its cursor.
@@ -695,49 +896,65 @@ class CommandToolbar:
         context = contextvars.copy_context()
 
         def run() -> None:
+            _display_thread.active = True
             try:
                 self.app.run(pre_run=self._handle_loop_errors, handle_sigint=False, set_exception_handler=False)
-            except EOFError:
-                pass
             except BaseException as exc:  # noqa: BLE001
+                if isinstance(exc, EOFError) and self.app.input.closed:
+                    # The terminal's input ended, which stops the display as an ordinary shutdown and resets the
+                    # renderer. An EOFError from anywhere else, such as the toolbar's callback, is a failure.
+                    return
                 # Propagate startup/render failures to the command thread. Stopping after an
                 # error in the loop draws a last frame, and a failure there is only a
                 # consequence of the error already recorded.
                 if self._error is None:
                     self._error = exc
+                # prompt-toolkit resets the renderer as an application stops, but not after a failure of its first
+                # frame. That frame may have entered the alternate screen and turned on bracketed paste, which would
+                # stay so once whatever it left unwritten was written. Resetting leaves them after it. It writes to
+                # the terminal, which may be what failed, and the error is already recorded if so.
+                with contextlib.suppress(Exception):
+                    self.app.renderer.reset()
             finally:
                 self._ready.set()
                 self._app_exited()
 
-        self._thread = threading.Thread(target=context.run, args=(run,), name="cmd2-toolbar", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=context.run, args=(run,), name="cmd2-toolbar", daemon=True)
+        # A thread can fail to start, as when the process has as many as it may have. Only one which started is
+        # for _pause() to wait for, which it does before giving the application back.
+        thread.start()
+        self._thread = thread
         if not self._ready.wait(timeout=_STARTUP_TIMEOUT):
             # Bounded so a display that never reports itself started fails here instead of
             # holding the command thread forever. The toolbar is cosmetic; a command waiting
             # indefinitely on one is not a trade anyone would choose.
             raise TimeoutError(f"the bottom toolbar did not start within {_STARTUP_TIMEOUT} seconds")
-        if self._error is not None:
-            raise self._error
-        if self._install_serializers():
-            return
-        self._install_legacy_proxy()
+        with self._lock:
+            # The display can fail as soon as it has drawn its first frame. It reports that as it stops only once output
+            # is routed around the toolbar, and this raises it only if it came before, so both decide under the same lock.
+            if self._error is not None:
+                raise self._error
+            if not self._install_serializers():
+                self._install_legacy_proxy(own_screen=own_screen)
 
-    def _install_legacy_proxy(self) -> None:
-        """Route output through the native toolbar's erase-and-redraw proxy."""
-        # Built with the display's session active. The proxy resolves its output from the
-        # current app session; a fallback can be scheduled onto the loop from a context that
-        # never entered that session, where the proxy would otherwise create a fresh output
-        # and, on a console-less Windows runner, raise.
-        token = _current_app_session.set(self._app_session) if self._app_session is not None else None
-        try:
-            proxy = _ContextStdoutProxy(self._toolbar_rows)
-        finally:
-            if token is not None:
-                _current_app_session.reset(token)
+    def _install_legacy_proxy(self, *, own_screen: bool = False) -> None:
+        """Route output through the native toolbar's erase-and-redraw proxy, unless it is already.
+
+        :param own_screen: True if the display draws on the alternate screen from its start to its stop
+        """
         with self._lock:
             if self._proxy is not None:
-                proxy.close()
                 return
+            # Built with the display's session active. The proxy resolves its output from the
+            # current app session; a fallback can be scheduled onto the loop from a context that
+            # never entered that session, where the proxy would otherwise create a fresh output
+            # and, on a console-less Windows runner, raise.
+            token = _current_app_session.set(self._app_session) if self._app_session is not None else None
+            try:
+                proxy = _ContextStdoutProxy(self._toolbar_rows, own_screen=own_screen)
+            finally:
+                if token is not None:
+                    _current_app_session.reset(token)
             self._proxy = proxy
             self._serialized = False
             for stream in self._streams:
@@ -782,8 +999,8 @@ class CommandToolbar:
         """Switch a running display over to legacy routing and layout, on its own loop."""
         if self._pausing or not self.app.is_running or self.app.is_done:
             return
-        if self._paging:
-            # The pager is on screen. Installing the erase-and-redraw proxy or resetting the
+        if self._open_pagers:
+            # A pager is on screen. Installing the erase-and-redraw proxy or resetting the
             # renderer now would run run_in_terminal under the pager and quit its alternate
             # screen, flashing the command output through. The native toolbar is already
             # unhidden, so a redraw shows it on the pager's bottom row; the rest waits for the
@@ -840,6 +1057,28 @@ class CommandToolbar:
         if bridge is not None:
             bridge.set_render_suppressed(suppressed)
 
+    def _keep_terminal_raw_while_writing(self, stack: contextlib.ExitStack) -> None:
+        """Leave the terminal raw while output is written above the toolbar, until the stack closes.
+
+        Output goes above the toolbar through run_in_terminal(), which hands the terminal over in cooked mode, as to a
+        program which reads lines from it. Writing needs no such thing. In cooked mode the terminal driver itself would act
+        on a Ctrl-Z or Ctrl-C typed meanwhile, and echo what is typed. Ctrl-Z would then stop the job at once, where the
+        display's own stop waits for the replies to its cursor position requests, and a reply still on its way would go to
+        the shell. Ctrl-Z itself still hands the terminal over in cooked mode, for a shell which does not set its own.
+        """
+        terminal_input = self.app.input
+        own = vars(terminal_input).get("cooked_mode")
+        cooked_mode = terminal_input.cooked_mode
+
+        def cooked_mode_unless_writing() -> contextlib.AbstractContextManager[None]:
+            return contextlib.nullcontext() if _writing_above_toolbar.get() else cooked_mode()
+
+        cast("Any", terminal_input).cooked_mode = cooked_mode_unless_writing
+        if own is None:
+            stack.callback(vars(terminal_input).pop, "cooked_mode", None)
+        else:
+            stack.callback(setattr, terminal_input, "cooked_mode", own)
+
     def _handle_loop_errors(self) -> None:
         """Stop the display on the first unhandled error in its event loop.
 
@@ -857,6 +1096,11 @@ class CommandToolbar:
         ``_resume()`` raises it if the display has not finished starting. After that,
         ``_app_exited()`` reports it once.
         """
+        if "handle" in context and not self.app.is_running:
+            # A callback failed once the application had ended, which is no failure of the display. On a legacy Windows
+            # console, letting go of the key which closed the pager is input as well. prompt-toolkit then goes on to wait
+            # for more, which the loop refuses while it closes.
+            return
         if self._error is None:
             self._error = context.get("exception") or RuntimeError(context.get("message", "unknown error"))
         self._exit()
@@ -877,7 +1121,7 @@ class CommandToolbar:
         with self._lock:
             # Leave self._proxy set so that the next _pause() still drains and closes
             # it. With the display gone, its worker writes to the terminal directly.
-            started = self._proxy is not None or self._serialized
+            started = self._is_displayed
             for stream in self._streams:
                 stream.proxy = None
                 stream.serializer = None
@@ -912,12 +1156,14 @@ class CommandToolbar:
         # Render suppression stays on until the display has fully stopped: its final frame at
         # shutdown must be the suppressed no-op, not an emitted one that erases the command
         # output. _finish_pause lifts it, once the terminal is the main prompt's again.
+        started = False
         try:
             try:
                 # Hold off other threads while the proxy drains so their output is never
                 # handed to a proxy whose worker has already stopped. Writes that arrive
                 # after this go straight to the terminal, still in order.
                 with self._lock:
+                    started = self._is_displayed
                     try:
                         if self._proxy is not None:
                             self._proxy.flush()
@@ -933,8 +1179,12 @@ class CommandToolbar:
             finally:
                 # The lock is released before joining, since the toolbar thread may be
                 # blocked writing through a stream that is waiting on it.
-                if self.app.is_running and self.app.loop is not None:
-                    self.app.loop.call_soon_threadsafe(self._exit)
+                loop = self.app.loop
+                if self.app.is_running and loop is not None:
+                    # The display can stop on its own once it has been found running here, and a loop which is closed
+                    # takes nothing. It has stopped then, which is all that was to be asked of it.
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._exit)
                 if self._thread is not None:
                     # Bounded, so a render callback blocked inside the display cannot hold the
                     # thread that is tearing it down.
@@ -944,6 +1194,10 @@ class CommandToolbar:
                 self._finish_pause()
         finally:
             self._pausing = False
+        if started and self._error is not None:
+            # The display stopped after an error of its own, and may have done so once this had begun to pause it. Then
+            # _app_exited() left the streams to this, and the report with them.
+            self._report_failure(self._error)
 
     def _finish_pause(self) -> None:
         """Give the borrowed application back and hand over the keys typed meanwhile.
@@ -1011,14 +1265,26 @@ class CommandToolbar:
 
     def stop(self) -> None:
         """Flush output, stop rendering, and restore the terminal and its streams."""
-        try:
-            for stream in self._streams:
-                stream.buffer.finish()
-            self._pause()
-        finally:
+
+        def restore_streams() -> None:
             if self._stack is not None:
                 self._stack.close()
                 self._stack = None
+
+        def write_pending_output() -> None:
+            # The text has been taken as shown, so it is written whatever else failed.
+            if self._pending_output is not None:
+                text, self._pending_output = self._pending_output, None
+                self.cmd._write_pager_output(text, self._direct_stream(None))
+
+        # Any step can fail, as writing what is left of a stream's output does once the terminal has gone away. Each is
+        # still taken before the error is raised, so the main prompt's application and the streams are given back.
+        with self._pagers_closed(), self._pause_lock, contextlib.ExitStack() as steps:
+            steps.callback(write_pending_output)
+            steps.callback(restore_streams)
+            steps.callback(self._pause)
+            for stream in reversed(self._streams):
+                steps.callback(stream.buffer.finish)
 
     @property
     def thread_is_alive(self) -> bool:
@@ -1026,21 +1292,36 @@ class CommandToolbar:
         return self._thread is not None and self._thread.is_alive()
 
     @property
+    def _is_displayed(self) -> bool:
+        """Whether output is routed around the toolbar, which it is from when the display has started until it pauses."""
+        return self._proxy is not None or self._serialized
+
+    @property
     def is_active(self) -> bool:
         """Whether the display currently owns the terminal."""
-        return (self._proxy is not None or self._serialized) and self.app.is_running
+        return self._is_displayed and self.app.is_running
+
+    @property
+    def failed(self) -> bool:
+        """Whether the display reported an error after startup."""
+        return self._failed
 
     def _call_in_ui(self, func: Callable[[], _R]) -> _R:
         """Change UI state on its event loop, propagating failures to the command."""
-        result: Future[_R] = Future()
+        values: list[_R] = []
+        errors: list[BaseException] = []
+        # Given up once func has returned. A Ctrl-C which arrives while the main thread waits for a Future or an Event can
+        # leave the lock within it held, and the display's thread would wait for that for good. This is only a lock.
+        unanswered = threading.Lock()
+        unanswered.acquire()
 
         def call() -> None:
             try:
-                value = func()
+                values.append(func())
             except BaseException as exc:  # noqa: BLE001
-                result.set_exception(exc)
-            else:
-                result.set_result(value)
+                errors.append(exc)
+            finally:
+                unanswered.release()
 
         loop = self.app.loop
         stopped = loop is None
@@ -1056,20 +1337,11 @@ class CommandToolbar:
             if self._error is not None:
                 raise self._error
             raise _NotRunningError("Toolbar is not running")
-        while True:
-            try:
-                value = result.result(timeout=0.1)
-            except FutureTimeoutError:
-                if result.done():
-                    # The callback finished while this poll was expiring, or raised a
-                    # TimeoutError of its own -- indistinguishable here, because
-                    # concurrent.futures.TimeoutError is TimeoutError on Python 3.11+.
-                    # Ask the future for its outcome rather than re-raising this poll's
-                    # timeout, which would report a failure for a call that succeeded.
-                    return result.result()
-                self._check_running()
-            else:
-                return value
+        while not unanswered.acquire(timeout=0.1):
+            self._check_running()
+        if errors:
+            raise errors.pop()
+        return values.pop()
 
     def _check_running(self) -> None:
         if not self.thread_is_alive:
@@ -1081,39 +1353,132 @@ class CommandToolbar:
         """Return how many columns of a line page() shows on a row, which is the width to render text for it at."""
         return text_columns(self.app.output.get_size().columns)
 
-    def page(self, text: str, *, chop: bool) -> bool:
+    def pager_size(self) -> Size | None:
+        """Measure the terminal, giving up a standalone display if its size is unavailable."""
+        try:
+            return self.app.output.get_size()
+        except Exception as exc:
+            if self.cmd._pager_display is not self:
+                raise
+            self.cmd._disable_pager_display(exc)
+            return None
+
+    @property
+    def _is_for_this_thread(self) -> bool:
+        """Whether this display was started for a pager of the current thread, and not for a command or another thread."""
+        return self.cmd._pager_display is self and self.cmd._pager_display_owner == threading.get_ident()
+
+    def _direct_stream(self, stream: TextIO | None) -> TextIO:
+        """Return what to write to for output which is written directly instead of being paged.
+
+        :param stream: the stream which the output is for, or None for the one this display was started with
+        """
+        if stream is None:
+            stream = self.cmd.stdout if self.stream is None else self.stream
+        # The display can have wrapped it since. Text written to the wrapper goes above the display.
+        # A ToolbarStream takes the place of a stream without being one to a type checker.
+        return next((cast(TextIO, wrapper) for wrapper in self._streams if wrapper.original is stream), stream)
+
+    def _direct_output(self, text: str, stream: TextIO) -> str:
+        """Prepare the terminal text for both measurement and writing. The pager is given _pager_text() instead."""
+        text = writable(text, styled=not is_legacy_console(self.app.output))
+        encoding = getattr(stream, "encoding", None)
+        if not isinstance(encoding, str) or text.isascii():
+            return text
+        # UTF-8 can represent everything except surrogate code points, which can occur in filenames.
+        if encoding == "utf-8" and not re.search(r"[\ud800-\udfff]", text):
+            return text
+        errors = getattr(stream, "errors", None) or "strict"
+        try:
+            return text.encode(encoding, errors=errors).decode(encoding, errors=errors)
+        except UnicodeEncodeError:
+            # Match the fallback in _write_pager_output() when the stream rejects the text.
+            return text.encode(encoding, errors="backslashreplace").decode(encoding)
+        except LookupError:
+            # The stream names a codec or an error handler which Python does not have, and is given the text as it is.
+            return text
+
+    def _pager_text(self, text: str) -> str:
+        """Return the text for the pager to show, with what the display cannot encode as backslash escapes.
+
+        prompt-toolkit writes to a terminal's stream in that stream's encoding, and a character which the encoding lacks
+        as a question mark, which says nothing of what it was. Output written directly has a backslash escape for it. The
+        stream which that goes to need not be the display's, so its encoding is not the one which matters here.
+        """
+        output = self.app.output
+        # A legacy Windows console is written to as UTF-16, whatever its stream's encoding is.
+        if text.isascii() or is_legacy_console(output):
+            return text
+        # An output can have a stream with no encoding, or one which names no codec, which it writes text to as it is.
+        with contextlib.suppress(AttributeError, LookupError):
+            encoding = output.encoding()
+            if isinstance(encoding, str):
+                try:
+                    text.encode(encoding)
+                except UnicodeEncodeError:
+                    return text.encode(encoding, errors="backslashreplace").decode(encoding)
+        return text
+
+    def write_output(self, text: str, stream: TextIO | None = None) -> None:
+        """Write the captured text safely, stripping styles on legacy consoles."""
+        stream = self._direct_stream(stream)
+        self.cmd._write_pager_output(self._direct_output(text, stream), stream)
+
+    def write_if_fits(
+        self, text: str, size: Size, *, chop: bool, toolbar_height: int = 0, stream: TextIO | None = None
+    ) -> bool:
+        """Write text directly if it fits with room for the toolbar and cursor."""
+        stream = self._direct_stream(stream)
+        text = self._direct_output(text, stream)
+        # output_fits() drops the final newline. The cursor can share the first toolbar row. Earlier output, which need
+        # not have gone through cmd2, may have left the cursor partway along its row, where the text's first line begins.
+        reserved_rows = toolbar_height or int(text.endswith("\n"))
+        if not output_fits(text, size.columns, max(0, size.rows - reserved_rows), chop=chop, may_continue_a_line=True):
+            return False
+        if self._stack is not None and self._is_for_this_thread:
+            # A temporary display was started for the pager, and the text fits after all: the toolbar is shorter than
+            # when it was last drawn, or the terminal grew. Wait for stop() to restore stdout, so that the display's
+            # proxy cannot end an unfinished line as it stops. A signal handler can have paged some while the pager is open.
+            self._pending_output = (self._pending_output or "") + text
+        else:
+            self.cmd._write_pager_output(text, stream)
+        return True
+
+    def page(self, text: str, *, chop: bool, stream: TextIO | None = None) -> bool:
         """Show a pager above the same toolbar without starting another input reader.
 
         :param text: what to show, rendered for a terminal of pager_columns() columns
         :param chop: True to cut lines off at the edge of the screen, False to wrap them
-        :return: False if the display has stopped after an error, or stops after one while the pager is
-                 open, or stops because the terminal's input ended before the pager opened, which leaves the
-                 text to be shown some other way; True otherwise
+        :param stream: where the text goes if it is written directly. None for the stream which the display was started
+                       with, or cmd.stdout for the command toolbar.
+        :return: False if the display failed or gave up the terminal before showing the text.
+                 The caller then needs to deliver the text another way. True otherwise.
         """
+        size = self.pager_size()
+        if size is None:
+            return False
         try:
-            self._page(text, chop=chop)
-        except (EOFError, _NotRunningError):
-            # The terminal's input ended before the pager opened, which ends the display as an ordinary shutdown
-            # and not as a failure for the command to hear about. That can be before the pager was asked for, while
-            # the command was rendering the text, which leaves no display to ask. The text has not been shown.
-            return False
+            self._page(text, size, chop=chop, stream=stream)
         except BaseException as exc:
-            if exc is not self._error:
-                raise
-            # The display stopped after an error of its own, such as one from the toolbar's callback, and has
-            # reported it. The command carries on without a toolbar, and so without the pager it draws. That
-            # can be before the pager opens: the text was rendered since the toolbar was found running.
-            thread = self._thread
-            if thread is not None:
-                # An error met while the toolbar was measured for the pager ends the display, which takes
-                # a moment more. The terminal is the command's once it has, to show the text some other way.
-                thread.join(timeout=_SHUTDOWN_TIMEOUT)
-            return False
+            if exc is self._error:
+                # The display stopped after an error of its own, such as one from the toolbar's callback, and has
+                # reported it. That includes an EOFError which the callback raised. The command carries on without a
+                # toolbar, and so without the pager it draws. That can be before the pager opens: the text was rendered
+                # since the toolbar was found running.
+                thread = self._thread
+                if thread is not None:
+                    # An error met while the toolbar was measured for the pager ends the display, which takes
+                    # a moment more. The terminal is the command's once it has, to show the text some other way.
+                    thread.join(timeout=_SHUTDOWN_TIMEOUT)
+                return False
+            if isinstance(exc, (EOFError, _NotRunningError)):
+                # Input ended or another reader requested the terminal before the pager could show the text.
+                return False
+            raise
         return True
 
-    def _page(self, text: str, *, chop: bool) -> None:
+    def _page(self, text: str, size: Size, *, chop: bool, stream: TextIO | None) -> None:
         """Write the text if it fits on the screen, and show it in a pager until that is closed if not."""
-        size = self.app.output.get_size()
 
         def measure_toolbar() -> int:
             if not self.app.renderer.height_is_known:
@@ -1133,23 +1498,10 @@ class CommandToolbar:
         # Measuring the toolbar can invoke its callback; keep that work on the
         # UI thread along with rendering and layout changes.
         toolbar_height = self._call_in_ui(measure_toolbar)
-        reserved = self.cmd.reserved_toolbar
-        available_rows = size.rows if reserved is not None and reserved.is_active else max(0, size.rows - toolbar_height)
-        if output_fits(text, size.columns, available_rows, chop=chop):
-            # The pager draws styles without writing their escape sequences, which a legacy console shows
-            # as text. This is not drawn by the pager. Nor does it leave out any other sequence, as the pager does.
-            self.cmd.stdout.write(writable(text, styled=not is_legacy_console(self.app.output)))
-            self.cmd.stdout.flush()
+        if self.write_if_fits(text, size, chop=chop, toolbar_height=toolbar_height, stream=stream):
             return
 
-        bridge = self._reserved_bridge()
-        if bridge is not None:
-            # The pager's first erase deletes whole lines from the cursor's row, before it
-            # switches to its own screen. Move past a line of command output still in
-            # progress there, as before a nested prompt, or that line is deleted with them.
-            bridge.finish_command_output()
-
-        pager = Pager(text, chop=chop)
+        pager = Pager(self._pager_text(text), chop=chop)
         # The pager ignores a key it has no use for without waiting to see what follows it. A binding
         # which waited would never be reached.
         pager.bindings.add(
@@ -1157,76 +1509,70 @@ class CommandToolbar:
             filter=Condition(lambda: suspend_to_background_supported() and to_filter(self.cmd.main_session.enable_suspend)()),
             eager=True,
         )(self._suspend_binding)
-        layout = Layout(HSplit([pager.container, self.toolbar]), focused_element=pager.text)
-        previous = (self.app.key_bindings, self.app.editing_mode, self.app.full_screen)
-        entered = False
-        restored = False
-        close_error: BaseException | None = None
-        # Open for as long as the pager has a screen of its own to draw on and erase, and the reserved rows.
-        handoff = contextlib.ExitStack()
+        with self._paging_here():
+            try:
+                shown = not self._pausers and self._show_pager(pager)
+            except _NotRunningError:
+                if self._is_for_this_thread or not self.pager_close_requested.is_set():
+                    raise
+                shown = False
+            if not shown:
+                # As from a display of the pager's own, the text is written before the next reader has the terminal.
+                self.write_output(text, stream)
 
-        def restore() -> None:
-            """Give the application back to the display, whichever thread is doing it.
+    def _show_pager(self, pager: Pager) -> bool:
+        """Show a pager until it is closed, by its reader or for another thread which is about to pause the display.
 
-            Plain attribute assignments, so this is safe from the display's loop and from the
-            command thread alike. The layout is not restored from a saved copy: the display's
-            layout can change while the pager is open, and the accessor applies the current one.
-            """
-            nonlocal restored
-            restored = True
-            self._paging = False
-            self._apply_display_layout()
-            self.app.key_bindings, self.app.editing_mode, self.app.full_screen = previous
-            self.app.renderer.full_screen = self.app.full_screen
-            self._forget_merged_bindings()
-            # Even a failed erase or cursor request must return ownership of unfinished
-            # lines to the command. This also runs when the display's loop has stopped.
-            self._set_render_suppressed(True)
+        :param pager: a pager which has not been shown
+        :return: False if the display is to pause and the pager has not been drawn, True otherwise
+        """
+        opened = (Layout(HSplit([pager.container, self.toolbar]), focused_element=pager.text), pager.bindings)
 
         def enter() -> None:
-            nonlocal entered
-            entered = True
-            self._paging = True
-            # The pager has a full screen of its own to draw, so the render suppression that
-            # keeps ordinary command frames from touching the terminal has to come off for the
-            # duration -- otherwise the pager swaps in its layout and nothing is ever painted.
-            self._set_render_suppressed(False)
-            self.app.renderer.erase()
-            if reserved is not None:
-                # The very first pager layout must see the physical size. Releasing from
-                # enter_alternate_screen during replay is too late: that frame was measured.
-                handoff.enter_context(reserved.suspended(defer_band_clear=True))
-            handoff.enter_context(erasing_from_the_second_column(self.app.renderer))
-            handoff.enter_context(moving_down_without_line_breaks(self.app.renderer))
-            self.app.layout = layout
-            self.app.key_bindings = pager.bindings
-            self.app.editing_mode = EditingMode.EMACS
-            self.app.full_screen = self.app.renderer.full_screen = True
+            if self.pager_close_requested.is_set():
+                raise _NotRunningError("The terminal was requested before the pager opened")
+            # This comes first, so that leave() undoes as much of the rest as was done if some of it fails.
+            self._open_pagers.append(opened)
+            if len(self._open_pagers) == 1:
+                self._lend_to_pagers()
+            else:
+                self.app.renderer.erase(leave_alternate_screen=False)
+            self.app.layout, self.app.key_bindings = opened
             self.app.invalidate()
 
         def leave() -> None:
-            nonlocal entered
-            if not entered:
-                return
-            entered = False
-            try:
-                self.app.renderer.erase()
-            except BaseException:
-                # An erase can fail before quitting the alternate screen. Complete upstream's
-                # mode/buffer cleanup before returning the main-screen reservation; never
-                # retry the erase itself, which may already have changed visible output.
-                with contextlib.suppress(Exception):
-                    transaction = (
-                        reserved.lock.transaction("pager cleanup") if reserved is not None else contextlib.nullcontext()
-                    )
-                    with transaction:
-                        self.app.renderer.reset()
-                raise
-            finally:
-                restore()
-                handoff.__exit__(*sys.exc_info())
-            self.app.renderer.request_absolute_cursor_position()
-            self.app.invalidate()
+            if self._open_pagers and self._open_pagers[-1] is opened:
+                # Only the command toolbar's display goes back to the screen the pager was opened from.
+                back = len(self._open_pagers) == 1 and self.cmd._pager_display is not self
+                try:
+                    self.app.renderer.erase(leave_alternate_screen=back)
+                except BaseException:
+                    # An erase can fail before quitting the alternate screen. Complete upstream's
+                    # mode/buffer cleanup before returning the main-screen reservation; never
+                    # retry the erase itself, which may already have changed visible output.
+                    reserved = self.cmd.reserved_toolbar
+                    with (
+                        contextlib.suppress(Exception),
+                        reserved.lock.transaction("pager cleanup") if reserved is not None else contextlib.nullcontext(),
+                    ):
+                        self.app.renderer.reset(leave_alternate_screen=back)
+                    raise
+                finally:
+                    self._forget_pager(opened)
+                if self._legacy_fallback_pending and not self._open_pagers:
+                    # A reservation abandoned while the pager was open left this until the terminal was
+                    # back on the main screen.
+                    self._restore_legacy_display()
+                else:
+                    self.app.renderer.request_absolute_cursor_position()
+                    self.app.invalidate()
+            else:
+                self._forget_pager(opened)
+
+        # Given up once the pager has closed. It is a lock for the reason _call_in_ui() gives.
+        still_open = threading.Lock()
+        still_open.acquire()
+        close_error: BaseException | None = None
 
         def close() -> None:
             nonlocal close_error
@@ -1239,51 +1585,114 @@ class CommandToolbar:
                 # blocked while the event loop merely logs the exception.
                 close_error = exc
             finally:
-                pager.closed.set()
+                if not pager.closed.is_set():
+                    pager.closed.set()
+                    still_open.release()
 
         pager.on_close = close
+        input_ended = False
 
         try:
             self._call_in_ui(enter)
             try:
-                while not pager.closed.wait(0.1):
+                while not still_open.acquire(timeout=0.1):
                     self._check_running()
-            except EOFError:
+                    if self.pager_close_requested.is_set() or self._pausers:
+                        break
+            except EOFError as exc:
+                if exc is self._error:
+                    # The toolbar's callback raised it, which is a failure like any other.
+                    raise
                 # The terminal's input ended while the pager was open, which ends the display as an ordinary
                 # shutdown. Nothing more can be read of the text, so the pager is as good as closed, and the
-                # command carries on as it does when that happens while no pager is open.
-                pass
+                # command carries on as it does when that happens while no pager is open. That is unless the
+                # pager was never drawn, which is checked below.
+                input_ended = True
             if close_error is not None:
                 raise close_error
         finally:
-            try:
-                self._call_in_ui_unless_stopped(leave)
-            finally:
-                # Restored here if the exit never ran: the display had already shut down (its
-                # shutdown reset the renderer itself), or the display died between the check
-                # and the callback, or the exit raised before restoring. Left as the pager's,
-                # the full-screen flag and editing mode would carry into the next prompt.
-                if not restored:
-                    restore()
-                handoff.__exit__(*sys.exc_info())
-        # A reservation abandoned while the pager was open deferred its legacy fallback until
-        # the pager closed; now that it has, on the main screen, finish it.
-        if self._legacy_fallback_pending:
-            self._call_in_ui_unless_stopped(self._restore_legacy_display)
+            stopped = not self.thread_is_alive
+            if not stopped:
+                try:
+                    self._call_in_ui(leave)
+                except BaseException:
+                    # The display can stop before it is asked, or before it answers. That is no failure to
+                    # page what a reader has closed the pager on, and the output is not to be shown again.
+                    if self.app.loop is not None and self.thread_is_alive:
+                        raise
+                    stopped = True
+            if stopped:
+                # The application's shutdown already reset the renderer.
+                with self.cmd._pager_lock:
+                    self._forget_pager(opened)
 
-    def _call_in_ui_unless_stopped(self, func: Callable[[], None]) -> None:
-        """Change UI state once a pager has been closed, if the display is still running.
+        # Check after leaving the layout so a pending redraw cannot race this decision.
+        # Each pager has a fresh window whose render_info is unset until it is drawn. A display whose input ended
+        # erases its screen as it stops rather than drawing it again, so a pager it never drew stays so.
+        if pager.text.window.render_info is None:
+            if self.pager_close_requested.is_set():
+                raise _NotRunningError("The terminal was requested before the pager was drawn")
+            if input_ended:
+                # The text has not been shown, and page() has it delivered another way.
+                raise EOFError
+            return not self._pausers
+        # The thread which this display was started for can be done with it just as another one opens a pager there. Nobody
+        # has asked for the terminal then, nor closed that pager, so its text counts as not shown.
+        borrowed = self.cmd._pager_display is self and not self._is_for_this_thread
+        return pager.closed.is_set() or self.pager_close_requested.is_set() or not (borrowed and self._pausers)
 
-        The display can stop before it is asked, or before it answers. That is no failure to
-        page what a reader has closed the pager on, and the output is not to be shown again.
+    def _lend_to_pagers(self) -> None:
+        """Set the application up for pagers, and the terminal for the first of them, until the last has closed."""
+        renderer = self.app.renderer
+        lent = self._under_pagers
+        bridge = self._reserved_bridge()
+        if bridge is not None:
+            # The erase below deletes whole lines from the cursor's row, before the pager
+            # switches to its own screen. Move past a line of command output still in
+            # progress there, as before a nested prompt, or that line is deleted with them.
+            bridge.finish_command_output()
+        # The pager has a full screen of its own to draw, so the render suppression that
+        # keeps ordinary command frames from touching the terminal has to come off for the
+        # duration -- otherwise the pager swaps in its layout and nothing is ever painted.
+        # It comes back even after a failed erase or cursor request, which must return
+        # ownership of unfinished lines to the command.
+        lent.callback(self._set_render_suppressed, True)
+        self._set_render_suppressed(False)
+        # A display started for the pager is on the alternate screen already, and stays there.
+        renderer.erase(leave_alternate_screen=False)
+        reserved = self.cmd.reserved_toolbar
+        if reserved is not None:
+            # The very first pager layout must see the physical size. Releasing from
+            # enter_alternate_screen during replay is too late: that frame was measured.
+            lent.enter_context(reserved.suspended(defer_band_clear=True))
+        # The layout is not restored from a saved copy: the display's own can change while a
+        # pager is open, and this applies the current one.
+        lent.callback(self._apply_display_layout)
+        for name in ("key_bindings", "editing_mode", "full_screen"):
+            lent.callback(setattr, self.app, name, getattr(self.app, name))
+        lent.callback(setattr, renderer, "full_screen", self.app.full_screen)
+        # Pagers have a screen of their own to draw on and erase.
+        lent.enter_context(erasing_from_the_second_column(renderer))
+        lent.enter_context(moving_down_without_line_breaks(renderer))
+        self.app.editing_mode = EditingMode.EMACS
+        self.app.full_screen = renderer.full_screen = True
+
+    def _forget_pager(self, opened: tuple[Layout, KeyBindings]) -> None:
+        """Give the application to the pager which is on top without this one, or back to the display after the last.
+
+        The pagers of several threads can open at the same moment, and close in any order.
         """
-        if not self.thread_is_alive:
+        if opened not in self._open_pagers:
             return
+        self._open_pagers.remove(opened)
         try:
-            self._call_in_ui(func)
-        except BaseException:
-            if self.app.loop is not None and self.thread_is_alive:
-                raise
+            if self._open_pagers:
+                self.app.layout, self.app.key_bindings = self._open_pagers[-1]
+            else:
+                # Told of an error which is being raised, a reservation that cannot be taken back does not replace it
+                self._under_pagers.__exit__(*sys.exc_info())
+        finally:
+            self._forget_merged_bindings()
 
     def _forget_merged_bindings(self) -> None:
         """Have prompt-toolkit let go of the key bindings it has merged, once a pager's are among them.
@@ -1302,27 +1711,94 @@ class CommandToolbar:
             cache.clear()
 
     @contextlib.contextmanager
+    def _pagers_closed(self) -> Generator[None]:
+        """Close the pagers which other threads have open in this display, and let none open, while it is paused.
+
+        A pager gives the application back the settings it found, and those have to be this display's own. Once the
+        display had paused, the main prompt would be left with them. Once it had also resumed, the pager's thread would
+        wait for good for keys which no longer reach it.
+        """
+        counted = False
+
+        def let_pagers_open() -> None:
+            if counted:
+                with self.cmd._pager_lock:
+                    self._pausers -= 1
+
+        finish = self.cmd._display_protection.finishing(let_pagers_open)
+        with finish, finish:
+            with self.cmd._display_protection, self.cmd._pager_lock:
+                self._pausers += 1
+                counted = True
+            with self.cmd._pager_lock:
+                # A thread cannot wait for a pager of its own, as when a signal handler it runs suspends the toolbar.
+                # Bounded, since a pager closes on the display's thread, which a toolbar callback can hold for good. That
+                # keeps the display from pausing as well, and pausing it then reports that.
+                self.cmd._pager_condition.wait_for(
+                    lambda: all(thread == threading.get_ident() for thread in self._paging), timeout=_SHUTDOWN_TIMEOUT
+                )
+            yield
+
+    @contextlib.contextmanager
+    def _paging_here(self) -> Generator[None]:
+        """Keep other threads from pausing this display until the current thread has given back what its pager borrows."""
+        registered = False
+
+        def let_the_display_pause() -> None:
+            if registered:
+                with self.cmd._pager_lock:
+                    self._paging.remove(threading.get_ident())
+                    self.cmd._pager_condition.notify_all()
+
+        finish = self.cmd._display_protection.finishing(let_the_display_pause)
+        with finish, finish:
+            with self.cmd._display_protection, self.cmd._pager_lock:
+                if not self._is_displayed:
+                    raise _NotRunningError("The display paused before the pager opened")
+                self._paging.append(threading.get_ident())
+                registered = True
+            yield
+
+    @contextlib.contextmanager
     def suspend(self) -> Generator[None]:
-        """Temporarily restore ordinary terminal access, including nested suspensions.
+        """Temporarily restore ordinary terminal access, including nested suspensions and those of several threads.
 
         Whether output is proxied or serialized, what has to stop is the display: its renderer
         draws and its input reader reads, and a guest given the terminal alongside either of
         them is sharing it rather than owning it.
         """
-        if self._proxy is None and not self._serialized:
+        counted = False
+
+        def end_suspension() -> None:
+            if counted:
+                with self._pause_lock:
+                    self._suspensions -= 1
+                    if self._resume_after_suspensions and not self._suspensions:
+                        self._resume_after_suspensions = False
+                        self._resume_unless_stopped()
+
+        finish = self.cmd._display_protection.finishing(end_suspension)
+        with finish, finish:
+            with self._pagers_closed(), self.cmd._display_protection, self._pause_lock:
+                self._suspensions += 1
+                counted = True
+                if self._is_displayed:
+                    self._pause()
+                    self._resume_after_suspensions = True
             yield
+
+    def _resume_unless_stopped(self) -> None:
+        """Resume the display after a suspension, unless its command has ended meanwhile."""
+        if self._stack is None:
+            # The command ran on another thread, and the main prompt has its application back.
             return
-        with self.cmd.sigint_protection:
-            self._pause()
         try:
-            yield
-        finally:
-            with self.cmd.sigint_protection:
-                try:
-                    self._resume()
-                except Exception as exc:  # noqa: BLE001
-                    # The toolbar is cosmetic. A display that cannot come back must not fail
-                    # the command which paused it, nor escape cmdloop() from command
-                    # finalization. The command carries on without one, and stop() still
-                    # returns the borrowed application to the main prompt.
-                    self._report_failure(exc)
+            # The suspension can end on another thread, whose current session is not this terminal's. The proxy would
+            # write what follows to that one's output, over the toolbar.
+            self._context.copy().run(self._resume)
+        except Exception as exc:  # noqa: BLE001
+            # The toolbar is cosmetic. A display that cannot come back must not fail
+            # the command which paused it, nor escape cmdloop() from command
+            # finalization. The command carries on without one, and stop() still
+            # returns the borrowed application to the main prompt.
+            self._report_failure(exc)

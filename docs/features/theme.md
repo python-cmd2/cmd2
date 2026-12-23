@@ -23,14 +23,14 @@ green background to provide contrast. All others are left at `prompt-toolkit` de
 However, `cmd2` application authors are free to customimze these as they see fit in order to match a
 desired visual style and/or branding.
 
-## Customizing the Embedded Pager
+## Customizing the Built-in Pager
 
-The [embedded pager](./os.md#embedded-pager) marks every match of a search in `prompt-toolkit`'s
+The [built-in pager](./os.md#built-in-pager) marks every match of a search in `prompt-toolkit`'s
 default style, which is black text on a bright yellow background. The match which was last gone to
 is marked apart from the others. A `>` in the last column marks a truncated line which has more to
 the right. Override these styles in your `cmd2` theme to change how:
 
-- `Cmd2Style.PAGER_SEARCH_CURRENT` - Style for the search match the embedded pager last went to
+- `Cmd2Style.PAGER_SEARCH_CURRENT` - Style for the search match the built-in pager last went to
 - `Cmd2Style.PAGER_LINE_CONTINUES` - Style for the `>` on a truncated line
 
 By default the current match is underlined black text on a bright cyan background. The underline

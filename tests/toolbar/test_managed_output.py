@@ -9,6 +9,7 @@ told about a terminal that had already changed again.
 import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any, Self
 
 import pytest
@@ -16,7 +17,7 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 
-from cmd2.command_toolbar import ToolbarStream
+from cmd2.command_toolbar import SigintHold, ToolbarStream
 from cmd2.toolbar.managed_output import SerializedTerminalWriter
 from cmd2.toolbar.terminal_transaction import TerminalLock, current_transaction
 
@@ -265,13 +266,19 @@ class TestOrdering:
         assert written.count("bbbb") == 20
 
 
+def toolbar_stream(original: RecordingStream, lock: Any) -> ToolbarStream:
+    """Build a toolbar stream whose writes hold back a Ctrl-C, as those of a command display do."""
+    app = SimpleNamespace(sigint_handler=None)
+    return ToolbarStream(original, lock, SigintHold(app))  # type: ignore[arg-type]
+
+
 class TestToolbarStreamRouting:
     """The stream a command writes to has three possible destinations, in priority order."""
 
     def make_stream(self) -> tuple[ToolbarStream, RecordingStream]:
         """Build a toolbar stream over a recording terminal stream."""
         original = RecordingStream()
-        return ToolbarStream(original, threading.RLock()), original
+        return toolbar_stream(original, threading.RLock()), original
 
     def test_output_goes_to_the_terminal_when_nothing_is_installed(self) -> None:
         stream, original = self.make_stream()
@@ -302,7 +309,7 @@ class TestToolbarStreamRouting:
         """Lock order: a routing lock held into the terminal transaction is the deadlock."""
         original = RecordingStream()
         routing = threading.RLock()
-        stream = ToolbarStream(original, routing)
+        stream = toolbar_stream(original, routing)
         stream.serializer = SerializedTerminalWriter(original, TerminalLock())
 
         held: list[bool] = []
@@ -415,28 +422,28 @@ class TestRoutingIsDecidedOnce:
 
     def test_a_legacy_write_takes_the_routing_lock_once(self) -> None:
         lock = CountingLock()
-        stream = ToolbarStream(RecordingStream(), lock)  # type: ignore[arg-type]
+        stream = toolbar_stream(RecordingStream(), lock)
         stream.write("hello")
         assert lock.acquisitions == 1
 
     def test_a_serialized_write_takes_the_routing_lock_once(self) -> None:
         lock = CountingLock()
         original = RecordingStream()
-        stream = ToolbarStream(original, lock)  # type: ignore[arg-type]
+        stream = toolbar_stream(original, lock)
         stream.serializer = SerializedTerminalWriter(original, TerminalLock())
         stream.write("hello")
         assert lock.acquisitions == 1
 
     def test_a_flush_takes_the_routing_lock_once(self) -> None:
         lock = CountingLock()
-        stream = ToolbarStream(RecordingStream(), lock)  # type: ignore[arg-type]
+        stream = toolbar_stream(RecordingStream(), lock)
         stream.flush()
         assert lock.acquisitions == 1
 
     def test_a_serializer_installed_after_the_decision_is_not_missed_by_the_next_write(self) -> None:
         """A write in flight keeps its destination; the one after it sees the new one."""
         original = RecordingStream()
-        stream = ToolbarStream(original, threading.RLock())
+        stream = toolbar_stream(original, threading.RLock())
         stream.write("before")
         stream.serializer = SerializedTerminalWriter(original, TerminalLock())
         stream.write("after")

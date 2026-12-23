@@ -8,7 +8,7 @@ import threading
 import time
 import tracemalloc
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -503,6 +503,16 @@ def test_row_starts(text, width, starts) -> None:
     assert list(pager_module._row_starts(text, width)) == starts
 
 
+@pytest.mark.parametrize("chop", [False, True])
+def test_output_fits_gives_a_first_line_which_may_continue_another_a_row_to_wrap_onto(chop) -> None:
+    """Whatever column earlier output left the cursor in, a first line which begins there takes one row more at most."""
+    assert output_fits("abc\nd", 10, 2, chop=chop)
+    assert not output_fits("abc\nd", 10, 2, chop=chop, may_continue_a_line=True)
+    assert output_fits("abc\nd", 10, 3, chop=chop, may_continue_a_line=True)
+    # An empty first line, styled or not, continues nothing on the row it would begin on.
+    assert output_fits("\x1b[1m\x1b[0m\nd", 10, 2, chop=chop, may_continue_a_line=True)
+
+
 def test_output_fits_counts_a_row_for_each_line_the_pager_shows_on_one() -> None:
     """Text rendered for the columns the pager shows takes as many rows written to the terminal as in the pager."""
     lines = ["x" * text_columns(80)] * 5
@@ -516,7 +526,7 @@ def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> N
     app.main_session.bottom_toolbar = "STATUS ONE\nSTATUS TWO"
     # Input and the explicit resize invalidate the display; no periodic redraw is needed.
     app.main_session.app.refresh_interval = None
-    entered, scrolled, resized = (threading.Event() for _ in range(3))
+    entered, scrolled, resized, returned = (threading.Event() for _ in range(4))
 
     def observe(ui):
         if not ui.full_screen:
@@ -537,7 +547,7 @@ def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> N
 
     def interact():
         try:
-            assert entered.wait(2)
+            assert wait_for_pager(entered, returned.is_set)
             send_keys(app, pipe, "\x1b[C" if chop else " ")
             assert scrolled.wait(2)
             app.main_session.output.size = Size(rows=20, columns=60)
@@ -549,10 +559,13 @@ def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> N
     app.main_session.app.after_render += observe
     with ThreadPoolExecutor() as executor:
         interaction = executor.submit(interact)
-        with app._command_toolbar_context():
-            # Thirty rows at 80 columns: still taller than the initial 24-row
-            # terminal, and longer after the resize, without rendering 100 rows.
-            app._command_toolbar.page("界" * 1200, chop=chop)
+        try:
+            with app._command_toolbar_context():
+                # Thirty rows at 80 columns: still taller than the initial 24-row
+                # terminal, and longer after the resize, without rendering 100 rows.
+                app._command_toolbar.page("界" * 1200, chop=chop)
+        finally:
+            returned.set()
         interaction.result(timeout=2)
     assert app._read_raw_input("Next: ", app.main_session) == "next"
 
@@ -598,6 +611,23 @@ def wait_while_running(wait, seconds: float = 5) -> bool:
     return False
 
 
+def wait_for_pager(opened: threading.Event, returned: Callable[[], bool]) -> bool:
+    """Wait for the built-in pager to open, for as long as the call which opens it has not returned.
+
+    A busy machine can take seconds to draw the pager's first frame, so no time is set. A key which is to close
+    the pager, sent before it opens, goes to what reads keys until then, and the pager waits for one which never
+    comes. A call which returns without opening the pager ends the wait.
+
+    :param opened: set once the pager is shown
+    :param returned: whether the call which opens the pager has returned
+    :return: whether the pager opened
+    """
+    while not opened.wait(0.05):
+        if returned():
+            return opened.is_set()
+    return True
+
+
 class PagerKeys:
     """Send keys to the built-in pager and wait for the frame that reflects them."""
 
@@ -607,6 +637,8 @@ class PagerKeys:
         self.pager = pager
         self.presses = 0
         self.states = []
+        # The size of the terminal which the last frame was drawn for.
+        self.size = None
         self.updated = threading.Condition()
         ui = app.main_session.app
         ui.key_processor.after_key_press += self._count
@@ -616,12 +648,13 @@ class PagerKeys:
         with self.updated:
             self.presses += 1
 
-    def _record(self, _) -> None:
+    def _record(self, ui) -> None:
         # Read the pager's own buffer, not the focused one, which is the search field
         # while a search is being typed. Read it after rendering, because
         # prompt-toolkit settles the window's scroll offsets while it draws.
         with self.updated:
             window = self.pager.text.window
+            self.size = ui.renderer._last_size
             self.states.append(
                 (
                     self.presses,
@@ -633,11 +666,23 @@ class PagerKeys:
             self.updated.notify_all()
 
     def shown(self) -> list[str]:
-        """Return the rows of the pager's window as the last frame drew them, without the space after their text."""
-        renderer = self.app.main_session.app.renderer
-        screen, columns = renderer._last_screen, renderer._last_size.columns
-        height = self.pager.text.window.render_info.window_height
-        return ["".join(screen.data_buffer[row][column].char for column in range(columns)).rstrip() for row in range(height)]
+        """Return the rows of the pager's window as the last frame drew them, without the space after their text.
+
+        They are read on the display's own thread, which is between two frames then. The renderer forgets its last
+        screen while it draws another after the terminal's size has changed, and prompt-toolkit looks for such a
+        change by itself twice a second, so a frame can be in progress whenever this is called after a resize.
+        """
+        ui = self.app.main_session.app
+
+        async def read() -> list[str]:
+            renderer = ui.renderer
+            screen, columns = renderer._last_screen, renderer._last_size.columns
+            height = self.pager.text.window.render_info.window_height
+            return [
+                "".join(screen.data_buffer[row][column].char for column in range(columns)).rstrip() for row in range(height)
+            ]
+
+        return asyncio.run_coroutine_threadsafe(read(), ui.loop).result(timeout=10)
 
     def press(self, keys, row=None, column=0, *, top=None) -> None:
         """Send keys and wait for a drawn frame that shows the expected position.
@@ -673,7 +718,7 @@ class PagerKeys:
 def drive_pager(app, pipe, text, *, chop, script) -> None:
     """Page text and run script against its keys while the pager is displayed."""
     created = []
-    entered = threading.Event()
+    entered, returned = threading.Event(), threading.Event()
 
     def make_pager(*args, **kwargs):
         pager = Pager(*args, **kwargs)
@@ -686,7 +731,7 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
 
     def interact():
         try:
-            assert wait_while_running(entered.wait)
+            assert wait_for_pager(entered, returned.is_set)
             script(PagerKeys(app, pipe, created[0]))
         except BaseException:
             # A search which was still being typed would take the key which closes the pager as more to look for.
@@ -698,8 +743,11 @@ def drive_pager(app, pipe, text, *, chop, script) -> None:
     app.main_session.app.after_render += observe
     with mock.patch("cmd2.command_toolbar.Pager", side_effect=make_pager), ThreadPoolExecutor() as executor:
         interaction = executor.submit(interact)
-        with app._command_toolbar_context():
-            app._command_toolbar.page(text, chop=chop)
+        try:
+            with app._command_toolbar_context():
+                app._command_toolbar.page(text, chop=chop)
+        finally:
+            returned.set()
         interaction.result(timeout=10)
     assert get_typeahead(pipe) == []
 
@@ -1238,22 +1286,24 @@ def rows_of(lines, columns) -> list[str]:
 
 
 def resize(keys, *, rows, columns) -> None:
-    """Give the terminal another size, and wait for the pager to be drawn at it."""
+    """Give the terminal another size, and wait for the pager to be drawn at it.
+
+    A frame which was begun for the old size can be finished after the new one is set, so the wait is for a frame
+    drawn for the new one, and not for the next frame.
+    """
     ui = keys.app.main_session.app
-    window = keys.pager.text.window
+    size = Size(rows=rows, columns=columns)
 
     def drawn(seconds: float) -> bool:
-        info = window.render_info
-        if len(keys.states) > frames and info is not None and info.window_width == columns:
+        if keys.size == size:
             return True
         keys.updated.wait(seconds)
         return False
 
     with keys.updated:
-        frames = len(keys.states)
-        keys.app.main_session.output.size = Size(rows=rows, columns=columns)
+        keys.app.main_session.output.size = size
         ui.invalidate()
-        assert wait_while_running(drawn) or drawn(0), f"no frame at {columns} columns: {keys.states[-3:]}"
+        assert wait_while_running(drawn) or drawn(0), f"no frame at {columns} columns by {rows} rows: {keys.states[-3:]}"
 
 
 def test_pager_stops_scrolling_with_the_end_of_wrapped_text_at_the_bottom_of_the_window(toolbar_app) -> None:
@@ -2403,24 +2453,31 @@ def test_pager_takes_little_memory_to_show_a_screen_of_long_lines(chop, line) ->
 
     A screen of chopped lines of 5,000 characters took 7 megabytes to open and 14 to look for something in.
     """
-    pager = Pager("\n".join([line] * 22), chop=chop)
+    text = "\n".join([line] * 22)
 
-    def draw() -> None:
-        content = pager._control.create_content(80, 22)
-        for number in range(22):
-            content.get_line(number)
+    def open_and_search(pager: Pager) -> tuple[int, int]:
+        """Return the most memory in use at once as the first screen is drawn, and as it is drawn again for a search."""
 
-    with drawing(pager):
-        tracemalloc.start()
-        try:
-            draw()
-            opened = tracemalloc.get_traced_memory()[1]
-            pager._control.search_state.text = "absent"
+        def draw() -> int:
             tracemalloc.reset_peak()
-            draw()
-            searched = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
+            content = pager._control.create_content(80, 22)
+            for number in range(22):
+                content.get_line(number)
+            return tracemalloc.get_traced_memory()[1]
+
+        with drawing(pager):
+            tracemalloc.start()
+            try:
+                opened = draw()
+                pager._control.search_state.text = "absent"
+                return opened, draw()
+            finally:
+                tracemalloc.stop()
+
+    # The first time any code runs, a coverage tool adds to its tables, and one which grows then takes hundreds of
+    # kilobytes at once. So the same is done with another pager first.
+    open_and_search(Pager(text, chop=chop))
+    opened, searched = open_and_search(Pager(text, chop=chop))
     assert max(opened, searched) < 800_000, (opened, searched)
 
 
@@ -2471,12 +2528,22 @@ def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for(mo
     # Little room is as good as much to tell, and is filled much sooner.
     monkeypatch.setattr(pager_module, "_PARSED_SIZE", 1 << 16)
     line = "\x1b[31ma\x1b[0mb" * 50
-    pager = Pager("\n".join([line] * 30), chop=False)
+    text = "\n".join([line] * 30)
+
+    def show_every_line(pager: Pager) -> None:
+        get_line = line_getter(pager)
+        for number in range(30):
+            get_line(number)
+
+    # Only what the pager keeps is counted. Code which runs for the first time keeps memory of its own, and so does a
+    # coverage tool as it first sees each function, by hundreds of kilobytes at once when one of its tables grows. So the
+    # same lines are shown on another pager first.
+    show_every_line(Pager(text, chop=False))
+    pager = Pager(text, chop=False)
     get_line = line_getter(pager)
     tracemalloc.start()
     try:
-        for number in range(30):
-            get_line(number)
+        show_every_line(pager)
         kept = tracemalloc.get_traced_memory()[0]
     finally:
         tracemalloc.stop()
@@ -2487,12 +2554,19 @@ def test_pager_keeps_no_more_of_the_lines_it_has_shown_than_there_is_room_for(mo
 
 def test_pager_keeps_the_rows_of_wrapped_lines_for_no_width_but_the_last() -> None:
     """A window which is resized by dragging it has many widths, and the rows for each were kept until the pager closed."""
+
+    def drag(pager: Pager) -> Sequence[int]:
+        for width in range(80, 19, -10):
+            rows = pager._control.row_starts(0, width)
+        return rows
+
+    # As in the test above, only what the pager keeps is counted, so the same is done on another pager first.
+    drag(Pager("\u754c" * 5000, chop=False))
     pager = Pager("\u754c" * 5000, chop=False)
     control = pager._control
     tracemalloc.start()
     try:
-        for width in range(80, 19, -10):
-            rows = control.row_starts(0, width)
+        rows = drag(pager)
         kept = tracemalloc.get_traced_memory()[0]
     finally:
         tracemalloc.stop()
@@ -3457,7 +3531,7 @@ def test_pager_close_keys(toolbar_app, monkeypatch, key) -> None:
             entered.set()
 
     def interact() -> None:
-        assert entered.wait(5), "pager never opened"
+        assert wait_for_pager(entered, closed.is_set), "pager never opened"
         # Scroll first, so the pager is known to be reading keys before the close key.
         send_keys(app, pipe, "j")
         send_keys(app, pipe, key)

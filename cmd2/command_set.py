@@ -131,6 +131,9 @@ class CommandSet(Generic[CmdT]):
     def sigint_handler(self) -> bool:
         """Handle a SIGINT that occurred for a command in this CommandSet.
 
+        This interrupts whatever the command is doing, which may be a write. Python raises a RuntimeError if a signal
+        handler then writes to the same stream.
+
         :return: True if this completes the interrupt handling and no KeyboardInterrupt will be raised.
                  False to raise a KeyboardInterrupt.
         """

@@ -3,9 +3,11 @@
 import gc
 import io
 import os
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from collections.abc import (
     Callable,
     Iterable,
@@ -184,7 +186,7 @@ def running_pipe_process(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def non_utf8_locale(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make cmd2's open() and os.fdopen() default to cp1252, as they do on a non-UTF-8 Windows locale."""
+    """Make cmd2's open(), os.fdopen() and TemporaryFile() default to cp1252, as they do on a non-UTF-8 Windows locale."""
     real_open = open
     real_fdopen = os.fdopen
 
@@ -200,6 +202,10 @@ def non_utf8_locale(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cmd2.cmd2, "open", open_cp1252, raising=False)
     monkeypatch.setattr(cmd2.cmd2.os, "fdopen", fdopen_cp1252)
+    real_temporary_file = tempfile.TemporaryFile
+    monkeypatch.setattr(
+        cmd2.cmd2.tempfile, "TemporaryFile", lambda mode, encoding="cp1252": real_temporary_file(mode=mode, encoding=encoding)
+    )
 
 
 @pytest.fixture
@@ -340,6 +346,42 @@ class RecordingOutput(DummyOutput):
         self.stdout.write(data)
 
 
+def interrupt_at(point: int | None, func: Callable[[], object], *, after: str | None = None) -> int:
+    """Call func, and send a real Ctrl-C at one of the points where Python can act on one, counted from 1.
+
+    Python runs a signal handler as a Python function is entered, or once a C function has returned. A profile function is
+    called at the same points. The with statement of a lock written in C is no such point, though the profiler takes it
+    for one: no handler runs between such a lock being taken and the block which gives it up.
+
+    :param point: the point to send it at, or None to only count them
+    :param func: what to call
+    :param after: name of a function which has to return before points are counted, or None to count all of them
+    :return: how many points there were
+    """
+    points = 0
+    counting = after is None
+
+    def profile(frame, event, arg) -> None:
+        nonlocal points, counting
+        if not counting:
+            counting = event == "return" and frame.f_code.co_name == after
+            return
+        taken_by_with = event == "c_return" and arg.__name__ == "__enter__" and frame.f_code.co_name != "__enter__"
+        if event not in ("call", "c_return") or taken_by_with:
+            return
+        points += 1
+        if points == point:
+            sys.setprofile(None)
+            signal.raise_signal(signal.SIGINT)
+
+    sys.setprofile(profile)
+    try:
+        func()
+    finally:
+        sys.setprofile(None)
+    return points
+
+
 @pytest.fixture
 def short_pipe_start_wait(monkeypatch) -> None:
     """Wait less than the 0.2 seconds cmd2 does to see whether the process output is piped to ends as soon as it starts."""
@@ -349,8 +391,8 @@ def short_pipe_start_wait(monkeypatch) -> None:
     )
 
 
-@pytest.fixture
-def toolbar_app():
+def terminal_app(**session_kwargs):
+    """Yield an application on a terminal of its own, the pipe which is that terminal's input, and what is written to it."""
     app = cmd2.Cmd(allow_cli_args=False)
     output = Terminal()
     app.stdout = output
@@ -360,16 +402,22 @@ def toolbar_app():
         # builds a real one on demand for calls such as patch_stdout() in
         # _read_raw_input(), which needs a console that Windows CI does not provide.
         with create_app_session(input=pipe, output=terminal):
-            app.main_session = PromptSession(
-                input=pipe,
-                output=terminal,
-                bottom_toolbar="STATUS",
-                refresh_interval=0.01,
-            )
+            app.main_session = PromptSession(input=pipe, output=terminal, **session_kwargs)
             # How long an Escape is held to see whether it begins another key, which is half a second otherwise. All of
             # a key is written to the pipe at once here.
             app.main_session.app.ttimeoutlen = 0.01
             yield app, pipe, output
+
+
+@pytest.fixture
+def toolbar_app():
+    yield from terminal_app(bottom_toolbar="STATUS", refresh_interval=0.01)
+
+
+@pytest.fixture
+def plain_app():
+    """An application on a terminal of its own which has no bottom toolbar."""
+    yield from terminal_app()
 
 
 class SessionServer:

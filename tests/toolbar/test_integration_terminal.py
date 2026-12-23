@@ -21,6 +21,7 @@ from prompt_toolkit.shortcuts import PromptSession
 from prompt_toolkit.shortcuts.choice_input import ChoiceInput
 
 from cmd2 import command_toolbar
+from cmd2 import string_utils as su
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar
 from cmd2.utils import StdSim
 
@@ -839,16 +840,12 @@ def run_pager(harness, terminal, while_open=None) -> bool:
     """
     display = harness.app._command_toolbar
     shown = threading.Event()
-    driver_done = threading.Event()
     created: list[Any] = []
     real_pager = command_toolbar.Pager
 
     def make_pager(*args: Any, **kwargs: Any) -> Any:
         pager = real_pager(*args, **kwargs)
         created.append(pager)
-        if driver_done.is_set():
-            # The driving thread sent the quit key before this pager existed, and has gone
-            pager.closed.set()
         return pager
 
     def drive() -> None:
@@ -864,17 +861,15 @@ def run_pager(harness, terminal, while_open=None) -> bool:
                 # page() is left blocked forever by a pager which nothing closes: one that no
                 # longer answers its quit key (its layout swapped out from under it, say), one
                 # whose key could not be sent, or one created after this thread has gone. So
-                # none of this can be skipped. The pager is closed by hand, and the test fails
-                # on an assertion instead of hanging.
+                # none of this can be skipped. The terminal is asked for as another reader would,
+                # which closes a pager and lets no other open, and the test fails on an assertion
+                # instead of hanging.
                 try:
                     if created and not wait_for(created[0].closed.is_set, timeout=3):
                         raise AssertionError("the pager did not close on its quit key")
                 finally:
-                    # make_pager() adds its pager and then looks at this flag, and here the
-                    # flag is set before the pagers are looked at, so one of the two closes it
-                    driver_done.set()
-                    for pager in created:
-                        pager.closed.set()
+                    if not created or not all(pager.closed.is_set() for pager in created):
+                        display.pager_close_requested.set()
 
     with mock.patch.object(command_toolbar, "Pager", make_pager), ThreadPoolExecutor() as executor:
         future = executor.submit(drive)
@@ -1344,13 +1339,24 @@ class TestPager:
         assert terminal.getvalue()[written:].startswith("\r\n")
         assert not bridge.has_unfinished_command_output
 
-    def test_exact_usable_height_does_not_open_a_pager(self, terminal_harness) -> None:
+    @pytest.mark.parametrize("end", ["", "\n"])
+    def test_text_of_the_usable_height_does_not_open_a_pager(self, terminal_harness, end) -> None:
+        """The toolbar's row is not among the usable ones, and is not taken off them once more.
+
+        Of the 23 above it, one is kept for the text's first line, which may continue an unfinished
+        one, and one for the cursor if the text ends in a newline.
+        """
         harness, terminal = terminal_harness
+        fits = 22 - len(end)
         with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
-            text = "\n".join(f"line {i}" for i in range(23))
-            with mock.patch.object(command_toolbar, "Pager", side_effect=AssertionError("unnecessary pager")):
-                harness.app._command_toolbar.page(text, chop=False)
-            assert any("line 22" in row for row in terminal.screen.display)
+            display = harness.app._command_toolbar
+            lines = [f"line {i:02d}" for i in range(fits + 1)]
+            with mock.patch.object(command_toolbar, "Pager", side_effect=ValueError("a pager opens")):
+                assert display.page("\n".join(lines[:fits]) + end, chop=False) is True
+                shown = terminal.screen.display[:fits]
+                with pytest.raises(ValueError, match="a pager opens"):
+                    display.page("\n".join(lines) + end, chop=False)
+            assert [row.rstrip() for row in shown] == lines[:fits]
             assert terminal.screen.display[-1].startswith("STATUS")
 
     """The built-in pager renders a full screen of its own, so its frames must not be
@@ -1490,7 +1496,7 @@ class TestPager:
             original = getattr(display.app.renderer, failure)
             forced_close = threading.Event()
 
-            def exit_fails() -> None:
+            def exit_fails(**kwargs: Any) -> None:
                 monkeypatch.setattr(display.app.renderer, failure, original)
                 raise ValueError("exit failed")
 
@@ -1501,9 +1507,10 @@ class TestPager:
                     harness.pipe.send_text("q")
                     if not wait_for(created[0].closed.is_set, timeout=3):
                         forced_close.set()
-                        created[0].closed.set()
+                        display.pager_close_requested.set()
                 else:
-                    created[0].closed.set()
+                    # Another reader wants the terminal, so page() closes the pager without a key
+                    display.pager_close_requested.set()
 
             with ThreadPoolExecutor() as executor:
                 future = executor.submit(drive)
@@ -1532,3 +1539,241 @@ class TestPager:
             harness.app._command_toolbar.page("one short line", chop=False)
             assert any(row.startswith("one short line") for row in terminal.screen.display)
             assert terminal.screen.display[-1].startswith("STATUS")
+
+
+@pytest.fixture
+def paging_harness(terminal_harness, monkeypatch):
+    """A harness whose ppaged() finds an interactive terminal."""
+    harness, terminal = terminal_harness
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(harness.app, "stdin", terminal)
+    return harness, terminal
+
+
+def pages(harness, title) -> bool:
+    """Whether the last frame drawn was of the pager which shows a text with this title."""
+    screen = harness.app.main_session.app.renderer._last_screen
+    if screen is None or not harness.app.main_session.app.renderer.full_screen:
+        return False
+    return "".join(screen.data_buffer[0][column].char for column in range(len(title))) == title
+
+
+class TestPagersOfSeveralThreads:
+    """The rows belong to the first pager which opens until the last has closed, whichever thread that is on."""
+
+    def test_suspending_the_toolbar_closes_them_and_the_rows_come_back(self, paging_harness) -> None:
+        harness, terminal = paging_harness
+        app = harness.app
+        with app._reserved_toolbar_context(), app._command_toolbar_context(), ThreadPoolExecutor() as executor:
+            region = terminal.screen.margins
+            display = app._command_toolbar
+            pagers = []
+            try:
+                for title in ("first", "second"):
+                    pagers.append(executor.submit(app.ppaged, f"{title}\n{PAGER_BODY}"))
+                    assert wait_for(lambda title=title: pages(harness, title))
+                    assert terminal.screen.margins is None
+                with app.suspend_bottom_toolbar():
+                    for pager in pagers:
+                        pager.result(timeout=5)
+                    assert not display.app.is_running
+                    assert terminal.screen.margins is None
+            finally:
+                if not all(pager.done() for pager in pagers):
+                    display.pager_close_requested.set()
+            assert terminal.screen.margins == region
+            assert display.app.layout is display._layout
+            assert app.reserved_toolbar.bridge._render_suppressed is True
+            app.poutput("still here")
+            assert any(row.startswith("still here") for row in terminal.screen.display)
+            assert terminal.screen.display[-1].startswith("STATUS")
+
+    def test_closing_the_one_on_top_leaves_the_rows_to_the_one_below(self, paging_harness) -> None:
+        harness, terminal = paging_harness
+        app = harness.app
+        with app._reserved_toolbar_context(), app._command_toolbar_context(), ThreadPoolExecutor() as executor:
+            region = terminal.screen.margins
+            pagers = []
+            try:
+                for title in ("first", "second"):
+                    pagers.append(executor.submit(app.ppaged, f"{title}\n{PAGER_BODY}"))
+                    assert wait_for(lambda title=title: pages(harness, title))
+                harness.pipe.send_text("q")
+                pagers[1].result(timeout=5)
+                assert wait_for(lambda: pages(harness, "first"))
+                assert terminal.screen.margins is None
+                harness.pipe.send_text("q")
+                pagers[0].result(timeout=5)
+            finally:
+                if not all(pager.done() for pager in pagers):
+                    app._command_toolbar.pager_close_requested.set()
+            assert terminal.screen.margins == region
+            assert terminal.screen.display[-1].startswith("STATUS")
+
+
+class TestPagerWithoutTheCommandToolbar:
+    """The pager can open a display of its own, which borrows the application that a reservation is bound to."""
+
+    def test_the_external_pager_is_lent_the_rows_while_they_are_reserved(self, paging_harness) -> None:
+        harness, terminal = paging_harness
+        app = harness.app
+        with app._reserved_toolbar_context():
+            region = terminal.screen.margins
+            seen = []
+            with mock.patch("subprocess.Popen") as external:
+                external.return_value.returncode = 0
+                external.return_value.communicate.side_effect = lambda _: seen.append(terminal.screen.margins)
+                app.ppaged(PAGER_BODY)
+            assert region is not None
+            assert seen == [None]
+            assert terminal.screen.margins == region
+            assert terminal.screen.display[-1].startswith("STATUS")
+
+    def test_reserving_the_rows_closes_the_pager_of_another_thread(self, paging_harness) -> None:
+        harness, terminal = paging_harness
+        app = harness.app
+        app.use_builtin_pager = True
+        with ThreadPoolExecutor() as executor:
+            paging = executor.submit(app.ppaged, PAGER_BODY)
+            try:
+                assert wait_for(lambda: pages(harness, "row 000"))
+                with app._reserved_toolbar_context():
+                    paging.result(timeout=5)
+                    assert app._pager_display is None
+                    assert app.reserved_toolbar.is_active
+                    assert not app.main_session.app.full_screen
+                    assert terminal.screen.display[-1].startswith("STATUS")
+            finally:
+                if not paging.done() and app._pager_display is not None:
+                    app._pager_display.pager_close_requested.set()
+        assert terminal.screen.margins is None
+
+
+class TestToolbarCallback:
+    def test_suspending_the_toolbar_there_keeps_the_rows(self, terminal_harness) -> None:
+        """It hides nothing on the display's own thread, and the rows would be painted by the callback which gave them up."""
+        harness, terminal = terminal_harness
+        app = harness.app
+
+        def suspend():
+            with app.suspend_bottom_toolbar():
+                return terminal.screen.margins
+
+        with app._reserved_toolbar_context(), app._command_toolbar_context():
+            region = terminal.screen.margins
+            assert region is not None
+            assert app._command_toolbar._call_in_ui(suspend) == region
+            assert app._command_toolbar.is_active
+
+
+class TestDisplayWhichFails:
+    """It is reported once, as with legacy rendering, and the command's output goes on."""
+
+    def test_while_the_command_runs(self, terminal_harness, capsys) -> None:
+        harness, terminal = terminal_harness
+        app = harness.app
+        with app._reserved_toolbar_context(), app._command_toolbar_context():
+            display = app._command_toolbar
+            display.app.loop.call_soon_threadsafe(lambda: display.app.exit(exception=ValueError("broken display")))
+            display._thread.join(5)
+            assert not display.thread_is_alive
+            assert capsys.readouterr().err.count("broken display") == 1
+            app.poutput("after failure")
+        assert "broken display" not in capsys.readouterr().err
+        assert any(row.startswith("after failure") for row in terminal.screen.display)
+
+    def test_as_the_command_ends(self, terminal_harness, monkeypatch, capsys) -> None:
+        """The thread which stops the display reports the error then."""
+        app = terminal_harness[0].app
+        app_exited = command_toolbar.CommandToolbar._app_exited
+
+        def app_exited_once_pausing(display) -> None:
+            assert wait_for(lambda: display._pausing)
+            app_exited(display)
+
+        monkeypatch.setattr(command_toolbar.CommandToolbar, "_app_exited", app_exited_once_pausing)
+        with app._reserved_toolbar_context(), app._command_toolbar_context():
+            display = app._command_toolbar
+            display.app.loop.call_soon_threadsafe(lambda: display.app.exit(exception=ValueError("broken display")))
+            assert wait_for(lambda: display._error is not None)
+        assert capsys.readouterr().err.count("broken display") == 1
+
+
+def free_for_another_thread(lock) -> bool:
+    """Whether the thread which draws the toolbar could take the terminal's lock."""
+
+    def take() -> bool:
+        if taken := lock._lock.acquire(timeout=1):
+            lock._lock.release()
+        return taken
+
+    with ThreadPoolExecutor() as executor:
+        return executor.submit(take).result(timeout=5)
+
+
+class TestCtrlC:
+    """An exception raised wherever the main thread is must not leave the terminal's lock held, or the rows with no owner."""
+
+    @pytest.fixture
+    def cmd2_handler(self, terminal_harness):
+        """Have cmd2 handle SIGINT, as in cmdloop()."""
+        original = signal.signal(signal.SIGINT, terminal_harness[0].app.sigint_handler)
+        yield
+        signal.signal(signal.SIGINT, original)
+
+    @pytest.mark.usefixtures("cmd2_handler")
+    def test_a_line_of_output_is_finished_first(self, terminal_harness, monkeypatch) -> None:
+        harness, terminal = terminal_harness
+        app = harness.app
+        with app._reserved_toolbar_context(), app._command_toolbar_context():
+            flush = harness.backend.flush
+            held = []
+
+            def interrupted_flush() -> None:
+                if not held and threading.current_thread() is threading.main_thread():
+                    signal.raise_signal(signal.SIGINT)
+                    held.append(True)
+                flush()
+
+            monkeypatch.setattr(harness.backend, "flush", interrupted_flush)
+            with pytest.raises(KeyboardInterrupt):
+                app.poutput("a whole line")
+            assert held == [True]
+            assert terminal.screen.display[0].rstrip() == "a whole line"
+            assert free_for_another_thread(app.reserved_toolbar.lock)
+
+    @pytest.mark.usefixtures("cmd2_handler")
+    @pytest.mark.parametrize("handoff", ["release_region_for_handoff", "reacquire_region_after_handoff"])
+    def test_the_rows_are_handed_over_and_taken_back_whole(self, terminal_harness, monkeypatch, handoff) -> None:
+        harness, terminal = terminal_harness
+        app = harness.app
+        with app._reserved_toolbar_context(), app._command_toolbar_context():
+            region = terminal.screen.margins
+            reserved = app.reserved_toolbar
+            step = getattr(reserved.display, handoff)
+
+            def interrupted(**kwargs: Any) -> None:
+                signal.raise_signal(signal.SIGINT)
+                step(**kwargs)
+
+            monkeypatch.setattr(reserved.display, handoff, interrupted)
+            with app.suspend_bottom_toolbar():
+                assert terminal.screen.margins is None
+            assert terminal.screen.margins == region
+            assert app._command_toolbar.is_active
+            assert free_for_another_thread(reserved.lock)
+
+    @pytest.mark.usefixtures("cmd2_handler")
+    def test_a_redirected_command_adds_no_blank_line(self, terminal_harness, monkeypatch, tmp_path) -> None:
+        """The terminal shows no ^C while the toolbar is displayed, so there is no line to end."""
+        harness, terminal = terminal_harness
+        app = harness.app
+
+        def do_interrupted(_: object) -> None:
+            signal.raise_signal(signal.SIGINT)
+
+        monkeypatch.setattr(app, "do_interrupted", do_interrupted, raising=False)
+        with app._reserved_toolbar_context(), app._command_toolbar_context():
+            row = terminal.screen.cursor.y
+            app.onecmd_plus_hooks(f"interrupted > {su.quote(str(tmp_path / 'output.txt'))}")
+            assert terminal.screen.cursor.y == row
