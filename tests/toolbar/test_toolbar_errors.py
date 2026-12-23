@@ -211,8 +211,10 @@ class TestFallback:
             assert rows.app.reserved_toolbar.bridge is None
             assert wait_for(lambda: told(rows) == [LOST_ROWS])
             rows.write("two\n")
-            # The toolbar is drawn with the output from now on, below all of it
-            assert wait_for(lambda: [row for row in rows.shown if row] == ["one", LOST_ROWS, "two", "BAR 1"])
+            # The toolbar is drawn with the output from now on, below all of it. That can scroll the first
+            # line off, if where the cursor was before it is only heard of now.
+            expected = ["one", LOST_ROWS, "two", "BAR 1"]
+            assert wait_for(lambda: [row for row in rows.scrolled_off + rows.shown if row] == expected)
         assert not rows.app._alert_queue
 
     def test_at_the_prompt(self, make_rows, broken_paint) -> None:
