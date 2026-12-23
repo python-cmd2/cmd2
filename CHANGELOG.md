@@ -1,5 +1,24 @@
 ## 4.6.0 (TBD)
 
+- Enhancements
+    - Added an optional [MCP server](docs/features/mcp_server.md) to `Cmd`. Install `cmd2[mcp]` and
+      set `mcp_port` to let local clients read the running application's help: its commands,
+      arguments, shortcuts, aliases, and macros. The server offers one tool, `help`, which answers
+      in plain text. It is read-only and disabled by default. The
+      [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
+    - **Reserved rows for the bottom toolbar.** With `bottom_toolbar_mode=cmd2.ToolbarMode.AUTO`,
+      the toolbar now has a terminal row of its own, which is withheld from scrolling, on terminals
+      where that is known to work. Command output scrolls above it, so the toolbar is no longer
+      erased and drawn again for each write, which could make it flicker. Elsewhere it is rendered
+      as in 4.5.0, which `LEGACY` always does. `RESERVED` raises a `ValueError` where rows cannot be
+      reserved. Reserved rendering is experimental. See the
+      [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
+    - With reserved rendering, `Cmd.select()` keeps the toolbar visible while it waits, as
+      `Cmd.read_input()` and `Cmd.read_secret()` do.
+    - With reserved rendering, Ctrl-Z gives the reserved rows back to the shell before the process
+      stops and takes them again when it resumes, and the built-in pager keeps the toolbar visible
+      while it prepares a large first page.
+
 - Bug Fixes
     - Commands which are made by the same function, such as a factory which returns a `do_*`
       function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
@@ -79,20 +98,6 @@
     - Replaced `enable_bottom_toolbar` with `bottom_toolbar_mode` in `Cmd.__init__()`. The default,
       `cmd2.ToolbarMode.OFF`, disables the toolbar. Use `cmd2.ToolbarMode.AUTO` where you previously
       passed `enable_bottom_toolbar=True`.
-
-- Enhancements
-    - **Reserved rows for the bottom toolbar.** With `bottom_toolbar_mode=cmd2.ToolbarMode.AUTO`,
-      the toolbar now has a terminal row of its own, which is withheld from scrolling, on terminals
-      where that is known to work. Command output scrolls above it, so the toolbar is no longer
-      erased and drawn again for each write, which could make it flicker. Elsewhere it is rendered
-      as in 4.5.0, which `LEGACY` always does. `RESERVED` raises a `ValueError` where rows cannot be
-      reserved. Reserved rendering is experimental. See the
-      [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
-    - With reserved rendering, `Cmd.select()` keeps the toolbar visible while it waits, as
-      `Cmd.read_input()` and `Cmd.read_secret()` do.
-    - With reserved rendering, Ctrl-Z gives the reserved rows back to the shell before the process
-      stops and takes them again when it resumes, and the built-in pager keeps the toolbar visible
-      while it prepares a large first page.
 
 ## 4.5.0 (2026-12-22)
 
