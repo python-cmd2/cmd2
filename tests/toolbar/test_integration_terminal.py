@@ -109,15 +109,21 @@ class TerminalScreen(pyte.HistoryScreen):
         super().reset_mode(*modes, **kwargs)
 
     def resize(self, lines: int | None = None, columns: int | None = None) -> None:
-        """Shrink by clipping the bottom while the cursor stays on screen.
+        """Shrink as a terminal does, which keeps the cursor on the text it is in.
 
-        pyte clips from the top, inside the scroll margins, which drops the cursor's own
-        line. xterm and VTE keep the cursor's line visible: with the cursor above the new
-        bottom they clip the rows below it, which is the case these tests exercise. The
-        band's old row goes with those rows, as it does on a real terminal.
+        pyte clips from the top, inside the scroll margins, and leaves the cursor on the row it
+        was on, which then holds something else or is off the screen. xterm, VTE and tmux clip
+        the rows below the cursor, and the band's old rows go with those. If that is not enough
+        everything moves up, the cursor with it, and what goes off the top is in the scrollback.
         """
         lines = lines or self.lines
-        if lines < self.lines and self.cursor.y < lines:
+        if lines < self.lines:
+            above = max(0, self.cursor.y - (lines - 1))
+            for _ in range(above):
+                self.history.top.append(self.buffer.pop(0, self.buffer.default_factory()))
+                for y in sorted(self.buffer):
+                    self.buffer[y - 1] = self.buffer.pop(y)
+            self.cursor.y -= above
             for y in range(lines, self.lines):
                 self.buffer.pop(y, None)
             self.lines = lines

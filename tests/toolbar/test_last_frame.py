@@ -1,0 +1,202 @@
+"""The frame a prompt ends with, which leaves the line that was typed on the screen.
+
+An application asks for another frame when one could not be drawn. The last one has nothing after
+it: what it does not draw is lost, and the output of the command goes where the line should be.
+"""
+
+import threading
+
+import pytest
+from prompt_toolkit.output.vt100 import Vt100_Output
+
+from .test_integration_terminal import resize, wait_for
+from .test_reserved_lines import COUNTS, Rows
+
+
+@pytest.fixture
+def make_rows():
+    """Make applications which are closed when the test is over."""
+    made: list[Rows] = []
+
+    def make(*args, **kwargs) -> Rows:
+        made.append(Rows(*args, **kwargs))
+        return made[-1]
+
+    yield make
+    for rows in made:
+        rows.harness.close()
+
+
+def submit(rows: Rows, before_the_last_frame, *, prompt: str = "TEST> ", another_frame: bool = False) -> None:
+    """Answer a main prompt, and have something happen between Enter and the frame the prompt ends with.
+
+    The line is on the screen by then. What happens is done on the prompt's own thread, where
+    nothing else can run until that frame has been drawn.
+
+    :param another_frame: whether the prompt has time to draw another frame before that one
+    """
+    typed = "typed line"
+    ui = rows.app.main_session.app
+    pipe = rows.harness.pipe
+    steps = [lambda: pipe.send_text(typed), lambda: pipe.send_text("\n")]
+
+    def ready(app) -> None:
+        drawn = app.current_buffer.text == typed
+        if app.renderer._min_available_height > 0 and steps and (len(steps) == 2 or drawn):
+            steps.pop(0)()
+
+    exit_application = ui.exit
+
+    def exit_then(*args, **kwargs) -> None:
+        if another_frame:
+            before_the_last_frame()
+            ui._redraw()
+        exit_application(*args, **kwargs)
+        if not another_frame:
+            before_the_last_frame()
+
+    ui.after_render += ready
+    ui.exit = exit_then
+    watchdog = threading.Timer(5, pipe.close)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        assert rows.app._read_raw_input(prompt, rows.app.main_session) == typed
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+        ui.after_render -= ready
+        del ui.exit
+
+
+SIZES = [(16, 80), (32, 80), (24, 60), (24, 110)]
+
+
+#: A prompt of two lines, whose cursor is not on the row it starts on.
+PROMPT = "first\nTEST> "
+
+
+def output_then_prompt(rows: Rows, before_the_last_frame, **kwargs) -> None:
+    """Fill the screen, answer a prompt on the last rows above the toolbar, and run a command which prints."""
+    with rows.app._command_toolbar_context():
+        rows.write("".join(f"old {number}\n" for number in range(30)))
+    submit(rows, before_the_last_frame, **{"prompt": PROMPT, **kwargs})
+    with rows.app._command_toolbar_context():
+        rows.write("new 0\nnew 1\n")
+        # Before the next prompt would do it
+        assert wait_for(lambda: rows.band == rows.names)
+
+
+def everything(rows: Rows) -> list[str]:
+    """What the terminal shows and has scrolled off, without the reserved rows."""
+    return [row for row in rows.scrolled_off + rows.shown[: -rows.lines] if row]
+
+
+def expected(prompt: str = PROMPT) -> list[str]:
+    """What it should show, in order."""
+    return [f"old {number}" for number in range(30)] + f"{prompt}typed line".split("\n") + ["new 0", "new 1"]
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+@pytest.mark.parametrize(("height", "width"), SIZES)
+class TestResizedAfterEnter:
+    def test_before_the_last_frame(self, make_rows, lines, height, width) -> None:
+        """The size is found to have changed as the frame is drawn, and where the prompt starts is no longer known."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            output_then_prompt(rows, lambda: resize(rows.harness, rows.terminal, height, width))
+            assert everything(rows) == expected()
+            assert rows.is_reserved(height)
+
+    def test_and_heard_of_before_the_last_frame(self, make_rows, lines, height, width) -> None:
+        """prompt-toolkit has erased the prompt and asked where the cursor is, and the reply has yet to be read."""
+        rows = make_rows(lines)
+
+        def resized() -> None:
+            resize(rows.harness, rows.terminal, height, width)
+            rows.app.main_session.app._on_resize()
+
+        with rows.app._reserved_toolbar_context():
+            output_then_prompt(rows, resized)
+            assert everything(rows) == expected()
+            assert rows.is_reserved(height)
+
+    def test_as_the_last_frame_is_drawn(self, make_rows, lines, height, width) -> None:
+        """The frame was laid out for the old size, and is not to be sent."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            bridge = rows.app.reserved_toolbar.bridge
+
+            def resize_once_prepared() -> None:
+                prepare = bridge.prepare
+
+                def prepared_then_resized(*args, **kwargs):
+                    prepared = prepare(*args, **kwargs)
+                    del bridge.prepare
+                    resize(rows.harness, rows.terminal, height, width)
+                    return prepared
+
+                bridge.prepare = prepared_then_resized
+
+            output_then_prompt(rows, resize_once_prepared)
+            assert everything(rows) == expected()
+            assert rows.is_reserved(height)
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+def test_the_reply_to_a_request_is_waited_for(make_rows, lines) -> None:
+    """Unread, a reply would be echoed over the command's output, or be taken for something typed."""
+    rows = make_rows(lines)
+    renderer = rows.app.main_session.app.renderer
+    replies: list[str] = []
+    wait_for_replies = renderer.wait_for_cpr_responses
+
+    def resized() -> None:
+        # The frame which follows asks where the cursor is, and the terminal is slow to reply
+        rows.terminal.screen.write_process_input = replies.append
+        resize(rows.harness, rows.terminal, 20, 80)
+
+    async def reply_late(*args) -> None:
+        # The application has drawn its last frame, and reads on only for what it is known to have asked for
+        assert len(replies) == 1
+        assert renderer.waiting_for_cpr
+        rows.harness.pipe.send_text(replies[0])
+        await wait_for_replies(*args)
+        assert not renderer.waiting_for_cpr
+        replies.clear()
+
+    renderer.wait_for_cpr_responses = reply_late
+    with rows.app._reserved_toolbar_context():
+        submit(rows, resized, another_frame=True)
+        assert replies == []
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+@pytest.mark.parametrize("prompt", ["TEST> ", PROMPT])
+@pytest.mark.parametrize("submitted", [True, False])
+def test_a_console_which_reports_the_cursor_itself(make_rows, monkeypatch, lines, prompt, submitted) -> None:
+    """The row the cursor is on is not the row the prompt starts on when it has more than one."""
+    rows = make_rows(lines)
+    monkeypatch.setattr(Vt100_Output, "responds_to_cpr", False)
+    monkeypatch.setattr(
+        Vt100_Output,
+        "get_rows_below_cursor_position",
+        lambda self: rows.terminal.screen.lines - rows.terminal.screen.cursor.y,
+    )
+    with rows.app._reserved_toolbar_context():
+        ui = rows.app.main_session.app
+
+        def resized() -> None:
+            resize(rows.harness, rows.terminal, 20, 80)
+
+        if not submitted:
+            # Heard of by the next frame, before the poll which has prompt-toolkit erase the prompt
+            def resize_once(app) -> None:
+                if app.current_buffer.text == "typed line":
+                    ui.after_render -= resize_once
+                    resized()
+                    app.invalidate()
+
+            ui.after_render += resize_once
+        output_then_prompt(rows, resized if submitted else lambda: None, prompt=prompt)
+        assert everything(rows) == expected(prompt)
