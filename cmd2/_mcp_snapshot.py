@@ -340,10 +340,12 @@ def _fingerprint(parser: Cmd2ArgumentParser, listed: _Listed, *given: object) ->
         return text if text is None or isinstance(text, (str, Text)) else _formatted(parser, text)
 
     actions = [{**vars(action), "choices": listed[id(action)]} for action in parser._actions]
+    # Help shows the str() of a default, which can change where its repr() does not.
+    defaults = [str(action.default) for action in parser._actions if "%(default)" in str(action.help)]
     groups = [(group.title, shown(group.description), len(group._group_actions)) for group in parser._action_groups]
     exclusive = [(group.required, len(group._group_actions)) for group in parser._mutually_exclusive_groups]
     texts = (parser.usage, shown(parser.description), shown(parser.epilog), parser.formatter_class)
-    return hash(repr((given, texts, groups, exclusive, actions)))
+    return hash(repr((given, texts, groups, exclusive, actions, defaults)))
 
 
 def _render_description(
@@ -536,7 +538,7 @@ def _describe_command(app: "Cmd", name: str, previous: Mapping[str, Description]
     if func is None:
         raise LookupError("cmd2 has no function for the command")
     category = plain_text(app.get_command_category(func))
-    parser = app.command_parsers.get(func)
+    parser = app.command_parsers.to_describe(func)
     summary = _command_summary(name, func.__doc__, parser)
     if parser is None:
         text = plain_text(inspect.cleandoc(func.__doc__)) if func.__doc__ else ""
@@ -669,6 +671,8 @@ def find_description(snapshot: Snapshot, command: str) -> Description:
         raise UnknownCommandError(f'There is no command "{path}". The commands are: {names}.')
     # The walk stops at the first word which is not a subcommand, and says what could have been there.
     for word in words[1:]:
+        if description.error is not None:
+            break  # what its subcommands are is not known, and the error says why
         found = next((each for each in description.subcommands if word in (each.name, *each.aliases)), None)
         if found is None:
             names = ", ".join(each.name for each in description.subcommands)

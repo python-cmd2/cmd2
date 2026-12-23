@@ -977,6 +977,108 @@ def test_a_summary_has_the_name_of_the_command_where_its_description_has_a_place
         assert f"\n\n{summary}\n" in snapshot_api.answer_help(snapshot, name)
 
 
+def test_help_for_a_subcommand_says_why_its_command_could_not_be_described() -> None:
+    def broken() -> cmd2.Cmd2ArgumentParser:
+        parser = cmd2.Cmd2ArgumentParser()
+        parser.add_subparsers().add_parser("add", aliases=["a"])
+        parser.epilog = "%(prog)d"  # which help cannot expand, though the command runs
+        return parser
+
+    class BrokenApp(cmd2.Cmd):
+        @cmd2.with_argparser(broken)
+        def do_server(self, _: argparse.Namespace) -> None:
+            pass
+
+    snapshot = snapshot_api.build_snapshot(BrokenApp(), 1)
+    why = snapshot_api.answer_help(snapshot, "server")
+    assert why.startswith("This command could not be described: TypeError")
+    assert snapshot_api.answer_help(snapshot, "server add") == why  # not that there is no such subcommand
+
+
+def test_a_default_which_changes_in_place_is_shown_as_it_is_now() -> None:
+    class Level:
+        """A default whose repr() says nothing about its value."""
+
+        value = "low"
+
+        def __str__(self) -> str:
+            return self.value
+
+    level = Level()
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument("--level", default=level, help="now %(default)s")
+    first = snapshot_api.describe_parser(parser, "set_level", "")
+    assert "now low" in first["set_level"].help
+    level.value = "high"
+    assert "now high" in snapshot_api.describe_parser(parser, "set_level", "", first)["set_level"].help
+
+
+class LoginApp(cmd2.Cmd):
+    """Has a command whose parser can only be built once another command has run, and one whose parser then differs."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(allow_cli_args=False, **kwargs)
+        _snapshot_only(self)
+        type(self).regions = []
+        type(self).attempts = 0
+        self.deployed: list[str] = []
+
+    def do_login(self, _: cmd2.Statement) -> None:
+        type(self).regions = ["eu", "us"]
+
+    @classmethod
+    def _deploy_parser(cls) -> cmd2.Cmd2ArgumentParser:
+        parser = cmd2.Cmd2ArgumentParser()
+        parser.add_argument("region", choices=list(cls.regions))
+        return parser
+
+    @cmd2.with_argparser(_deploy_parser)
+    def do_deploy(self, args: argparse.Namespace) -> None:
+        self.deployed.append(args.region)
+
+    @classmethod
+    def _account_parser(cls) -> cmd2.Cmd2ArgumentParser:
+        cls.attempts += 1
+        if not cls.regions:
+            raise RuntimeError("not logged in")
+        return cmd2.Cmd2ArgumentParser(description="Show the account.")
+
+    @cmd2.with_argparser(_account_parser)
+    def do_account(self, _: argparse.Namespace) -> None:
+        pass
+
+
+def test_describing_a_command_does_not_settle_the_parser_which_it_uses() -> None:
+    app = LoginApp()
+    app.mcp_start()
+    assert _usage(app._mcp.mcp_snapshot.descriptions["deploy"]) == "Usage: deploy [-h] {}"
+    app.onecmd_plus_hooks("login")
+    app.onecmd_plus_hooks("deploy eu")  # it builds its parser now, as it does where nothing is described
+    assert app.deployed == ["eu"]
+    assert _usage(app._mcp.mcp_snapshot.descriptions["deploy"]) == "Usage: deploy [-h] {eu,us}"
+
+
+def test_a_parser_which_cannot_be_built_is_not_tried_again_until_its_command_is_used() -> None:
+    app = LoginApp()
+    app.mcp_start()
+    app.onecmd_plus_hooks("login")
+    app.onecmd_plus_hooks("shortcuts")
+    assert app.attempts == 1
+    why = "This command could not be described: RuntimeError: not logged in"
+    assert snapshot_api.answer_help(app._mcp.mcp_snapshot, "account") == why
+    app.onecmd_plus_hooks("account")
+    assert app.attempts == 2
+    assert "Show the account." in snapshot_api.answer_help(app._mcp.mcp_snapshot, "account")
+
+
+def test_a_command_which_is_removed_leaves_no_parser_behind_to_describe_it_by() -> None:
+    app = LoginApp()
+    for regions in ([], ["eu"]):
+        type(app).regions = regions
+        assert app.command_parsers.to_describe(app.do_deploy)._actions[1].choices == regions
+        app.command_parsers.remove(app.do_deploy)
+
+
 def test_help_says_that_a_blank_line_ends_a_multiline_command() -> None:
     # It always does: a client which did not know would suggest a statement which runs before it is finished.
     lines = _overview(SnapshotApp(multiline_commands=["note"])).splitlines()
@@ -1437,7 +1539,7 @@ def test_a_script_publishes_once(tmp_path: Path) -> None:
     app.onecmd_plus_hooks(f"run_script {su.quote(str(script))}")
     assert app._mcp.mcp_snapshot.generation == first + 1
     assert "extra" not in _listed(app)
-    assert app._mcp._mcp_depth == 0
+    assert app._mcp._in_progress.commands == 0
 
 
 @pytest.mark.parametrize("line", ["", 'echo "no closing quote'])
@@ -1446,20 +1548,20 @@ def test_a_blank_line_and_a_syntax_error_publish_once(line: str) -> None:
     app.mcp_start()
     first = app._mcp.mcp_snapshot.generation
     app.onecmd_plus_hooks(line)
-    assert (app._mcp.mcp_snapshot.generation, app._mcp._mcp_depth) == (first + 1, 0)
+    assert (app._mcp.mcp_snapshot.generation, app._mcp._in_progress.commands) == (first + 1, 0)
 
 
 @contextlib.contextmanager
 def _ctrl_c_as_a_command_ends(app: Any, depth: int) -> Iterator[list[bool]]:
     """Press Ctrl-C once, as a command at a depth of commands is about to record that it has ended."""
     source, first = inspect.getsourcelines(cmd2.Cmd.onecmd_plus_hooks)
-    target = max(first + number for number, text in enumerate(source) if text.strip().startswith("mcp._mcp_depth"))
+    target = max(first + number for number, text in enumerate(source) if text.strip().startswith("mcp._in_progress.commands"))
     pressed: list[bool] = []
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
         if frame.f_code is not cmd2.Cmd.onecmd_plus_hooks.__code__:
             return None
-        if event == "line" and frame.f_lineno == target and app._mcp._mcp_depth == depth and not pressed:
+        if event == "line" and frame.f_lineno == target and app._mcp._in_progress.commands == depth and not pressed:
             pressed.append(True)
             app.sigint_handler(signal.SIGINT, None)  # raises KeyboardInterrupt, as it does where the signal arrives
         return trace
@@ -1480,7 +1582,7 @@ def test_ctrl_c_as_an_inner_command_ends_does_not_freeze_the_description(tmp_pat
     with _ctrl_c_as_a_command_ends(app, depth=2) as pressed:
         app.onecmd_plus_hooks(f"run_script {su.quote(str(script))}")
     assert pressed
-    assert app._mcp._mcp_depth == 0
+    assert app._mcp._in_progress.commands == 0
     app.onecmd_plus_hooks("load")
     assert "extra" in _listed(app)
 
@@ -1491,7 +1593,7 @@ def test_ctrl_c_which_ends_the_loop_does_not_freeze_the_next_one() -> None:
     with _ctrl_c_as_a_command_ends(app, depth=1) as pressed, pytest.raises(KeyboardInterrupt):
         app.cmdloop()
     assert pressed
-    assert app._mcp._mcp_depth == 0
+    assert app._mcp._in_progress.commands == 0
 
 
 @pytest.mark.parametrize(
@@ -1580,6 +1682,28 @@ def test_a_loop_gives_the_description_back_to_the_thread_which_started_the_serve
     assert "extra" in _listed(app)
 
 
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_a_command_which_ends_during_a_loop_on_another_thread_does_not_freeze_the_description() -> None:
+    class LongApp(RebuildApp):
+        def do_long(self, _: cmd2.Statement) -> None:
+            self.began.set()
+            assert self.finish.wait(10)
+
+        def postloop(self) -> None:
+            self.finish.set()
+            self.long.result(timeout=10)
+
+    app = LongApp(stdin=io.StringIO("quit\n"))
+    app.began, app.finish = threading.Event(), threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(app.mcp_start).result(timeout=10)
+        app.long = executor.submit(app.onecmd_plus_hooks, "long")
+        assert app.began.wait(10)
+        app.cmdloop()
+        executor.submit(app.onecmd_plus_hooks, "load").result(timeout=10)
+    assert "extra" in _listed(app)
+
+
 @pytest.mark.parametrize("registered", ["during construction", "after"])
 def test_a_finalization_hook_which_raises_once_does_not_freeze_the_description(registered: str) -> None:
     calls = []
@@ -1612,7 +1736,7 @@ def test_a_finalization_hook_which_raises_once_does_not_freeze_the_description(r
         app.register_cmdfinalization_hook(hook)
     app.mcp_start()
     app.onecmd_plus_hooks("help")  # the hook raises; cmd2 reports it and carries on
-    assert app._mcp._mcp_depth == 0
+    assert app._mcp._in_progress.commands == 0
     app.onecmd_plus_hooks("load")
     assert "extra" in _listed(app)
 
@@ -1623,7 +1747,7 @@ def test_a_command_which_raises_out_still_publishes() -> None:
     first = app._mcp.mcp_snapshot.generation
     with pytest.raises(RuntimeError, match="out of the command"):
         app.onecmd_plus_hooks("fail")
-    assert (app._mcp.mcp_snapshot.generation, app._mcp._mcp_depth) == (first + 1, 0)
+    assert (app._mcp.mcp_snapshot.generation, app._mcp._in_progress.commands) == (first + 1, 0)
 
 
 def test_arguments_are_passed_through_unchanged() -> None:
@@ -1776,7 +1900,9 @@ class PromptApp(RebuildApp):
 
             def record_prompt():
                 before_read()
-                self.at_prompts.append((self._mcp._mcp_depth, self._mcp.mcp_snapshot.generation, frozenset(_listed(self))))
+                self.at_prompts.append(
+                    (self._mcp._in_progress.commands, self._mcp.mcp_snapshot.generation, frozenset(_listed(self)))
+                )
 
             kwargs["pre_run"] = record_prompt
         return super()._read_raw_input(*args, **kwargs)
@@ -1794,7 +1920,7 @@ class LoopApp(PromptApp):
         try:
             return super().onecmd_plus_hooks(line, *args, **kwargs)
         finally:
-            if self._mcp._mcp_depth == 0:
+            if self._mcp._in_progress.commands == 0:
                 self.at_ends.append((line, self._mcp.mcp_snapshot.generation, frozenset(_listed(self))))
 
     def do_outer(self, _: cmd2.Statement) -> None:
@@ -2086,6 +2212,24 @@ def test_a_prompt_inside_a_command_publishes_what_can_be_typed_there() -> None:
     assert [(depth, "gated" in names) for depth, _, names in app.at_prompts] == [(0, False), (0, True), (0, False)]
 
 
+def test_a_loop_inside_a_command_publishes_as_it_begins_when_input_is_not_a_terminal() -> None:
+    class OpensLoop(RebuildApp):
+        at_looks: list[bool]
+
+        def do_open(self, _: cmd2.Statement) -> None:
+            self.enable_command("gated")
+            self.cmdloop()
+
+        def do_look(self, _: cmd2.Statement) -> None:
+            self.at_looks.append("gated" in _listed(self))
+
+    app = OpensLoop(stdin=io.StringIO("look\nopen\nlook\nquit\nquit\n"))
+    app.at_looks = []
+    app.disable_command("gated", "not now")
+    app.cmdloop()
+    assert app.at_looks == [False, True]
+
+
 def test_a_loop_which_a_command_opens_starts_the_server() -> None:
     app = LoopApp(stdin=io.StringIO("load\nquit\n"))
     app.onecmd_plus_hooks("inner")  # no other loop is running
@@ -2093,7 +2237,7 @@ def test_a_loop_which_a_command_opens_starts_the_server() -> None:
     loops, listed_then = app.seen["inner loop returned"]
     assert loops == 0
     assert "extra" in listed_then
-    assert (app._mcp.active, app._mcp._mcp_depth) == (False, 0)
+    assert (app._mcp.active, app._mcp._in_progress.commands) == (False, 0)
 
 
 def test_cmdloop_twice_starts_and_stops_twice() -> None:

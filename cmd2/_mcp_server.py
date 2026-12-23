@@ -241,6 +241,12 @@ def _record_line(record: logging.LogRecord) -> str:
     return plain_text(f"{when} {record.threadName} {record.levelname}: {message}")
 
 
+class _InProgress(threading.local):
+    """How many calls of onecmd_plus_hooks() each thread is inside, not counting those outside its innermost cmdloop()."""
+
+    commands = 0
+
+
 class McpServer:
     """Own an application's current command snapshot and the worker that serves it."""
 
@@ -253,7 +259,6 @@ class McpServer:
     mcp_name: str
     mcp_leave_out: frozenset[str]  # commands which are never described
     mcp_build_error: str | None  # why the latest build failed as a whole; None once one has succeeded
-    _mcp_depth: int  # calls of onecmd_plus_hooks() in progress on the command thread, inside the innermost cmdloop()
     _mcp_loops: int  # calls of cmdloop() in progress
     _mcp_starting: bool  # from the start of the outermost cmdloop() until preloop() has returned: nothing is built
     _mcp_run: _Run | None  # the latest run of the server; it stays after it is stopped, to say what became of it
@@ -269,19 +274,12 @@ class McpServer:
         self.mcp_leave_out = frozenset((leave_out,)) if isinstance(leave_out, str) else frozenset(leave_out)
         self.mcp_snapshot = failed_snapshot(0, _NOT_BUILT)
         self.mcp_build_error = None
-        self._mcp_depth = 0
+        self._in_progress = _InProgress()
         self._mcp_loops = 0
         self._mcp_starting = False
         self._mcp_run = None
+        # The thread which runs the command loop, or else the one which started the server.
         self._command_thread = threading.get_ident()
-
-    def on_command_thread(self) -> bool:
-        """Return whether this is the thread which runs the command loop, or else the one which started the server.
-
-        A command on another thread neither holds back the description while it runs nor builds one as it ends: parsers may
-        only be read on the thread where the application uses them.
-        """
-        return threading.get_ident() == self._command_thread
 
     @contextlib.contextmanager
     def command_loop(self) -> Generator[None]:
@@ -289,11 +287,11 @@ class McpServer:
 
         A command may call cmdloop(). Such a loop publishes at its prompts and after its commands, as any other does.
         """
-        depth, command_thread = self._mcp_depth, self._command_thread
+        commands, command_thread = self._in_progress.commands, self._command_thread
         outermost = self._mcp_loops == 0
         owns_server = outermost and not self.active
         self._mcp_loops += 1
-        self._mcp_depth = 0
+        self._in_progress.commands = 0
         self._command_thread = threading.get_ident()
         try:
             if outermost:
@@ -307,7 +305,7 @@ class McpServer:
         finally:
             self._mcp_loops -= 1
             self._command_thread = command_thread  # a server which that thread started outlives the loop
-            self._mcp_depth = depth  # of the commands which this loop is inside
+            self._in_progress.commands = commands  # those which this loop is inside
             if outermost:
                 self._mcp_starting = False
             if owns_server:
@@ -316,10 +314,10 @@ class McpServer:
                     self._app.mcp_stop()
 
     def preloop_finished(self) -> None:
-        """Publish the initial snapshot after the owning loop's preloop hooks and intro."""
-        if self._mcp_starting and self._mcp_loops == 1:
+        """Publish a snapshot after a loop's preloop hooks and intro: the initial one, if the loop is the outermost."""
+        if self._mcp_loops == 1:
             self._mcp_starting = False
-            self._mcp_rebuild()
+        self._mcp_rebuild()
 
     def mcp_start(self) -> None:
         """Start this server once any concurrent start or stop has finished."""
@@ -580,7 +578,8 @@ class McpServer:
     def _mcp_rebuild(self) -> None:
         """Publish a new description, unless a command is in progress or preloop() has not returned. Never raises an Exception.
 
-        Does nothing on any thread but the command thread.
+        Does nothing on any thread but the command thread: parsers may only be read where the application uses them. A
+        command on another thread does not hold back the description either.
 
         A build which fails as a whole keeps the description there is, or, when there is none yet, publishes an empty one
         which carries the error. Each failure is reported once, and again only if it comes back after a success.
@@ -590,7 +589,9 @@ class McpServer:
         mcp_start() which the application calls itself, before cmdloop() or without it, comes before that, so Ctrl-C there
         raises KeyboardInterrupt, which leaves the start before it has taken anything.
         """
-        if not self.active or self._mcp_depth != 0 or self._mcp_starting or not self.on_command_thread():
+        if not self.active or self._in_progress.commands != 0 or self._mcp_starting:
+            return
+        if threading.get_ident() != self._command_thread:
             return
         with self._app.sigint_protection:
             warnings: list[str] = []

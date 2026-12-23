@@ -112,6 +112,15 @@ change to the parser's arguments, groups, subcommands, usage, description, or ep
 parser class overrides `format_help()` to add text which changes by itself, clients keep seeing the
 text from the first time.
 
+A command normally builds its parser when it is first used, which includes asking for its help or
+completing its arguments. Discovery does not change that. When the server starts, it builds a parser
+of its own to describe each command which has none yet, by calling the function given to
+[cmd2.with_argparser][] if it was given one. Once the command has built its parser, the description
+comes from that one. So if such a function reads something which another command sets, clients see
+what it was at startup until the command is first used. If the function raises an exception, the
+description says so, and it is not called again until then. For values which change, use a
+`choices_provider`.
+
 Hidden, disabled, and explicitly excluded commands are omitted from command discovery, and so are
 shortcuts to them. The listener binds to IPv4 loopback and has no authentication. Other users and
 processes on the same machine can read the published metadata, including help text, parser defaults,

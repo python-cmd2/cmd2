@@ -274,6 +274,9 @@ class CommandParsers:
         # the methods themselves, since wrapping a method will change its address.
         self._parsers: dict[str, Cmd2ArgumentParser] = {}
 
+        # What to_describe() has built for a method which has no parser of its own yet, or why it could not.
+        self._to_describe: dict[str, Cmd2ArgumentParser | Exception | None] = {}
+
     @staticmethod
     def _fully_qualified_name(command_method: BoundCommandFunc[...]) -> str:
         """Return the fully qualified name of a method or None if a method wasn't passed in."""
@@ -297,40 +300,68 @@ class CommandParsers:
         If the parser does not yet exist, it will be created.
         """
         full_method_name = self._fully_qualified_name(command_method)
-        if not full_method_name:
+        if full_method_name not in self._parsers:
+            parser = self._build(command_method)
+            if parser is None:
+                return None
+            self._parsers[full_method_name] = parser
+            self._to_describe.pop(full_method_name, None)
+
+        return self._parsers[full_method_name]
+
+    def to_describe(self, command_method: BoundCommandFunc[...]) -> Cmd2ArgumentParser | None:
+        """Return a parser to describe a given method by, or None if the method is not argparse-based.
+
+        It is the method's own, if that exists. If not, it is one which the method will not use, since a factory may
+        depend on what other commands do before the method is first used. That one is only built once, even if it fails.
+
+        :raises Exception: whatever the factory raised
+        """
+        full_method_name = self._fully_qualified_name(command_method)
+        if full_method_name in self._parsers:
+            return self._parsers[full_method_name]
+
+        if full_method_name not in self._to_describe:
+            try:
+                self._to_describe[full_method_name] = self._build(command_method)
+            except Exception as ex:  # noqa: BLE001 - a factory may raise anything, and it is raised again below
+                self._to_describe[full_method_name] = ex
+
+        built = self._to_describe[full_method_name]
+        if isinstance(built, Exception):
+            raise built.with_traceback(None)  # or its traceback would get longer each time
+        return built
+
+    def _build(self, command_method: BoundCommandFunc[...]) -> Cmd2ArgumentParser | None:
+        """Build a new parser for a given method, or return None if the method is not argparse-based."""
+        if not self._fully_qualified_name(command_method) or not command_method.__name__.startswith(COMMAND_FUNC_PREFIX):
+            return None
+        command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
+
+        # The argparse decorators pass their own function here, which is not bound, so the spec is read from it
+        # directly: Cmd.get_argparse_command_spec() is given only bound methods.
+        spec: ArgparseCommandSpec | None = getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
+        if spec is None:
             return None
 
-        if full_method_name not in self._parsers:
-            if not command_method.__name__.startswith(COMMAND_FUNC_PREFIX):
-                return None
-            command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
+        owner = self._cmd_app.find_commandset_for_command(command) or self._cmd_app
+        parser = self._cmd_app._build_parser(owner, spec.parser_source)
 
-            # The argparse decorators pass their own function here, which is not bound, so the spec is read from it
-            # directly: Cmd.get_argparse_command_spec() is given only bound methods.
-            spec: ArgparseCommandSpec | None = getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
-            if spec is None:
-                return None
+        # To ensure accurate usage strings, recursively update 'prog' values
+        # within the parser to match the command name.
+        parser.update_prog(command)
 
-            owner = self._cmd_app.find_commandset_for_command(command) or self._cmd_app
-            parser = self._cmd_app._build_parser(owner, spec.parser_source)
-
-            # To ensure accurate usage strings, recursively update 'prog' values
-            # within the parser to match the command name.
-            parser.update_prog(command)
-
-            # If the description has not been set, then use the method docstring if one exists
-            if parser.description is None and command_method.__doc__:
-                parser.description = strip_doc_annotations(command_method.__doc__)
-
-            self._parsers[full_method_name] = parser
-
-        return self._parsers.get(full_method_name)
+        # If the description has not been set, then use the method docstring if one exists
+        if parser.description is None and command_method.__doc__:
+            parser.description = strip_doc_annotations(command_method.__doc__)
+        return parser
 
     def remove(self, command_method: BoundCommandFunc[...]) -> None:
         """Remove a given method's parser if it exists."""
         full_method_name = self._fully_qualified_name(command_method)
         if full_method_name in self._parsers:
             del self._parsers[full_method_name]
+        self._to_describe.pop(full_method_name, None)
 
 
 @dataclass(kw_only=True)
@@ -3739,11 +3770,11 @@ class Cmd:
         previous_pager_failure = self._pager_failure.in_command
         self._pager_failure.in_command = False
 
-        mcp = self._mcp if self._mcp is not None and self._mcp.on_command_thread() else None
-        mcp_depth = mcp._mcp_depth if mcp is not None else 0
+        mcp = self._mcp
+        commands_in_progress = mcp._in_progress.commands if mcp is not None else 0
         try:
             if mcp is not None:
-                mcp._mcp_depth = mcp_depth + 1
+                mcp._in_progress.commands = commands_in_progress + 1
 
             # Convert the line into a Statement
             statement = self._input_line_to_statement(line)
@@ -3857,7 +3888,7 @@ class Cmd:
                 self._pager_failure.in_command = previous_pager_failure
                 if mcp is not None:
                     # Not one less than it is: where Ctrl-C came just before a nested command got here, it is one too many.
-                    mcp._mcp_depth = mcp_depth
+                    mcp._in_progress.commands = commands_in_progress
                     try:
                         mcp._mcp_rebuild()
                     except KeyboardInterrupt:  # sigint_protection holds off no handler but the one which cmdloop() installs
