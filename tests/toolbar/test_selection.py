@@ -6,6 +6,7 @@ rather than merely rendering poorly; ``reserved`` refuses to start rather than s
 the caller the legacy behaviour they asked it not to use.
 """
 
+import importlib.metadata
 import io
 from importlib.metadata import PackageNotFoundError
 
@@ -17,6 +18,7 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from cmd2.toolbar import selection
 from cmd2.toolbar.selection import QUALIFIED_PROMPT_TOOLKIT_VERSIONS, dependency_capability, select_toolbar_mode
 from cmd2.toolbar_mode import ToolbarMode
+from tests.conftest import prompt_toolkit_candidate
 
 
 def qualified_output() -> Vt100_Output:
@@ -31,13 +33,22 @@ def terminal_output(term: str) -> Vt100_Output:
 
 class TestDependencyQualification:
     def test_the_installed_prompt_toolkit_is_the_qualified_one(self) -> None:
-        """A dependency upgrade must fail here rather than quietly rendering differently."""
+        """A dependency upgrade must fail here rather than quietly rendering differently.
+
+        The upgrade-candidate lane installs an unqualified version on purpose, and treats it as
+        qualified for its run. There this checks that the candidate is what was installed.
+        """
         supported, reason = dependency_capability()
         assert supported is True, reason
+        candidate = prompt_toolkit_candidate()
+        if candidate is not None:
+            assert importlib.metadata.version("prompt_toolkit") == candidate
 
     def test_only_exactly_qualified_versions_count(self) -> None:
         """The package requirement stays a range; qualification does not follow it."""
-        assert frozenset({"3.0.53"}) == QUALIFIED_PROMPT_TOOLKIT_VERSIONS
+        candidate = prompt_toolkit_candidate()
+        released = QUALIFIED_PROMPT_TOOLKIT_VERSIONS - {candidate}
+        assert frozenset({"3.0.53"}) == released
 
     def test_an_unqualified_version_is_reported_with_its_number(self) -> None:
         supported, reason = dependency_capability("3.0.99")
