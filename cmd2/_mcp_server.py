@@ -15,8 +15,6 @@ from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-import cmd2
-
 from ._mcp_snapshot import (
     _NOT_BUILT,
     OUT_OF_DATE,
@@ -556,8 +554,9 @@ class McpServer:
         exceptions = importlib.import_module("mcp.server.mcpserver.exceptions")
         types = importlib.import_module("mcp.types")
 
+        package = importlib.import_module(".", __package__)  # not by the name cmd2, which a vendored copy does not have
         with _root_logger_left_alone():  # MCPServer() calls logging.basicConfig()
-            server = sdk.MCPServer(self.mcp_name, instructions=INSTRUCTIONS, version=getattr(cmd2, "__version__", ""))
+            server = sdk.MCPServer(self.mcp_name, instructions=INSTRUCTIONS, version=getattr(package, "__version__", ""))
         read_only = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
         def read_help(command: str = "") -> str:
