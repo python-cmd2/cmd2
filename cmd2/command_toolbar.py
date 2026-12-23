@@ -689,6 +689,9 @@ class CommandToolbar:
         self._display_stack: contextlib.ExitStack | None = None
         # Whether the terminal has yet to say if whatever had it before the display left the cursor partway along a line.
         self._line_may_be_unfinished = False
+        # Set while that is not waited for, so that a pager can wait for the answer without looking again and again
+        self._line_is_known = threading.Event()
+        self._line_is_known.set()
         bindings = KeyBindings()
 
         @bindings.add("<any>")
@@ -741,6 +744,7 @@ class CommandToolbar:
                         row = min(row + 1, self.app.output.get_size().rows)
                 # Last, for a pager which waits for it
                 self._line_may_be_unfinished = False
+                self._line_is_known.set()
             event.app.renderer.report_absolute_cursor_row(row)
 
         self._bindings = bindings
@@ -768,9 +772,12 @@ class CommandToolbar:
         A terminal which does not answer is given as long as prompt-toolkit gives it.
         """
         deadline = time.monotonic() + _CURSOR_REPORT_TIMEOUT
-        while self._line_may_be_unfinished and self._reserved_bridge() is not None and time.monotonic() < deadline:
+        while self._reserved_bridge() is not None:
+            remaining = deadline - time.monotonic()
+            # Woken as soon as the answer comes, and now and then to see that the display is still there to take it
+            if remaining <= 0 or self._line_is_known.wait(min(remaining, 0.1)):
+                return
             self._check_running()
-            time.sleep(0.005)
 
     def _display_started(self, app: Application[str]) -> None:  # noqa: ARG002
         """Report that the display is up and has finished its first frame."""
@@ -940,12 +947,14 @@ class CommandToolbar:
             stack.enter_context(erasing_from_the_second_column(renderer))
             stack.enter_context(moving_down_without_line_breaks(renderer))
         self._line_may_be_unfinished = False
+        self._line_is_known.set()
         if not own_screen:
             reserved = self.cmd.reserved_toolbar
             # The application's own output is not the console's while rows are reserved.
             output = self.app.output if reserved is None or bridge is None else reserved.display.terminal.output
             screen_buffer_info = getattr(output, "get_win32_screen_buffer_info", None)
             if screen_buffer_info is None:
+                self._line_is_known.clear()
                 self._line_may_be_unfinished = True
             elif screen_buffer_info().dwCursorPosition.X:
                 # A Windows console answers at once, and the toolbar is in the first frame there.

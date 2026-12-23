@@ -6278,3 +6278,66 @@ def test_restoring_the_legacy_display_on_a_stopped_display_changes_nothing(toolb
     display._restore_legacy_display()
     assert display._proxy is None
     assert app.main_session.app.layout is layout
+
+
+class TestWaitingToKnowOfAnUnfinishedLine:
+    """A pager waits for the terminal to say where the cursor is, and is woken as soon as it has."""
+
+    @staticmethod
+    def waiting(toolbar) -> None:
+        toolbar._line_may_be_unfinished = True
+        toolbar._line_is_known.clear()
+
+    def test_the_answer_ends_the_wait_at_once(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with mock.patch.object(toolbar, "_reserved_bridge", return_value=object()):
+                self.waiting(toolbar)
+                answer = threading.Timer(0.05, toolbar._line_is_known.set)
+                answer.start()
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                answer.join()
+                assert time.monotonic() - started < command_toolbar._CURSOR_REPORT_TIMEOUT
+
+    def test_a_terminal_which_does_not_answer_is_given_up_on(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with (
+                mock.patch.object(toolbar, "_reserved_bridge", return_value=object()),
+                mock.patch.object(command_toolbar, "_CURSOR_REPORT_TIMEOUT", 0.25),
+                mock.patch.object(toolbar, "_check_running") as check_running,
+            ):
+                self.waiting(toolbar)
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                assert time.monotonic() - started >= 0.25
+                # Looked at now and then, and not every few milliseconds
+                assert 1 <= check_running.call_count <= 4
+            toolbar._line_is_known.set()
+
+    def test_a_display_which_has_stopped_ends_the_wait(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with (
+                mock.patch.object(toolbar, "_reserved_bridge", return_value=object()),
+                mock.patch.object(toolbar, "_check_running", side_effect=EOFError),
+            ):
+                self.waiting(toolbar)
+                with pytest.raises(EOFError):
+                    toolbar._wait_to_know_of_an_unfinished_line()
+            toolbar._line_is_known.set()
+
+    def test_there_is_nothing_to_wait_for_without_reserved_rows(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with mock.patch.object(toolbar, "_reserved_bridge", return_value=None):
+                self.waiting(toolbar)
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                assert time.monotonic() - started < 0.1
+            toolbar._line_is_known.set()
