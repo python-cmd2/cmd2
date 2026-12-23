@@ -1,12 +1,15 @@
 """Cmd2 unit/functional testing"""
 
+import gc
 import io
 import os
+import socket
 import subprocess
 import sys
 from collections.abc import (
     Callable,
     Iterable,
+    Iterator,
 )
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -338,6 +341,15 @@ class RecordingOutput(DummyOutput):
 
 
 @pytest.fixture
+def short_pipe_start_wait(monkeypatch) -> None:
+    """Wait less than the 0.2 seconds cmd2 does to see whether the process output is piped to ends as soon as it starts."""
+    wait = subprocess.Popen.wait
+    monkeypatch.setattr(
+        subprocess.Popen, "wait", lambda proc, timeout=None: wait(proc, None if timeout is None else min(timeout, 0.02))
+    )
+
+
+@pytest.fixture
 def toolbar_app():
     app = cmd2.Cmd(allow_cli_args=False)
     output = Terminal()
@@ -354,4 +366,79 @@ def toolbar_app():
                 bottom_toolbar="STATUS",
                 refresh_interval=0.01,
             )
+            # How long an Escape is held to see whether it begins another key, which is half a second otherwise. All of
+            # a key is written to the pipe at once here.
+            app.main_session.app.ttimeoutlen = 0.01
             yield app, pipe, output
+
+
+class SessionServer:
+    """The process that starts cmd2 on terminals of its own for the tests of job control: see tests/job_control_server.py."""
+
+    def __init__(self) -> None:
+        self._process: subprocess.Popen | None = None
+        self._requests: socket.socket | None = None
+
+    def start(self) -> socket.socket:
+        """Start the process unless it runs already, without waiting for it. Return the socket to ask it for sessions."""
+        if self._requests is None:
+            self._requests, requests = socket.socketpair()
+            tests = Path(__file__).resolve().parent
+            with requests:
+                self._process = subprocess.Popen(
+                    [sys.executable, str(tests / "job_control_server.py"), str(requests.fileno())],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    env=dict(os.environ, PYTHONPATH=str(tests.parent)),
+                    pass_fds=[requests.fileno()],
+                )
+        return self._requests
+
+    def stop(self) -> None:
+        """End the process, if it was started."""
+        if self._requests is not None:
+            self._requests.close()
+        if self._process is not None:
+            self._process.wait(10)
+
+
+SESSION_SERVER = SessionServer()
+
+
+@pytest.fixture(scope="session")
+def session_server() -> Iterator[socket.socket]:
+    """Return the socket that tests/job_control_server.py takes its requests from."""
+    yield SESSION_SERVER.start()
+    SESSION_SERVER.stop()
+
+
+def uses_session_server(item: pytest.Item) -> bool:
+    """Whether the test starts cmd2 on a terminal of its own."""
+    return "session_server" in getattr(item, "fixturenames", ())
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Spread the tests of job control evenly among the others.
+
+    Each starts several processes. Run together, as their place in one file has every worker do,
+    they hold each other up and take several times as long.
+    """
+    spread = [item for item in items if uses_session_server(item)]
+    others = [item for item in items if not uses_session_server(item)]
+    step = len(others) // (len(spread) + 1)
+    for position, item in enumerate(spread, start=1):
+        others.insert(position * step + position - 1, item)
+    items[:] = others
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtestloop(session: pytest.Session) -> None:
+    """Prepare for the tests, once they are collected and before the first one runs."""
+    # Start the process that tests of job control need now, so that it is ready by their turn.
+    # They are skipped on Windows, where it can't run.
+    if sys.platform != "win32" and any(map(uses_session_server, session.items)):
+        SESSION_SERVER.start()
+    # What is loaded by now stays until the end. Leave it out of every later garbage collection, each of which would otherwise
+    # look through all of it again, and hold up the test that happens to be running.
+    gc.collect()
+    gc.freeze()

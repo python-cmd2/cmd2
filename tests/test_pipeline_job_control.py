@@ -2,15 +2,19 @@
 
 import codecs
 import contextlib
+import functools
+import json
 import os
 import re
 import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pyte
@@ -55,33 +59,283 @@ def describe_processes(root: int, master: int) -> str:
     return "\n".join([f"foreground process group: {foreground}", rows[0] if rows else "", *described])
 
 
+# The programs in these tests' pipelines use the standard library alone, and start in half the time without the site module.
+PYTHON = f"{shlex.quote(sys.executable)} -I -S"
+
+
+def process_states(*pids: int) -> list[str] | None:
+    """Each process's state as ps reports it, or None unless every process still exists."""
+    found = []
+    # One at a time: asked about several, the ps of macOS lists every process there is, which takes 100 times as long.
+    for pid in set(pids):
+        listing = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        found += listing.stdout.split()
+    return found if len(found) == len(set(pids)) else None
+
+
+def stopped(*pids: int) -> bool:
+    """Whether every process is stopped, not merely deprived of the terminal.
+
+    The shell takes the terminal back as soon as its child stops, but a grandchild still
+    blocked in a one-byte terminal read is woken by the stop signal and, if a keystroke
+    has arrived by then, consumes it before it stops. Typing has to wait for the whole job.
+    """
+    found = process_states(*pids)
+    return found is not None and all(state.startswith("T") for state in found)
+
+
+def running(*pids: int) -> bool:
+    """Whether no process is stopped, so that Ctrl-Z can stop each one.
+
+    A process that is stopped already, such as a pager that read the terminal from the
+    background, discards the SIGTSTP of Ctrl-Z rather than keeping it until it goes on.
+    """
+    found = process_states(*pids)
+    return found is not None and not any(state.startswith("T") for state in found)
+
+
+class Session:
+    """A cmd2 application in the foreground job of an interactive bash, on a terminal of their own.
+
+    The terminal is a pseudo-terminal, and pyte models its screen and answers for it, such as
+    with the position of the cursor.
+    """
+
+    def __init__(self, server: socket.socket, directory: Path) -> None:
+        self._server = server
+        self._directory = directory
+        self._application_pid = directory / "application.pid"
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.transcript = ""
+        self.screen = pyte.Screen(80, 24)
+        self.screen.write_process_input = self.send
+        self._stream = pyte.Stream(self.screen)
+        # The terminal, and the process that leads its session: the shell, or the application if it has none
+        self.master = -1
+        self._hung_up = False
+        # What to do before the session is killed, such as to release a process of a pipeline, which it would not kill
+        self.at_close: list[Callable[[], object]] = []
+        self.leader = 0
+        self.application = 0
+
+    def start(self, source: str, launcher: str = "direct") -> None:
+        """Start the application, and wait for its prompt, which has to be ``TEST> ``.
+
+        :param source: the source of the application
+        :param launcher: what bash starts it with: "direct" for nothing else, "sh" or "uv" for a wrapper between them,
+                         "exec" for an application that has replaced bash, or "fresh" for a Python process of its own
+                         that bash starts, with nothing forked from tests/job_control_server.py
+        """
+        import fcntl
+        import pty
+        import struct
+        import termios
+
+        shell = shutil.which("bash")
+        if shell is None:
+            pytest.skip("requires an interactive bash shell")
+        uv = shutil.which("uv")
+        if launcher == "uv" and uv is None:
+            pytest.skip("requires uv")
+        if launcher == "fresh":
+            source = f"import job_control_server\njob_control_server.shorten_start_wait()\n{source}"
+        application = self._directory / "application.py"
+        application.write_text(source, encoding="utf-8")
+        job, ended = self._directory / "job.fifo", self._directory / "ended.fifo"
+        os.mkfifo(job)
+        os.mkfifo(ended)
+        request = {
+            "shell": None if launcher == "exec" else shell,
+            # Exercise the same pipeline shell on developer machines and in CI. An inherited zsh can exec the pager directly,
+            # hiding bash's stop/wait behavior.
+            "env": dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", SHELL=shell),
+            "application": str(application),
+            "application_pid": str(self._application_pid),
+            "job": None if launcher == "fresh" else str(job),
+            "ended": str(ended),
+        }
+        request_path = self._directory / "session.json"
+        request_path.write_text(json.dumps(request), encoding="utf-8")
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        socket.send_fds(self._server, [os.fsencode(request_path)], [slave])
+        os.close(slave)
+        self.leader = int(self._server.recv(64))
+        if launcher != "exec":
+            self.wait_until(lambda: "OUTER> " in self.transcript)
+            if launcher == "fresh":
+                tests = Path(__file__).resolve().parent
+                path = shlex.quote(os.pathsep.join(map(str, (tests.parent, tests))))
+                command = (
+                    f"COVERAGE_PROCESS_CONFIG= PYTHONPATH={path} {shlex.quote(sys.executable)} {shlex.quote(str(application))}"
+                )
+            else:
+                # Become the job the application joins, and last as long as it does.
+                script = self._directory / "job.sh"
+                script.write_text(
+                    f"echo $$ > {shlex.quote(str(job))}\nread -r _ < {shlex.quote(str(ended))}\n", encoding="utf-8"
+                )
+                command = f"{shlex.quote(shell)} {shlex.quote(str(script))}"
+            if launcher == "sh":
+                command = f"{shlex.quote(shell)} -c {shlex.quote(command + '; :')}"
+            elif launcher == "uv":
+                command = f"{shlex.quote(uv or '')} run --no-project -- {command}"
+            self.send(command + "\n")
+        self.wait_until(lambda: "TEST>" in self.display)
+        # A foreground-group query is an observation, not the child's identity. It can change during startup and handoffs. Only
+        # a job bash has just started, which is at its prompt, is sure to be the application.
+        self.application = self.foreground if launcher == "fresh" else int(self._application_pid.read_text())
+        self.wait_until(lambda: self.foreground == os.getpgid(self.application))
+
+    @property
+    def display(self) -> str:
+        """The text on the screen."""
+        return "\n".join(self.screen.display)
+
+    @property
+    def foreground(self) -> int:
+        """The process group that owns the terminal."""
+        return os.tcgetpgrp(self.master)
+
+    @property
+    def shell_owns_terminal(self) -> bool:
+        return self.foreground == self.leader
+
+    @property
+    def pipeline_owns_terminal(self) -> bool:
+        """Whether neither the shell nor the application's job owns the terminal."""
+        return self.foreground not in (self.leader, os.getpgid(self.application))
+
+    def send(self, data: str) -> None:
+        """Type at the terminal."""
+        os.write(self.master, data.encode())
+
+    def command(self, line: str) -> None:
+        """Enter a command at the application's prompt.
+
+        It is pasted, which prompt-toolkit reads as one key. A line with the paths of these
+        tests' programs takes it longer to read typed than most of them take to run.
+        """
+        self.send(f"\x1b[200~{line}\x1b[201~\n")
+
+    def wait_until(self, predicate: Callable[[], object], report: Callable[[], str] = str) -> None:
+        """Read what the terminal is sent until the predicate holds."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self._read(0.005)
+            if predicate():
+                return
+        pytest.fail(
+            f"terminal condition timed out:\n{self.transcript}\n{describe_processes(self.leader, self.master)}\n{report()}"
+        )
+
+    def _read(self, timeout: float) -> None:
+        """Take in what the terminal is sent within the timeout."""
+        if self._hung_up or not select.select([self.master], [], [], timeout)[0]:
+            if self._hung_up:
+                time.sleep(timeout)
+            return
+        # Once its last process has closed the terminal, as an application without a shell does by ending, Linux reports an
+        # error and macOS the end of the output.
+        try:
+            data = os.read(self.master, 65536)
+        except OSError:
+            data = b""
+        self._hung_up = not data
+        text = self._decoder.decode(data)
+        self.transcript += text
+        self._stream.feed(text)
+
+    def wait_for(self, text: str, start: int = 0) -> None:
+        """Wait for text in the transcript, from start on."""
+        self.wait_until(lambda: text in self.transcript[start:])
+
+    def pause(self, seconds: float) -> None:
+        """Allow time for something that should not happen."""
+        deadline = time.monotonic() + seconds
+        self.wait_until(lambda: time.monotonic() >= deadline)
+
+    def suspend(self, *pids: int) -> None:
+        """Press Ctrl-Z, and wait for the shell's prompt and for the application and pids to stop.
+
+        The job's other processes can stop first, which is all the shell waits for. Continued
+        before it has stopped as well, the application would stay stopped for good.
+        """
+        start = len(self.transcript)
+        self.send("\x1a")
+        self.wait_until(lambda: self.shell_owns_terminal and "OUTER> " in self.transcript[start:])
+        self.wait_until(lambda: stopped(self.application, *pids))
+
+    def quit(self) -> None:
+        """Leave the application, and wait until it has ended."""
+        self.send("quit\n")
+        self.wait_until(self._application_ended)
+        # Its process ID may be given to another process from here on.
+        self.application = 0
+        self._application_pid.unlink(missing_ok=True)
+
+    def _application_ended(self) -> bool:
+        try:
+            os.kill(self.application, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def close(self) -> None:
+        """Kill what is left of the session, and release the terminal."""
+        for release in self.at_close:
+            release()
+        if not self.application and self._application_pid.exists():
+            # It never got as far as its prompt.
+            self.application = int(self._application_pid.read_text() or 0)
+        if self.application:
+            # The application's whole job, with any wrapper around it, stopped or not
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(os.getpgid(self.application), signal.SIGKILL)
+        if self.leader:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(self.leader, signal.SIGKILL)
+        if self.master >= 0:
+            os.close(self.master)
+
+
+# The values of finish with which the pager counts interrupts rather than ending at the first
+INTERRUPTS = ("interrupts", "every_interrupt", "thread_interrupts")
+
+
+@pytest.fixture
+def session(session_server, tmp_path) -> Iterator[Session]:
+    session = Session(session_server, tmp_path)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
 @pytest.mark.parametrize(
-    ("finish", "stop_job", "shell_child", "launcher", "producer", "relay"),
+    ("finish", "stops", "shell_child", "launcher", "producer", "relay"),
     [
-        pytest.param("interrupts", True, False, "direct", "command", "main", id="direct-signals-and-job-control"),
-        pytest.param("interrupts", True, True, "sh", "command", "main", id="wrapper-signals-and-job-control"),
-        pytest.param("exit_sigint", False, False, "direct", "command", "main", id="interrupt-busy-producer"),
-        pytest.param("exit_sigint", True, True, "uv", "command", "worker", id="uv-stop-and-interrupt-busy-producer"),
-        pytest.param("exit_sigint", False, False, "direct", "shell", "main", id="interrupt-busy-shell-producer"),
-        pytest.param("exit_sigint", True, True, "sh", "shell", "worker", id="wrapper-stop-and-interrupt-busy-shell-producer"),
-        pytest.param("read_input", False, False, "direct", "command", "main", id="nested-prompt"),
-        pytest.param("shell_input", False, True, "direct", "command", "main", id="shell-input"),
-        pytest.param("direct_input", False, False, "sh", "command", "main", id="direct-input-with-toolbar-off"),
-        pytest.param("direct_input", False, False, "exec", "command", "main", id="direct-input-in-orphaned-session"),
-        pytest.param("interrupts", False, False, "exec", "command", "main", id="orphaned-job-control"),
+        pytest.param("every_interrupt", 0, False, "direct", "command", "main", id="direct-signals"),
+        pytest.param("thread_interrupts", 0, False, "direct", "command", "main", id="direct-thread-signals"),
+        pytest.param("interrupts", 2, True, "sh", "command", "main", id="wrapper-signals-and-job-control"),
+        pytest.param("exit_sigint", 2, False, "fresh", "command", "main", id="fresh-stop-and-interrupt-busy-producer"),
+        pytest.param("exit_sigint", 1, True, "uv", "command", "worker", id="uv-stop-and-interrupt-busy-producer"),
+        pytest.param("exit_sigint", 0, False, "direct", "shell", "main", id="interrupt-busy-shell-producer"),
+        pytest.param("exit_sigint", 2, True, "sh", "shell", "worker", id="wrapper-stop-and-interrupt-busy-shell-producer"),
+        pytest.param("read_input", 0, False, "direct", "command", "main", id="nested-prompt"),
+        pytest.param("shell_input", 0, True, "direct", "command", "main", id="shell-input"),
+        pytest.param("direct_input", 0, False, "sh", "command", "main", id="direct-input-with-toolbar-off"),
+        pytest.param("direct_input", 0, False, "exec", "command", "main", id="direct-input-in-orphaned-session"),
+        pytest.param("interrupts", 0, False, "exec", "command", "main", id="orphaned-job-control"),
     ],
 )
 def test_pipeline_stops_with_cmd2_and_returns_terminal(
-    tmp_path, finish, stop_job, shell_child, launcher, producer, relay
+    tmp_path, session, finish, stops, shell_child, launcher, producer, relay
 ) -> None:
     import fcntl
-    import pty
     import struct
     import termios
 
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
     pager = tmp_path / "pager.py"
     pager_pid = tmp_path / "pager.pid"
     interrupts = tmp_path / "interrupts"
@@ -107,8 +361,8 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         "            except termios.error as error:\n"
         "                if error.args[0] != errno.EINTR: raise\n"
         # A signal that lands as the pager goes back to a blocking read, after Python last checked for one, does not interrupt
-        # that read: its handler runs only once the next key arrives. So Ctrl-C sent just after the pager reports a key would go
-        # unanswered. Wait for keys in select() with a wakeup descriptor instead, which every handled signal makes readable.
+        # that read: its handler runs only once the next key arrives. So Ctrl-C sent just after the pager reports a key would
+        # go unanswered. Wait for keys in select() with a wakeup descriptor instead, which every handled signal makes readable.
         "    wakeup, wakeup_write = os.pipe()\n"
         "    os.set_blocking(wakeup_write, False)\n"
         "    signal.set_wakeup_fd(wakeup_write)\n"
@@ -139,11 +393,9 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         "        termios.tcsetattr(terminal, termios.TCSANOW, saved)\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application_pid = tmp_path / "application.pid"
     interrupt_request = tmp_path / "interrupt.request"
     last_result = tmp_path / "last_result"
-    application.write_text(
+    application = (
         "from cmd2 import Cmd, ToolbarMode\n"
         "from cmd2.plugin import CommandFinalizationData\n"
         "import getpass, os, pathlib, signal, threading, time\n"
@@ -154,7 +406,6 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         # own.
         "    _pthread_kill = signal.pthread_kill\n"
         "    signal.pthread_kill = lambda thread_id, signum: _pthread_kill(threading.get_ident(), signum)\n"
-        f"pathlib.Path({str(application_pid)!r}).write_text(str(os.getpid()))\n"
         "class App(Cmd):\n"
         "    def do_busy(self, statement):\n"
         "        os.write(2, b'BUSY_READY\\n')\n"
@@ -180,49 +431,25 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         "app.prompt = 'TEST> '\n"
         "app.debug = True\n"
         "app.main_session.bottom_toolbar = 'STATUS'\n"
-        f"if {finish == 'interrupts'!r}:\n"
+        f"if {finish in INTERRUPTS!r}:\n"
         "    def interrupt_from_worker():\n"
         f"        request = pathlib.Path({str(interrupt_request)!r})\n"
         "        for _ in range(2):\n"
         "            while not request.exists():\n"
-        "                time.sleep(0.01)\n"
+        "                time.sleep(0.005)\n"
         "            request.unlink()\n"
         # A process-directed signal can be delivered to any unblocked thread. Force that case so an indefinite main-thread wait
         # cannot pass by luck.
         "            signal.pthread_kill(threading.get_ident(), signal.SIGINT)\n"
         "    threading.Thread(target=interrupt_from_worker, daemon=True).start()\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    # Establish a controlling terminal in a fresh interpreter, avoiding preexec_fn (unsafe when pytest or its plugins have
-    # started threads).
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    # Exercise the same pipeline shell on developer machines and in CI. An inherited zsh can exec the pager directly, hiding
-    # bash's stop/wait behavior.
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    screen = pyte.Screen(80, 24)
-    screen.write_process_input = lambda data: os.write(master, data.encode())
-    stream = pyte.Stream(screen)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
     # Each resize with the size read back straight after it, to tell a resize that never took effect from one undone later.
     resizes: list[str] = []
 
     def terminal_size() -> tuple[int, int]:
-        rows, columns, _, _ = struct.unpack("HHHH", fcntl.ioctl(master, termios.TIOCGWINSZ, b"\0" * 8))
+        rows, columns, _, _ = struct.unpack("HHHH", fcntl.ioctl(session.master, termios.TIOCGWINSZ, b"\0" * 8))
         return rows, columns
-
-    def send(data):
-        os.write(master, data.encode())
 
     def stop_background_output():
         """Set TOSTOP, so that a write from the background stops the writer.
@@ -232,75 +459,21 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         TOSTOP terminal, before the job runs a line of its own. When the job stops, bash
         restores its own terminal modes, so its commands during the stop run without it.
         """
-        settings = termios.tcgetattr(master)
+        settings = termios.tcgetattr(session.master)
         settings[3] |= termios.TOSTOP
-        termios.tcsetattr(master, termios.TCSANOW, settings)
+        termios.tcsetattr(session.master, termios.TCSANOW, settings)
 
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                stream.feed(data)
-            if predicate():
-                return
-        pytest.fail(
-            f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}\n"
-            f"resizes: {resizes}\nterminal size at timeout: {terminal_size()}"
-        )
-
-    def states(*pids: int) -> list[str] | None:
-        """Each process's state as ps reports it, or None unless every process still exists."""
-        pids = tuple(set(pids))
-        listing = subprocess.run(
-            ["ps", "-o", "stat=", "-p", ",".join(map(str, pids))], capture_output=True, text=True, check=False
-        )
-        found = listing.stdout.split()
-        return found if len(found) == len(pids) else None
-
-    def stopped(*pids: int) -> bool:
-        """Whether every process is stopped, not merely deprived of the terminal.
-
-        The shell takes the terminal back as soon as its child stops, but a grandchild still
-        blocked in a one-byte terminal read is woken by the stop signal and, if a keystroke
-        has arrived by then, consumes it before it stops. Typing has to wait for the whole job.
-        """
-        found = states(*pids)
-        return found is not None and all(state.startswith("T") for state in found)
-
-    def running(*pids: int) -> bool:
-        """Whether no process is stopped, so that Ctrl-Z can stop each one.
-
-        A process that is stopped already, such as a pager that read the terminal from the
-        background, discards the SIGTSTP of Ctrl-Z rather than keeping it until it goes on.
-        """
-        found = states(*pids)
-        return found is not None and not any(state.startswith("T") for state in found)
-
-    job_group = None
+    wait_until = functools.partial(
+        session.wait_until, report=lambda: f"resizes: {resizes}\nterminal size at timeout: {terminal_size()}"
+    )
+    send = session.send
     pipeline_group = None
     try:
-        wait_until(lambda: "OUTER> " in transcript)
-        launch = f"{shlex.quote(sys.executable)} {shlex.quote(str(application))}"
-        if launcher == "sh":
-            launch = f"{shlex.quote(shell)} -c {shlex.quote(launch + '; :')}"
-        elif launcher == "uv":
-            uv = shutil.which("uv")
-            if uv is None:
-                pytest.skip("requires uv")
-            launch = f"{shlex.quote(uv)} run --no-project -- {launch}"
-        elif launcher == "exec":
-            launch = "exec " + launch
-        send(launch + "\n")
-        wait_until(lambda: "TEST>" in "\n".join(screen.display))
-        # A foreground-group query is an observation, not the child's identity. It can change during startup and handoffs.
+        session.start(application, launcher)
+        app_pid = session.application
         # Never use an unverified foreground query as a kill()/killpg() destination.
-        app_pid = int(application_pid.read_text())
         job_group = os.getpgid(app_pid)
         assert job_group > 1
-        wait_until(lambda: os.tcgetpgrp(master) == job_group)
         command = "busy" if finish == "exit_sigint" else "help -v"
         if producer == "shell":
             # A shell command writes into the pipe itself rather than through cmd2's stdout, so cmd2 cannot lend the terminal
@@ -315,7 +488,7 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
                 "time.sleep(30)\n",
                 encoding="utf-8",
             )
-            command = f"shell {shlex.quote(sys.executable)} {shlex.quote(str(busy_script))}"
+            command = f"shell {PYTHON} {shlex.quote(str(busy_script))}"
         if finish == "read_input":
             command = "ask"
         elif finish == "direct_input":
@@ -323,84 +496,90 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         elif finish == "shell_input":
             input_script = tmp_path / "input.py"
             input_script.write_text("import os\nos.write(2, b'INPUT> ')\ninput()\n", encoding="utf-8")
-            command = f"shell {shlex.quote(sys.executable)} {shlex.quote(str(input_script))}"
-        pipe_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(pager))}"
+            command = f"shell {PYTHON} {shlex.quote(str(input_script))}"
+        pipe_command = f"{PYTHON} {shlex.quote(str(pager))}"
         if shell_child:
             # Keep a shell between Popen and the terminal reader, rather than allowing the final command to replace it with
             # exec.
-            pipe_command = f"{shlex.quote(shell)} -c {shlex.quote(pipe_command + '; :')}"
-        send(f"{command} | {pipe_command}\n")
+            pipe_command = f"bash -c {shlex.quote(pipe_command + '; :')}"
+        session.command(f"{command} | {pipe_command}")
         if finish == "direct_input":
             for prompt, response in (("SELECT>", "\r"), ("PLAIN>", "answer\n"), ("SECRET>", "secret\n"), ("RAW>", "direct\n")):
-                wait_until(lambda prompt=prompt: prompt in "\n".join(screen.display))
-                assert os.tcgetpgrp(master) == job_group
+                wait_until(lambda prompt=prompt: prompt in session.display)
+                assert session.foreground == job_group
                 send(response)
         if finish in ("read_input", "shell_input"):
-            wait_until(lambda: any(line.startswith("INPUT>") for line in screen.display))
+            wait_until(lambda: any(line.startswith("INPUT>") for line in session.screen.display))
             send("answer\n")
         # Whole lines only: a traceback naming the marker must not satisfy the wait.
-        wait_until(lambda: "PAGER_READY\r\n" in transcript)
+        wait_until(lambda: "PAGER_READY\r\n" in session.transcript)
         if finish == "exit_sigint":
-            wait_until(lambda: "BUSY_READY\r\n" in transcript)
+            wait_until(lambda: "BUSY_READY\r\n" in session.transcript)
         pager_process = int(pager_pid.read_text())
         pipeline_group = os.getpgid(pager_process)
         assert pipeline_group > 1
         assert pipeline_group != job_group
         # Readiness output can precede the foreground handoff. Send terminal signals and keystrokes only once the pipeline can
         # receive them.
-        wait_until(lambda: os.tcgetpgrp(master) == pipeline_group)
+        wait_until(lambda: session.foreground == pipeline_group)
         if finish == "exit_sigint":
             stop_background_output()
         if launcher == "exec":
             # There is no outer shell to run fg: Ctrl-Z must leave the pager usable. Require a fresh read acknowledgement, not
             # a SIGCONT.
-            start = len(transcript)
+            start = len(session.transcript)
             send("\x1ap")
-            wait_until(lambda: "PAGER_ALIVE\r\n" in transcript[start:])
-            assert os.tcgetpgrp(master) == pipeline_group
-        for rows in (12, 24) if stop_job else ():
+            wait_until(lambda: "PAGER_ALIVE\r\n" in session.transcript[start:])
+            assert session.foreground == pipeline_group
+        for rows in (12, 24)[:stops]:
             # Owning the terminal is not enough. When cmd2 takes it back between lends, a pager blocked reading it is stopped,
             # with the rest of its group, and the pipeline's watcher continues them only some time after the next lend. A
             # Ctrl-Z meanwhile is discarded by the processes stopped already, and that continue undoes it for the rest.
             wait_until(lambda: running(pipeline_group, pager_process))
             send("\x1a")
-            wait_until(lambda: os.tcgetpgrp(master) == process.pid)
+            wait_until(lambda: session.shell_owns_terminal)
             wait_until(lambda: stopped(job_group, app_pid, pager_process))
-            start = len(transcript)
+            start = len(session.transcript)
             # A child left running can steal these keystrokes from the shell.
             send("printf 'SHELL_%s\\n' OWNS_INPUT\n")
-            wait_until(lambda start=start: "SHELL_OWNS_INPUT" in transcript[start:])
-            screen.resize(lines=rows, columns=80)
+            wait_until(lambda start=start: "SHELL_OWNS_INPUT" in session.transcript[start:])
+            session.screen.resize(lines=rows, columns=80)
             # The shell sees the resize while the job is stopped. Under a loaded parallel run the pseudo-terminal occasionally
             # reports its old size again, though every process of the job is stopped and nothing here sets a size. So confirm
             # the size through the shell, and resize again if it saw the old one. Every attempt is reported on failure.
             for _ in range(5):
-                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 80, 0, 0))
+                fcntl.ioctl(session.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 80, 0, 0))
                 resizes.append(f"requested {rows}x80, read back {terminal_size()}")
-                start = len(transcript)
+                start = len(session.transcript)
                 send("stty size\n")
                 # Bash 5.1+ turns bracketed paste off with "\x1b[?2004l\r" before running the command, so the reply may follow
                 # a bare "\r" rather than "\r\n".
-                wait_until(lambda start=start: re.search(r"[\r\n]\d+ \d+\r\n", transcript[start:]) is not None)
-                reply = re.search(r"[\r\n](\d+) (\d+)\r\n", transcript[start:])
+                wait_until(lambda start=start: re.search(r"[\r\n]\d+ \d+\r\n", session.transcript[start:]) is not None)
+                reply = re.search(r"[\r\n](\d+) (\d+)\r\n", session.transcript[start:])
                 assert reply is not None
                 resizes.append(f"the shell saw {reply.group(1)}x{reply.group(2)}")
                 if reply.groups() == (str(rows), "80"):
                     break
             else:
                 pytest.fail(f"the shell never saw a {rows}x80 terminal: {resizes}")
-            start = len(transcript)
+            start = len(session.transcript)
             send("fg\n")
-            wait_until(lambda start=start: "PAGER_RESUMED\r\n" in transcript[start:])
-            assert os.tcgetpgrp(master) == pipeline_group
+            wait_until(lambda start=start: "PAGER_RESUMED\r\n" in session.transcript[start:])
+            assert session.foreground == pipeline_group
             if finish == "exit_sigint":
                 stop_background_output()
         if finish == "exit_sigint":
             send("\x03")
-        elif finish == "interrupts":
+        elif finish in INTERRUPTS:
             # Exercise every signal route on this live pipeline, avoiding a fresh interpreter and terminal setup for each
             # overlapping matrix combination.
-            sources = ("terminal", "terminal", "process", "process", "thread", "thread", "group", "group")
+            sources = ["terminal", "process", "thread", "group"]
+            # A second real interrupt must not be suppressed. Those sent to a worker thread have a combination of their own:
+            # cmd2 takes 0.1 seconds to notice each.
+            if finish == "every_interrupt":
+                sources = ["terminal", "terminal", "process", "process", "group", "group"]
+            elif finish == "thread_interrupts":
+                sources = ["thread", "thread"]
             for expected_count, source in enumerate(sources, start=1):
                 if source == "process":
                     # Signal cmd2 alone, as with `kill -INT <cmd2-pid>`.
@@ -411,108 +590,74 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
                     os.killpg(pipeline_group, signal.SIGINT)
                 else:
                     send("\x03")
-                wait_until(lambda count=expected_count: transcript.count("PAGER_INTERRUPT\r\n") >= count)
-                # Keep the handler alive long enough to observe a duplicate delivery, then also check that a second real
-                # interrupt is not suppressed.
-                deadline = time.monotonic() + 0.1
-                wait_until(lambda deadline=deadline: time.monotonic() >= deadline)
+                wait_until(lambda count=expected_count: session.transcript.count("PAGER_INTERRUPT\r\n") >= count)
+                # Once the pager reads a key, its handler is done with this interrupt, so it counts a duplicate on its own
+                # rather than merging it with the next.
+                start = len(session.transcript)
+                send("p")
+                wait_until(lambda start=start: "PAGER_ALIVE\r\n" in session.transcript[start:])
                 assert interrupts.read_text() == "I" * expected_count
+            if finish == "every_interrupt":
+                # cmd2 can take as long as this to pass an interrupt on.
+                session.pause(0.1)
+                assert interrupts.read_text() == "I" * len(sources)
         if finish != "exit_sigint":
             send("q")
-        wait_until(lambda: os.tcgetpgrp(master) == job_group and "TEST>" in "\n".join(screen.display))
+        wait_until(lambda: session.foreground == job_group and "TEST>" in session.display)
         if producer == "shell":
             # Ctrl-C reached the producer directly, as in a shell pipeline. It did not merely die of a broken pipe once the
             # pager was gone.
             wait_until(last_result.exists)
             assert last_result.read_text() == repr(-signal.SIGINT)
-        start = len(transcript)
+        start = len(session.transcript)
         send("help quit\n")
-        wait_until(lambda: "Exit this application" in transcript[start:])
-        send("quit\n")
+        wait_until(lambda: "Exit this application" in session.transcript[start:])
+        session.quit()
         if launcher != "exec":
-            wait_until(lambda: os.tcgetpgrp(master) == process.pid)
+            wait_until(lambda: session.shell_owns_terminal)
     finally:
         # Kill only this test's job, including stopped descendants, on assertion failure.
         if pager_pid.exists():
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, ValueError):
                 os.kill(int(pager_pid.read_text()), signal.SIGKILL)
-        if job_group is not None and job_group != process.pid:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(job_group, signal.SIGKILL)
         if pipeline_group is not None:
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(pipeline_group, signal.SIGKILL)
-        # Release the PTY before reaping its session leader. On macOS, waiting while the master is still open can leave
-        # terminal teardown blocked.
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
 
 
-def test_pipeline_from_worker_thread_stays_isolated(tmp_path) -> None:
+def test_pipeline_from_worker_thread_stays_isolated(session) -> None:
     """A pipe started off the main thread cannot install job-control handlers.
 
     It must fall back to running the pipeline in its own session, as before, rather
     than failing after Popen and leaving the child unreaped.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "from cmd2 import Cmd\n"
         "import os, threading\n"
-        "app = Cmd()\n"
-        "outcome = []\n"
-        "worker = threading.Thread(target=lambda: outcome.append(app.onecmd_plus_hooks('help quit | cat')))\n"
-        "worker.start()\n"
-        "worker.join()\n"
-        "try:\n"
-        "    reaped = os.waitpid(-1, os.WNOHANG)\n"
-        "except ChildProcessError:\n"
-        "    reaped = None\n"
-        "os.write(1, f'WORKER_DONE {outcome} {reaped}\\n'.encode())\n",
-        encoding="utf-8",
+        "class App(Cmd):\n"
+        "    def do_thread(self, _):\n"
+        "        outcome = []\n"
+        "        worker = threading.Thread(target=lambda: outcome.append(self.onecmd_plus_hooks('help quit | cat')))\n"
+        "        worker.start()\n"
+        "        worker.join()\n"
+        "        try:\n"
+        "            reaped = os.waitpid(-1, os.WNOHANG)\n"
+        "        except ChildProcessError:\n"
+        "            reaped = None\n"
+        "        os.write(1, f'WORKER_DONE {outcome} {reaped}\\n'.encode())\n"
+        "app = App()\n"
+        "app.prompt = 'TEST> '\n"
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                transcript += decoder.decode(os.read(master, 65536))
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{shlex.quote(sys.executable)} {shlex.quote(str(application))}\n".encode())
-        # The whole line: a partial read must not satisfy the wait before the reap result arrives.
-        wait_until(lambda: re.search(r"WORKER_DONE .*\r\n", transcript) is not None)
-        assert "Exit this application" in transcript
-        assert "WORKER_DONE [False] None" in transcript
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    session.send("thread\n")
+    # The whole line: a partial read must not satisfy the wait before the reap result arrives.
+    session.wait_until(lambda: re.search(r"WORKER_DONE .*\r\n", session.transcript) is not None)
+    assert "Exit this application" in session.transcript
+    assert "WORKER_DONE [False] None" in session.transcript
+    session.quit()
 
 
-def suspend_and_resume(tmp_path, mode, command_source, command, waiting, finish) -> None:
+def suspend_and_resume(session, mode, command_source, command, waiting, finish) -> None:
     """Start a command under an interactive bash, stop it with Ctrl-Z, resume it with fg, and let it finish.
 
     The display thread sends the stop signal, which the kernel may hand to the main
@@ -526,95 +671,41 @@ def suspend_and_resume(tmp_path, mode, command_source, command, waiting, finish)
     :param waiting: returns whether the screen it is given shows the command waiting
     :param finish: given ``send``, makes the waiting command finish
     """
-    import fcntl
-    import pty
-    import struct
-    import termios
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "from cmd2 import Cmd, ToolbarMode\n"
         "class App(Cmd):\n"
         f"{command_source}"
-        # A refreshing toolbar, as in the examples: its periodic redraws are what turn a cooked terminal into a stream of echoed
-        # cursor reports.
-        f"app = App(bottom_toolbar_mode=ToolbarMode.{mode.upper()}, refresh_interval=0.5)\n"
+        # A refreshing toolbar, as in the examples: its periodic redraws are what turn a cooked terminal into a stream of
+        # echoed cursor reports.
+        f"app = App(bottom_toolbar_mode=ToolbarMode.{mode.upper()}, refresh_interval=0.02)\n"
         "app.prompt = 'TEST> '\n"
         "app.main_session.bottom_toolbar = 'STATUS'\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    screen = pyte.Screen(80, 24)
-    screen.write_process_input = lambda data: os.write(master, data.encode())
-    stream = pyte.Stream(screen)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def send(data):
-        os.write(master, data.encode())
-
-    def pump(seconds, predicate=lambda: False):
-        nonlocal transcript
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                stream.feed(data)
-            if predicate():
-                return True
-        return predicate()
 
     def command_waiting():
-        return waiting(screen)
+        return waiting(session.screen)
 
-    try:
-        assert pump(10, lambda: "OUTER> " in transcript)
-        send(f"{shlex.quote(sys.executable)} {shlex.quote(str(application))}\n")
-        assert pump(10, lambda: "TEST>" in "\n".join(screen.display)), transcript
-        # Let the prompt finish its cursor-position handshake before typing at it.
-        pump(0.5)
-        send(f"{command}\n")
-        assert pump(10, command_waiting), transcript
-        start = len(transcript)
-        send("\x1a")
-        assert pump(10, lambda: "OUTER> " in transcript[start:]), transcript
-        start = len(transcript)
-        send("fg\n")
-        assert pump(10, command_waiting), transcript[start:]
-        # Give a broken resume time to start looping before judging the transcript.
-        pump(1.5)
-        resumed = transcript[start:]
-        echoed = re.findall(r"\^\[\[\d+;\d+R", resumed)
-        assert not echoed, f"cursor position reports were echoed after fg: {echoed[:5]}\n{resumed}"
-        assert command_waiting(), "\n".join(screen.display)
-        start = len(transcript)
-        finish(send)
-        assert pump(10, lambda: "TEST>" in transcript[start:]), f"the command did not finish after fg:\n{transcript[start:]}"
-        send("quit\n")
-        pump(5, lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    session.send(f"{command}\n")
+    session.wait_until(command_waiting)
+    session.suspend()
+    start = len(session.transcript)
+    session.send("fg\n")
+    session.wait_until(lambda: not session.shell_owns_terminal)
+    # Give a broken resume time to start looping before judging the transcript.
+    session.pause(0.1)
+    resumed = session.transcript[start:]
+    echoed = re.findall(r"\^\[\[\d+;\d+R", resumed)
+    assert not echoed, f"cursor position reports were echoed after fg: {echoed[:5]}\n{resumed}"
+    session.wait_until(command_waiting)
+    start = len(session.transcript)
+    finish(session.send)
+    session.wait_for("TEST>", start)
+    session.quit()
 
 
 @pytest.mark.parametrize("mode", ["reserved", "legacy"])
-def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, mode) -> None:
+def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, session, mode) -> None:
     """Ctrl-Z while a command runs under the toolbar, then fg, must leave the terminal raw.
 
     The command keeps printing, and the display asks the terminal where its cursor is as it
@@ -626,13 +717,13 @@ def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, mode) -> None
         return any(line.startswith("waiting") for line in screen.display)
 
     suspend_and_resume(
-        tmp_path,
+        session,
         mode,
         "    def do_wait(self, statement):\n"
         "        import os, time\n"
         f"        while not os.path.exists({str(release)!r}):\n"
         "            self.poutput('waiting')\n"
-        "            time.sleep(0.2)\n",
+        "            time.sleep(0.02)\n",
         "wait",
         printing,
         lambda send: release.touch(),
@@ -640,10 +731,10 @@ def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, mode) -> None
 
 
 @pytest.mark.parametrize("mode", ["reserved", "legacy"])
-def test_pager_resumes_with_raw_terminal_after_suspend(tmp_path, mode) -> None:
+def test_pager_resumes_with_raw_terminal_after_suspend(session, mode) -> None:
     """Ctrl-Z in the built-in pager, then fg, must bring the pager back, not echoed cursor reports."""
     suspend_and_resume(
-        tmp_path,
+        session,
         mode,
         "    def do_page(self, statement):\n        self.ppaged('\\n'.join(f'line {n:04d}' for n in range(400)))\n",
         "page",
@@ -655,7 +746,7 @@ def test_pager_resumes_with_raw_terminal_after_suspend(tmp_path, mode) -> None:
 
 @pytest.mark.parametrize("mode", ["off", "reserved"])
 @pytest.mark.parametrize("parent_delay", [False, True])
-def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, mode, parent_delay) -> None:
+def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, session, mode, parent_delay) -> None:
     """A pager such as less puts the terminal in raw mode as it starts, before reading its pipe.
 
     It has to own the terminal by then. A background tcsetattr() stops it with SIGTTOU, and
@@ -665,12 +756,8 @@ def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, mode, parent
     However late cmd2 gets to hand the terminal over after starting the pipeline, the pager
     must not start before it has.
     """
-    import pty
     import termios
 
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
     pager = tmp_path / "pager.py"
     outcome = tmp_path / "outcome"
     pager.write_text(
@@ -692,8 +779,7 @@ def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, mode, parent
         "        termios.tcsetattr(terminal, termios.TCSANOW, saved)\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "import pathlib, time\n"
         "from cmd2 import Cmd, ToolbarMode, utils\n"
         # The pipeline's first wait is cmd2's 0.2s startup check. Hold it open until the pager has reported, so the test does
@@ -705,72 +791,35 @@ def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, mode, parent
         f"    outcome = pathlib.Path({str(outcome)!r})\n"
         "    deadline = time.monotonic() + 5\n"
         "    while time.monotonic() < deadline and not (outcome.exists() and outcome.read_text()):\n"
-        "        time.sleep(0.01)\n"
+        "        time.sleep(0.005)\n"
         "    return startup_wait(reader, timeout)\n"
         "utils.ProcReader._wait_for_exit = held_startup_wait\n"
         f"if {parent_delay!r}:\n"
         # Stall between starting the pipeline and handing it the terminal.
         "    start_job_control = utils.ProcReader._manage_terminal\n"
         "    def late_job_control(reader):\n"
-        "        time.sleep(0.5)\n"
+        "        time.sleep(0.1)\n"
         "        return start_job_control(reader)\n"
         "    utils.ProcReader._manage_terminal = late_job_control\n"
         f"app = Cmd(bottom_toolbar_mode=ToolbarMode.{mode.upper()})\n"
         "app.prompt = 'TEST> '\n"
         "app.main_session.bottom_toolbar = 'STATUS'\n"
         "app.cmdloop()\n",
-        encoding="utf-8",
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{shlex.quote(sys.executable)} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        os.write(master, f"help -v | {shlex.quote(sys.executable)} {shlex.quote(str(pager))}\n".encode())
-        wait_until(outcome.exists)
-        wait_until(lambda: outcome.read_text() != "")
-        assert outcome.read_text() == "ok"
-        assert not termios.tcgetattr(master)[3] & termios.ICANON
-        # A cooked terminal would hold the key back until Enter.
-        start = len(transcript)
-        os.write(master, b"q")
-        wait_until(lambda: "TEST>" in transcript[start:])
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    session.command(f"help -v | {PYTHON} {shlex.quote(str(pager))}")
+    session.wait_until(outcome.exists)
+    session.wait_until(lambda: outcome.read_text() != "")
+    assert outcome.read_text() == "ok"
+    assert not termios.tcgetattr(session.master)[3] & termios.ICANON
+    # A cooked terminal would hold the key back until Enter.
+    start = len(session.transcript)
+    session.send("q")
+    session.wait_for("TEST>", start)
+    session.quit()
 
 
 @pytest.mark.parametrize("producer", ["command", "shell"])
-def test_pipeline_children_inherit_an_ordinary_signal_mask(tmp_path, producer) -> None:
+def test_pipeline_children_inherit_an_ordinary_signal_mask(tmp_path, session, producer) -> None:
     """Processes started during a terminal pipeline must not inherit a blocked SIGTTOU.
 
     cmd2 blocks SIGTTOU for itself while it lends the terminal. A signal mask survives fork
@@ -778,11 +827,6 @@ def test_pipeline_children_inherit_an_ordinary_signal_mask(tmp_path, producer) -
     command code -- would keep it for life, and change terminal modes from the background
     where it should be stopped.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
     probe = tmp_path / "probe.py"
     outcome = tmp_path / "outcome"
     probe.write_text(
@@ -791,65 +835,27 @@ def test_pipeline_children_inherit_an_ordinary_signal_mask(tmp_path, producer) -
         f"pathlib.Path({str(outcome)!r}).write_text(repr(blocked))\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "import subprocess, sys\n"
         "from cmd2 import Cmd\n"
         "class App(Cmd):\n"
         "    def do_probe(self, _):\n"
         "        self.poutput('probing')\n"
-        f"        subprocess.run([sys.executable, {str(probe)!r}], check=True)\n"
+        f"        subprocess.run([sys.executable, '-I', '-S', {str(probe)!r}], check=True)\n"
         "app = App()\n"
         "app.prompt = 'TEST> '\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    command = "probe" if producer == "command" else f"shell {shlex.quote(sys.executable)} {shlex.quote(str(probe))}"
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{shlex.quote(sys.executable)} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        start = len(transcript)
-        os.write(master, f"{command} | cat\n".encode())
-        wait_until(lambda: outcome.exists() and outcome.read_text() != "" and "TEST>" in transcript[start:])
-        assert outcome.read_text() == "False"
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    command = "probe" if producer == "command" else f"shell {PYTHON} {shlex.quote(str(probe))}"
+    start = len(session.transcript)
+    session.command(f"{command} | cat")
+    session.wait_until(lambda: outcome.exists() and outcome.read_text() != "" and "TEST>" in session.transcript[start:])
+    assert outcome.read_text() == "False"
+    session.quit()
 
 
 @pytest.mark.parametrize("suspend", [False, True])
-def test_shell_producer_keeps_the_terminal_after_its_consumer_exits(tmp_path, suspend) -> None:
+def test_shell_producer_keeps_the_terminal_after_its_consumer_exits(tmp_path, session, suspend) -> None:
     """A shell producer that outlives its consumer still reads the terminal.
 
     do_shell() lends the terminal to the pipeline's group for as long as the producer runs.
@@ -860,97 +866,50 @@ def test_shell_producer_keeps_the_terminal_after_its_consumer_exits(tmp_path, su
     group. With the consumer's watcher gone, do_shell() has to relay that stop to the
     whole job itself, or it waits forever on a stopped child.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
     consumer = tmp_path / "consumer.py"
-    consumer.write_text("import os, time\ntime.sleep(0.5)\nos.write(2, b'CONSUMER_DONE\\n')\n", encoding="utf-8")
+    consumer.write_text("import os\nos.read(0, 1)\nos.write(2, b'CONSUMER_DONE\\n')\n", encoding="utf-8")
     producer = tmp_path / "producer.py"
     producer.write_text(
-        "import os, signal, time\n"
+        "import contextlib, os, signal, time\n"
         # Interactive bash leaves TTIN ignored in what it execs, which turns a background read into EIO.
         "signal.signal(signal.SIGTTIN, signal.SIG_DFL)\n"
-        "time.sleep(1.5)\n"
+        # Python ignores SIGPIPE, so a write fails once the consumer is gone.
+        "with contextlib.suppress(BrokenPipeError):\n"
+        "    while True:\n"
+        "        os.write(1, b'x')\n"
+        "        time.sleep(0.005)\n"
+        # Time for cmd2 to learn of the consumer's exit, and to take the terminal back if it is going to
+        "time.sleep(0.05)\n"
         "os.write(2, b'PRODUCER> ')\n"
         "os.write(2, b'GOT ' + os.read(0, 7))\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application.write_text(
-        "from cmd2 import Cmd\napp = Cmd()\napp.prompt = 'TEST> '\napp.cmdloop()\n",
-        encoding="utf-8",
-    )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    python = shlex.quote(sys.executable)
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{python} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        os.write(master, f"shell {python} {shlex.quote(str(producer))} | {python} {shlex.quote(str(consumer))}\n".encode())
-        wait_until(lambda: "CONSUMER_DONE\r\n" in transcript)
-        wait_until(lambda: "PRODUCER> " in transcript)
-        if suspend:
-            start = len(transcript)
-            os.write(master, b"\x1a")
-            wait_until(lambda: os.tcgetpgrp(master) == process.pid and "OUTER> " in transcript[start:])
-            os.write(master, b"fg\n")
-            wait_until(lambda: os.tcgetpgrp(master) not in (process.pid, os.getpgid(process.pid)))
-        os.write(master, b"answer\n")
-        wait_until(lambda: "GOT answer" in transcript)
-        # cmd2 owns the terminal again once the producer is done.
-        start = len(transcript)
-        wait_until(lambda: "TEST>" in transcript[start:])
-        os.write(master, b"help quit\n")
-        wait_until(lambda: "Exit this application" in transcript[start:])
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    session.start("from cmd2 import Cmd\napp = Cmd()\napp.prompt = 'TEST> '\napp.cmdloop()\n")
+    session.command(f"shell {PYTHON} {shlex.quote(str(producer))} | {PYTHON} {shlex.quote(str(consumer))}")
+    session.wait_for("CONSUMER_DONE\r\n")
+    session.wait_for("PRODUCER> ")
+    if suspend:
+        session.suspend()
+        session.send("fg\n")
+        session.wait_until(lambda: session.pipeline_owns_terminal)
+    session.send("answer\n")
+    session.wait_for("GOT answer")
+    # cmd2 owns the terminal again once the producer is done.
+    start = len(session.transcript)
+    session.wait_for("TEST>", start)
+    session.send("help quit\n")
+    session.wait_for("Exit this application", start)
+    session.quit()
 
 
 @pytest.mark.parametrize("producer", ["subprocess", "script_shell", "nested_pipe"])
-def test_pager_gets_the_terminal_for_output_written_to_the_descriptor(tmp_path, producer) -> None:
+def test_pager_gets_the_terminal_for_output_written_to_the_descriptor(tmp_path, session, producer) -> None:
     """A producer that writes to the pipe's descriptor itself, bypassing cmd2's writes, cannot trigger a lend per write.
 
     Such as a subprocess given self.stdout, a shell command run by a script, or a pipeline nested
     in a piped command. Once the pipe is full, the pager has to be lent the terminal to read the
     keys that let it go on. Otherwise it stops with SIGTTIN while the producer waits on it forever.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
     big = tmp_path / "big.py"
     big.write_text("import sys\nsys.stdout.write('x' * 1048576)\n", encoding="utf-8")
     pager = tmp_path / "pager.py"
@@ -965,284 +924,159 @@ def test_pager_gets_the_terminal_for_output_written_to_the_descriptor(tmp_path, 
         "os.write(2, b'PAGER_GOT ' + os.read(2, 1) + b'\\n')\n",
         encoding="utf-8",
     )
-    python = shlex.quote(sys.executable)
     script = tmp_path / "script.txt"
     script.write_text(
-        f"!{python} {shlex.quote(str(big))}\n" if producer == "script_shell" else "big | cat\n", encoding="utf-8"
+        f"!{PYTHON} {shlex.quote(str(big))}\n" if producer == "script_shell" else "big | cat\n", encoding="utf-8"
     )
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "import subprocess, sys\n"
         "from cmd2 import Cmd\n"
         "class App(Cmd):\n"
         "    def do_sub(self, _):\n"
-        f"        subprocess.run([sys.executable, {str(big)!r}], stdout=self.stdout, check=False)\n"
+        f"        subprocess.run([sys.executable, '-I', '-S', {str(big)!r}], stdout=self.stdout, check=False)\n"
         "    def do_big(self, _):\n"
         "        self.poutput('y' * 1048576)\n"
         "app = App()\n"
         "app.prompt = 'TEST> '\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
     command = "sub" if producer == "subprocess" else f"run_script {shlex.quote(str(script))}"
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{python} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        os.write(master, f"{command} | {python} {shlex.quote(str(pager))}\n".encode())
-        wait_until(lambda: "PAGER_READY\r\n" in transcript)
-        # The pipe fills once the pager has read its first chunk.
-        time.sleep(0.5)
-        start = len(transcript)
-        # The terminal is still canonical: this pager, unlike less, sets no modes.
-        os.write(master, b"q\n")
-        wait_until(lambda: "PAGER_GOT q" in transcript[start:])
-        wait_until(lambda: "TEST>" in transcript[start:])
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    session.command(f"{command} | {PYTHON} {shlex.quote(str(pager))}")
+    session.wait_for("PAGER_READY\r\n")
+    # The pipe fills once the pager has read its first chunk.
+    session.wait_until(lambda: session.pipeline_owns_terminal)
+    start = len(session.transcript)
+    # The terminal is still canonical: this pager, unlike less, sets no modes.
+    session.send("q\n")
+    session.wait_for("PAGER_GOT q", start)
+    session.wait_for("TEST>", start)
+    session.quit()
 
 
-def test_ctrl_z_between_pipe_writes_stops_the_whole_pipeline(tmp_path) -> None:
+def test_ctrl_z_between_pipe_writes_stops_the_whole_pipeline(tmp_path, session) -> None:
     """Ctrl-Z while cmd2 owns the terminal, between writes to its pipe, reaches only cmd2's group.
 
     A shell would stop the whole job. cmd2 must stop the pipeline along with itself, or a
     consumer that keeps working goes on writing into the shell session, and continue it on fg.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
+    release = tmp_path / "release"
     ticks = tmp_path / "ticks"
     ticker = tmp_path / "ticker.py"
     ticker.write_text(
         "import os, select, sys\n"
         # Tick until cmd2 closes the pipe.
-        "while not select.select([sys.stdin], [], [], 0.05)[0] or sys.stdin.read(1):\n"
+        "while not select.select([sys.stdin], [], [], 0.005)[0] or sys.stdin.read(1):\n"
         f"    with open({str(ticks)!r}, 'a') as out: out.write('t')\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application.write_text(
-        "import time\n"
+    session.start(
+        "import os, time\n"
         "from cmd2 import Cmd\n"
         "class App(Cmd):\n"
         "    def do_slow(self, _):\n"
-        "        time.sleep(3)\n"
+        "        os.write(2, b'SLOW_READY\\n')\n"
+        f"        while not os.path.exists({str(release)!r}): time.sleep(0.005)\n"
         "app = App()\n"
         "app.prompt = 'TEST> '\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
 
     def tick_count() -> int:
         return len(ticks.read_text()) if ticks.exists() else 0
 
-    python = shlex.quote(sys.executable)
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{python} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        os.write(master, f"slow | {python} {shlex.quote(str(ticker))}\n".encode())
-        wait_until(lambda: tick_count() >= 3)
-        start = len(transcript)
-        os.write(master, b"\x1a")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid and "OUTER> " in transcript[start:])
-        # A tick in flight as the job stops may still land.
-        deadline = time.monotonic() + 0.2
-        wait_until(lambda: time.monotonic() >= deadline)
-        stopped_at = tick_count()
-        deadline = time.monotonic() + 0.5
-        wait_until(lambda: time.monotonic() >= deadline)
-        assert tick_count() == stopped_at
-        start = len(transcript)
-        os.write(master, b"fg\n")
-        wait_until(lambda: tick_count() > stopped_at)
-        # Only once: cmd2 must not relay the stop it sent the pipeline as a second suspension.
-        wait_until(lambda: "TEST>" in transcript[start:])
-        assert "Stopped" not in transcript[start:]
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    session.command(f"slow | {PYTHON} {shlex.quote(str(ticker))}")
+    session.wait_for("SLOW_READY\r\n")
+    session.wait_until(lambda: tick_count() >= 3)
+    assert session.foreground == os.getpgid(session.application)
+    session.suspend()
+    # A tick in flight as the job stops may still land.
+    session.pause(0.02)
+    stopped_at = tick_count()
+    session.pause(0.05)
+    assert tick_count() == stopped_at
+    start = len(session.transcript)
+    session.send("fg\n")
+    # Long enough for a second stop. cmd2 must not relay the stop it sent the pipeline as another suspension.
+    session.wait_until(lambda: tick_count() > stopped_at + 5)
+    release.touch()
+    session.wait_for("TEST>", start)
+    assert "Stopped" not in session.transcript[start:]
+    session.quit()
 
 
-def test_pipeline_continued_in_the_background_leaves_the_terminal_to_the_shell(tmp_path) -> None:
+def test_pipeline_continued_in_the_background_leaves_the_terminal_to_the_shell(tmp_path, session) -> None:
     """After Ctrl-Z, bg continues cmd2 in the background, and the shell keeps the terminal.
 
     A write that fills the pipe must not lend it to the consumer, nor take it for cmd2 as the
     lend ends: either would leave the shell unable to read its own terminal.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
-    ready = tmp_path / "ready"
+    flood = tmp_path / "flood"
     drain = tmp_path / "drain"
     received = tmp_path / "received"
     consumer = tmp_path / "consumer.py"
     consumer.write_text(
         "import os, sys, time\n"
-        f"open({str(ready)!r}, 'w').close()\n"
         # Like a pager waiting for a key, read nothing until told to.
-        f"while not os.path.exists({str(drain)!r}): time.sleep(0.05)\n"
+        f"while not os.path.exists({str(drain)!r}): time.sleep(0.005)\n"
         f"open({str(received)!r}, 'w').write(str(len(sys.stdin.buffer.read())))\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application.write_text(
-        "import sys, time\n"
+    # However the test ends, the consumer must not wait for good.
+    session.at_close.append(drain.touch)
+    session.start(
+        "import os, sys, time\n"
         "from cmd2 import Cmd\n"
         "class App(Cmd):\n"
         "    def do_flood(self, _):\n"
-        "        time.sleep(2)\n"
+        "        os.write(2, b'FLOOD_READY\\n')\n"
+        f"        while not os.path.exists({str(flood)!r}): time.sleep(0.005)\n"
         "        sys.stderr.write('FLOOD_START\\n')\n"
         "        sys.stderr.flush()\n"
         "        self.stdout.write('x' * 1000000)\n"
         "        self.stdout.flush()\n"
         "app = App()\n"
         "app.prompt = 'TEST> '\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    def pause(seconds: float) -> None:
-        deadline = time.monotonic() + seconds
-        wait_until(lambda: time.monotonic() >= deadline)
-
-    python = shlex.quote(sys.executable)
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{python} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        os.write(master, f"flood | {python} {shlex.quote(str(consumer))}\n".encode())
-        wait_until(ready.exists)
-        pause(0.5)
-        start = len(transcript)
-        os.write(master, b"\x1a")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid and "OUTER> " in transcript[start:])
-        start = len(transcript)
-        os.write(master, b"bg\n")
-        # The command fills the pipe from the background, and waits for the consumer.
-        wait_until(lambda: "FLOOD_START" in transcript[start:])
-        pause(0.5)
-        assert os.tcgetpgrp(master) == process.pid, describe_processes(process.pid, master)
-        start = len(transcript)
-        os.write(master, b"echo AL''IVE\n")
-        wait_until(lambda: "ALIVE" in transcript[start:])
-        drain.touch()
-        wait_until(received.exists)
-        wait_until(lambda: received.read_text() == "1000000")
-        # Back at its prompt in the background, cmd2 stops to read the terminal until fg.
-        start = len(transcript)
-        os.write(master, b"fg\n")
-        wait_until(lambda: "TEST>" in transcript[start:])
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid and "OUTER> " in transcript[start:])
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    session.command(f"flood | {PYTHON} {shlex.quote(str(consumer))}")
+    session.wait_for("FLOOD_READY\r\n")
+    session.suspend()
+    start = len(session.transcript)
+    session.send("bg\n")
+    session.wait_for("OUTER> ", start)
+    # The command fills the pipe from the background, and waits for the consumer.
+    flood.touch()
+    session.wait_for("FLOOD_START", start)
+    session.pause(0.05)
+    assert session.shell_owns_terminal, describe_processes(session.leader, session.master)
+    start = len(session.transcript)
+    session.send("echo AL''IVE\n")
+    session.wait_for("ALIVE", start)
+    drain.touch()
+    session.wait_until(received.exists)
+    session.wait_until(lambda: received.read_text() == "1000000")
+    # Done with the command, cmd2 stops as it sets the terminal's modes from the background, until fg. Wait for the shell to
+    # know. Its fg continues only a job it finds stopped, so one that stops while fg gives it the terminal stays so.
+    start = len(session.transcript)
+    deadline = time.monotonic() + 10
+    while "Stopped" not in session.transcript[start:] and time.monotonic() < deadline:
+        session.send("jobs\n")
+        session.pause(0.02)
+    assert "Stopped" in session.transcript[start:], describe_processes(session.leader, session.master)
+    session.wait_until(lambda: stopped(session.application))
+    start = len(session.transcript)
+    session.send("fg\n")
+    session.wait_for("TEST>", start)
+    session.quit()
+    session.wait_until(lambda: session.shell_owns_terminal and "OUTER> " in session.transcript[start:])
 
 
-def test_pipeline_when_the_application_ignores_sigchld(tmp_path) -> None:
+def test_pipeline_when_the_application_ignores_sigchld(session) -> None:
     """With SIGCHLD ignored, the system reaps the pipeline and waitpid() fails with ECHILD.
 
     The pipeline's watcher must record an exit rather than die with a traceback.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "import signal\n"
         "from cmd2 import Cmd\n"
         "class App(Cmd):\n"
@@ -1252,73 +1086,29 @@ def test_pipeline_when_the_application_ignores_sigchld(tmp_path) -> None:
         "        self.poutput('IGNORING_DONE')\n"
         "app = App()\n"
         "app.prompt = 'TEST> '\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{shlex.quote(sys.executable)} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        start = len(transcript)
-        os.write(master, b"ignoring help quit | cat\n")
-        wait_until(lambda: "IGNORING_DONE" in transcript[start:] and "TEST>" in transcript[start:])
-        assert "Exit this application" in transcript[start:]
-        # A dying watcher thread reports its traceback on its own time, which nothing here can wait for. Allow another command
-        # and a moment more.
-        os.write(master, b"help quit\n")
-        wait_until(lambda: transcript[start:].count("Exit this application") == 2)
-        deadline = time.monotonic() + 0.5
-        wait_until(lambda: time.monotonic() >= deadline)
-        assert "Exception in thread" not in transcript[start:]
-        assert "Traceback" not in transcript[start:]
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    start = len(session.transcript)
+    session.command("ignoring help quit | cat")
+    session.wait_until(lambda: "IGNORING_DONE" in session.transcript[start:] and "TEST>" in session.transcript[start:])
+    assert "Exit this application" in session.transcript[start:]
+    # A dying watcher thread reports its traceback on its own time, which nothing here can wait for. Allow another command and
+    # a moment more.
+    session.send("help quit\n")
+    session.wait_until(lambda: session.transcript[start:].count("Exit this application") == 2)
+    session.pause(0.05)
+    assert "Exception in thread" not in session.transcript[start:]
+    assert "Traceback" not in session.transcript[start:]
+    session.quit()
 
 
-def test_ctrl_c_ending_the_pager_does_not_interrupt_protected_code(tmp_path) -> None:
+def test_ctrl_c_ending_the_pager_does_not_interrupt_protected_code(session) -> None:
     """Code under sigint_protection must not get a KeyboardInterrupt, even from a pipe write.
 
     A pipe write that finds the consumer ended by Ctrl-C raises KeyboardInterrupt, so a command
     that catches BrokenPipeError is still cancelled. Protected code gets the BrokenPipeError.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "import os\n"
         "from cmd2 import Cmd\n"
         "class App(Cmd):\n"
@@ -1334,60 +1124,23 @@ def test_ctrl_c_ending_the_pager_does_not_interrupt_protected_code(tmp_path) -> 
         "            os.write(2, b'GOT_KEYBOARD_INTERRUPT\\n')\n"
         "app = App()\n"
         "app.prompt = 'TEST> '\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
+        "app.cmdloop()\n"
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        os.write(master, f"{shlex.quote(sys.executable)} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        # sleep reads nothing, so the write blocks with the terminal lent to it.
-        os.write(master, b"protected | sleep 30\n")
-        wait_until(lambda: "WRITING\r\n" in transcript)
-        wait_until(lambda: os.tcgetpgrp(master) not in (process.pid, os.getpgid(process.pid)))
-        start = len(transcript)
-        os.write(master, b"\x03")
-        wait_until(lambda: "GOT_" in transcript[start:])
-        assert "GOT_BROKEN_PIPE" in transcript[start:]
-        wait_until(lambda: "TEST>" in transcript[start:])
-        os.write(master, b"quit\n")
-        wait_until(lambda: os.tcgetpgrp(master) == process.pid)
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    # sleep reads nothing, so the write blocks with the terminal lent to it.
+    session.command("protected | sleep 30")
+    session.wait_for("WRITING\r\n")
+    session.wait_until(lambda: session.pipeline_owns_terminal)
+    start = len(session.transcript)
+    session.send("\x03")
+    session.wait_for("GOT_", start)
+    assert "GOT_BROKEN_PIPE" in session.transcript[start:]
+    session.wait_for("TEST>", start)
+    session.quit()
 
 
 @pytest.mark.parametrize("launcher", ["plain", "exec"])
 @pytest.mark.parametrize("consumer", ["stops", "ignores_ctrl_z"])
-def test_ctrl_z_with_a_shell_producer_in_the_pipeline(tmp_path, launcher, consumer) -> None:
+def test_ctrl_z_with_a_shell_producer_in_the_pipeline(tmp_path, session, launcher, consumer) -> None:
     """Ctrl-Z in `shell <producer> | <consumer>` suspends the whole job, or none of it.
 
     The producer joins the pipeline's job. Run from a shell, whichever process stops first
@@ -1396,176 +1149,104 @@ def test_ctrl_z_with_a_shell_producer_in_the_pipeline(tmp_path, launcher, consum
     producer ignores SIGTSTP just as the consumer does. Otherwise the producer stops for good
     while cmd2 waits for it.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
-    python = shlex.quote(sys.executable)
+    release = tmp_path / "release"
     producer = tmp_path / "producer.py"
     producer.write_text(
-        "import os, time\nos.write(2, b'PRODUCER_READY\\n')\ntime.sleep(1.5)\nprint('PRODUCED')\n",
+        "import os, time\n"
+        "os.write(2, b'PRODUCER_READY\\n')\n"
+        f"while not os.path.exists({str(release)!r}): time.sleep(0.005)\n"
+        "print('PRODUCED')\n",
         encoding="utf-8",
     )
     ignoring = tmp_path / "ignoring.py"
     ignoring.write_text(
-        "import signal, sys\nsignal.signal(signal.SIGTSTP, signal.SIG_IGN)\nsys.stdout.write(sys.stdin.read())\n",
+        "import os, signal, sys\n"
+        "signal.signal(signal.SIGTSTP, signal.SIG_IGN)\n"
+        "os.write(2, b'CONSUMER_READY\\n')\n"
+        "sys.stdout.write(sys.stdin.read())\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application.write_text(
+    session.start(
         "from cmd2 import Cmd\napp = Cmd()\napp.prompt = 'TEST> '\napp.cmdloop()\n",
-        encoding="utf-8",
+        "exec" if launcher == "exec" else "direct",
     )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
-    consumer_command = "cat" if consumer == "stops" else f"{python} {shlex.quote(str(ignoring))}"
-    try:
-        wait_until(lambda: "OUTER> " in transcript)
-        prefix = "exec " if launcher == "exec" else ""
-        os.write(master, f"{prefix}{python} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        start = len(transcript)
-        os.write(master, f"shell {python} {shlex.quote(str(producer))} | {consumer_command}\n".encode())
-        wait_until(lambda: "PRODUCER_READY\r\n" in transcript[start:])
-        # The producer and consumer own the terminal, so Ctrl-Z reaches both.
-        wait_until(lambda: os.tcgetpgrp(master) not in (process.pid, os.getpgid(process.pid)))
-        os.write(master, b"\x1a")
-        if launcher == "plain":
-            wait_until(lambda: os.tcgetpgrp(master) == process.pid and "OUTER> " in transcript[start:])
-            os.write(master, b"fg\n")
-        wait_until(lambda: "PRODUCED\r\n" in transcript[start:])
-        # cmd2 gets its prompt back. The command, sent early, runs once it has.
-        os.write(master, b"help quit\n")
-        wait_until(lambda: "Exit this application" in transcript[start:])
-        if launcher == "exec":
-            assert "Stopped" not in transcript[start:]
-        os.write(master, b"quit\n")
-    finally:
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+    start = len(session.transcript)
+    consumer_command = "cat" if consumer == "stops" else f"{PYTHON} {shlex.quote(str(ignoring))}"
+    session.command(f"shell {PYTHON} {shlex.quote(str(producer))} | {consumer_command}")
+    session.wait_for("PRODUCER_READY\r\n", start)
+    if consumer == "ignores_ctrl_z":
+        session.wait_for("CONSUMER_READY\r\n", start)
+    # The producer and consumer own the terminal, so Ctrl-Z reaches both.
+    session.wait_until(lambda: session.pipeline_owns_terminal)
+    if launcher == "plain":
+        session.suspend()
+        session.send("fg\n")
+    else:
+        session.send("\x1a")
+        session.pause(0.05)
+    release.touch()
+    session.wait_for("PRODUCED\r\n", start)
+    # cmd2 gets its prompt back. The command, sent early, runs once it has.
+    session.send("help quit\n")
+    session.wait_for("Exit this application", start)
+    if launcher == "exec":
+        assert "Stopped" not in session.transcript[start:]
+    session.quit()
 
 
 @pytest.mark.parametrize("launcher", ["plain", "exec"])
-def test_command_reads_the_terminal_after_a_subprocess_wrote_to_a_slow_pipe(tmp_path, launcher) -> None:
+def test_command_reads_the_terminal_after_a_subprocess_wrote_to_a_slow_pipe(tmp_path, session, launcher) -> None:
     """Command code resumes in the foreground once a subprocess writing to the pipe has finished.
 
     Its output can still be on its way to a slow consumer. The consumer never reads the keyboard,
     so it is never lent the terminal: were it lent, the command's next terminal read would stop
     cmd2 with SIGTTIN, or fail with EIO in an orphaned session.
     """
-    import pty
-
-    shell = shutil.which("bash")
-    if shell is None:
-        pytest.skip("requires an interactive bash shell")
-    python = shlex.quote(sys.executable)
     producer = tmp_path / "producer.py"
-    producer.write_text("import sys\nsys.stdout.write('x' * 262144)\n", encoding="utf-8")
+    producer.write_text(
+        "import os, select\n"
+        "poller = select.poll()\n"
+        "poller.register(1, select.POLLOUT)\n"
+        # Fill the pipes, however much they hold, and wait for the consumer for longer than the 0.1 seconds after which cmd2
+        # considers lending it the terminal. Then finish, and leave them full.
+        "while poller.poll(150):\n"
+        "    os.write(1, b'x' * select.PIPE_BUF)\n",
+        encoding="utf-8",
+    )
     slow = tmp_path / "slow.py"
     slow_pid = tmp_path / "slow.pid"
     slow.write_text(
-        "import os, pathlib, sys, time\n"
-        f"pathlib.Path({str(slow_pid)!r}).write_text(str(os.getpid()))\n"
-        "while sys.stdin.buffer.read(16384):\n"
-        "    time.sleep(0.15)\n",
+        f"import os, pathlib, time\npathlib.Path({str(slow_pid)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n",
         encoding="utf-8",
     )
-    application = tmp_path / "application.py"
-    application_pid = tmp_path / "application.pid"
-    application.write_text(
-        "import os, pathlib, subprocess, sys\n"
-        "from cmd2 import Cmd\n"
-        f"pathlib.Path({str(application_pid)!r}).write_text(str(os.getpid()))\n"
-        "class App(Cmd):\n"
-        "    def do_produce(self, _):\n"
-        f"        subprocess.run([sys.executable, {str(producer)!r}], stdout=self.stdout, check=True)\n"
-        "        os.write(2, b'ASKING\\n')\n"
-        "        try:\n"
-        "            os.write(2, f'ANSWER={input()}\\n'.encode())\n"
-        "        except (OSError, EOFError) as error:\n"
-        "            os.write(2, f'READ_FAILED {error!r}\\n'.encode())\n"
-        "app = App()\n"
-        "app.prompt = 'TEST> '\n"
-        "app.cmdloop()\n",
-        encoding="utf-8",
-    )
-    master, slave = pty.openpty()
-    bootstrap = (
-        "import os, fcntl, termios; os.setsid(); "
-        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-        "os.execv(os.environ['TEST_SHELL'], ['bash', '--noprofile', '--norc', '-i'])"
-    )
-    env = dict(os.environ, TERM="xterm-256color", PS1="OUTER> ", TEST_SHELL=shell, SHELL=shell)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    process = subprocess.Popen([sys.executable, "-c", bootstrap], stdin=slave, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    transcript = ""
-
-    def wait_until(predicate):
-        nonlocal transcript
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.05)[0]:
-                data = decoder.decode(os.read(master, 65536))
-                transcript += data
-                if "\x1b[6n" in data:
-                    # Answer prompt-toolkit's cursor-position request as a terminal would.
-                    os.write(master, b"\x1b[1;1R")
-            if predicate():
-                return
-        pytest.fail(f"terminal condition timed out:\n{transcript}\n{describe_processes(process.pid, master)}")
-
     try:
-        wait_until(lambda: "OUTER> " in transcript)
-        prefix = "exec " if launcher == "exec" else ""
-        os.write(master, f"{prefix}{python} {shlex.quote(str(application))}\n".encode())
-        wait_until(lambda: "TEST>" in transcript)
-        start = len(transcript)
-        os.write(master, f"produce | {python} {shlex.quote(str(slow))}\n".encode())
-        # The subprocess finishes long before the consumer has read its output.
-        wait_until(lambda: "ASKING\r\n" in transcript[start:])
-        os.write(master, b"answer\n")
-        wait_until(
-            lambda: (
-                "ANSWER=answer" in transcript[start:] or "READ_FAILED" in transcript[start:] or "Stopped" in transcript[start:]
-            )
+        session.start(
+            "import os, subprocess, sys\n"
+            "from cmd2 import Cmd\n"
+            "class App(Cmd):\n"
+            "    def do_produce(self, _):\n"
+            f"        subprocess.run([sys.executable, '-I', '-S', {str(producer)!r}], stdout=self.stdout, check=True)\n"
+            "        os.write(2, b'ASKING\\n')\n"
+            "        try:\n"
+            "            os.write(2, f'ANSWER={input()}\\n'.encode())\n"
+            "        except (OSError, EOFError) as error:\n"
+            "            os.write(2, f'READ_FAILED {error!r}\\n'.encode())\n"
+            "app = App()\n"
+            "app.prompt = 'TEST> '\n"
+            "app.cmdloop()\n",
+            "exec" if launcher == "exec" else "direct",
         )
-        assert "ANSWER=answer" in transcript[start:]
+        start = len(session.transcript)
+        session.command(f"produce | {PYTHON} {shlex.quote(str(slow))}")
+        # The subprocess finishes long before the consumer reads its output.
+        session.wait_for("ASKING\r\n", start)
+        session.send("answer\n")
+        session.wait_until(
+            lambda: any(text in session.transcript[start:] for text in ("ANSWER=answer", "READ_FAILED", "Stopped"))
+        )
+        assert "ANSWER=answer" in session.transcript[start:]
     finally:
-        # Killing the session leader leaves cmd2 and the slow consumer running past the end of the test. Coverage would then
-        # write their data files after pytest-cov has combined them.
-        for pid_file in (application_pid, slow_pid):
-            if pid_file.exists():
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
-        os.close(master)
-        process.kill()
-        process.wait(timeout=5)
+        # The consumer would run on past the end of the test.
+        if slow_pid.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(slow_pid.read_text()), signal.SIGKILL)

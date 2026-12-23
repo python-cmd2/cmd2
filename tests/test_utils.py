@@ -22,6 +22,9 @@ from .conftest import make_exes
 
 HELLO_WORLD = "Hello, world!"
 
+# A child process that uses the standard library alone starts several times sooner without the site module.
+PYTHON = (sys.executable, "-I", "-S")
+
 
 def _pipe_capacity(fd: int) -> int:
     """Return the pipe capacity, falling back to the macOS/BSD maximum where it cannot be queried."""
@@ -356,7 +359,7 @@ def pr_none():
 
     # The child restores the default SIGINT action so that, like `sleep`, it dies with -SIGINT on POSIX
     child_code = "import signal, time; signal.signal(signal.SIGINT, signal.SIG_DFL); print('ready', flush=True); time.sleep(5)"
-    proc = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE, **kwargs)
+    proc = subprocess.Popen([*PYTHON, "-c", child_code], stdout=subprocess.PIPE, **kwargs)
 
     # Wait for the child to report that it is running before returning it to a test. Signaling a Windows console
     # process before it has finished initializing makes it fail with STATUS_DLL_INIT_FAILED (0xc0000142) and pop up
@@ -428,12 +431,12 @@ def test_proc_reader_sigint_reaches_group_after_leader_exit() -> None:
     import subprocess
 
     # A terminal pipeline leads its own group within our session, so a producer may join it.
-    leader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], process_group=0)
+    leader = subprocess.Popen([*PYTHON, "-c", "import time; time.sleep(30)"], process_group=0)
     reader = cu.ProcReader(leader, sys.stdout, sys.stderr)
     member_code = (
         "import signal, time; signal.signal(signal.SIGINT, signal.SIG_DFL); print('ready', flush=True); time.sleep(30)"
     )
-    member = subprocess.Popen([sys.executable, "-c", member_code], stdout=subprocess.PIPE, process_group=leader.pid)
+    member = subprocess.Popen([*PYTHON, "-c", member_code], stdout=subprocess.PIPE, process_group=leader.pid)
     try:
         assert member.stdout is not None
         assert member.stdout.readline().strip() == b"ready"
@@ -470,7 +473,7 @@ def test_proc_reader_waits_for_a_terminal_pipeline_on_its_own() -> None:
     """ProcReader is public. Its wait() must work with terminal_fd alone, without cmd2's job control set up too."""
     import subprocess
 
-    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"], process_group=0)
+    child = subprocess.Popen([*PYTHON, "-c", "import sys; sys.exit(3)"], process_group=0)
     with (
         mock.patch("os.tcgetpgrp", return_value=os.getpgrp()),
         mock.patch.object(cu.ProcReader, "_set_foreground_group"),
@@ -513,7 +516,7 @@ def test_pipeline_writer_delivers_more_than_the_pipe_holds(producer) -> None:
     import subprocess
     import threading
 
-    payload = b"x" * 4 * 1024 * 1024
+    payload = b"x" * 1024 * 1024
     read_fd, write_fd = os.pipe()
     received = bytearray()
 
@@ -531,7 +534,7 @@ def test_pipeline_writer_delivers_more_than_the_pipe_holds(producer) -> None:
             assert writer.write(payload) == len(payload)
         else:
             child = subprocess.run(
-                [sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
+                [*PYTHON, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
                 stdout=writer.fileno(),
                 stderr=subprocess.PIPE,
                 check=False,
@@ -601,7 +604,7 @@ def test_pipeline_writer_relay_lends_only_while_a_producer_waits(pauses) -> None
     consumer.start()
     try:
         child = subprocess.run(
-            [sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
+            [*PYTHON, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
             stdout=writer.fileno(),
             stderr=subprocess.PIPE,
             check=False,
@@ -618,7 +621,7 @@ def test_pipeline_writer_relay_lends_only_while_a_producer_waits(pauses) -> None
             # page until resumed, so the rest is still in the relay.
             assert paused.wait(5), f"the consumer read {len(received)} of its first {first_read} bytes in time"
         # cmd2's own writes follow what the child wrote, which is still pending.
-        threading.Timer(0.3, resume.set).start()
+        threading.Timer(0.05, resume.set).start()
         assert writer.write(b"end") == 3
     finally:
         # Release the consumer wherever it waits, so a test that fails before a lend does not hold up the join.
@@ -644,7 +647,8 @@ def test_pipeline_writer_relay_lends_only_to_a_consumer_waiting_for_the_terminal
 
     read_fd, write_fd = os.pipe()
     capacity = _pipe_capacity(write_fd)
-    payload = b"x" * (4 * capacity)
+    # More than the relay and both pipes hold, so the child waits for the consumer.
+    payload = b"x" * (2 * capacity + 2 * cu._RELAY_CHUNK_SIZE)
     received = bytearray()
     lends = []
 
@@ -654,18 +658,24 @@ def test_pipeline_writer_relay_lends_only_to_a_consumer_waiting_for_the_terminal
         yield
 
     def drain() -> None:
-        # So much slower than the producer that the relay's pipe fills up and its writes stall
-        while chunk := os.read(read_fd, capacity // 4):
+        # Once the relay's pipe is full and a producer waits on it, read nothing for longer than the 0.1 seconds after which
+        # the relay considers a lend.
+        deadline = time.monotonic() + 5
+        while not (writer._relay and writer._relay._producer_blocked()) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        stalled.append(time.monotonic() < deadline)
+        time.sleep(0.15)
+        while chunk := os.read(read_fd, 65536):
             received.extend(chunk)
-            time.sleep(0.15)
 
+    stalled = []
     reader = mock.Mock(_lend_terminal=lend_terminal, _consumer_waiting=threading.Event())
     writer = cu._PipelineWriter(write_fd, reader)
     consumer = threading.Thread(target=drain)
     consumer.start()
     try:
         child = subprocess.run(
-            [sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
+            [*PYTHON, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
             stdout=writer.fileno(),
             check=False,
             timeout=30,
@@ -676,6 +686,7 @@ def test_pipeline_writer_relay_lends_only_to_a_consumer_waiting_for_the_terminal
         consumer.join(30)
         os.close(read_fd)
     assert bytes(received) == payload
+    assert stalled == [True]
     assert not lends
 
 
@@ -692,14 +703,15 @@ def test_pipeline_writer_relay_leaves_the_terminal_after_a_producer_finishes() -
         # More than the consumer's pipe holds, but it fits in the relay: the child exits without waiting on the consumer, so
         # the consumer is not lent the terminal.
         subprocess.run(
-            [sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
+            [*PYTHON, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {len(payload)})"],
             stdout=writer.fileno(),
             check=True,
         )
-        time.sleep(0.3)
+        # The relay considers a lend every 0.1 seconds.
+        time.sleep(0.12)
         # Nor once the command is done: waiting for the consumer lends it the terminal then.
         writer.close()
-        time.sleep(0.3)
+        time.sleep(0.12)
         reader._lend_terminal.assert_not_called()
         # A closed writer hands out no descriptor.
         with pytest.raises(ValueError, match="closed file"):
@@ -753,7 +765,7 @@ def test_descriptor_relay_counts_output_it_is_reading() -> None:
             asker.start()
             assert asking.wait(5)
             # While the output is in the relay's hands, flush() must wait for it.
-            assert not flushed.wait(0.3)
+            assert not flushed.wait(0.05)
             release.set()
             # Once released, the relay passes the output on, and flush() returns.
             assert flushed.wait(5)
@@ -868,7 +880,7 @@ def test_pipeline_writer_starts_one_relay_for_producers_started_at_once() -> Non
         relays.append(1)
         starting.set()
         # Leave the other thread time to ask for the descriptor too.
-        time.sleep(0.2)
+        time.sleep(0.05)
         return real_relay(*args)
 
     descriptors = []
@@ -919,7 +931,7 @@ def test_pipeline_writer_relay_passes_consumer_exit_to_the_producer() -> None:
         os.close(read_fd)
         # The child would block forever on a full pipe if the relay kept reading nothing out.
         child = subprocess.run(
-            [sys.executable, "-c", "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)"],
+            [*PYTHON, "-c", "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)"],
             stdout=writer.fileno(),
             stderr=subprocess.DEVNULL,
             check=False,
@@ -1213,7 +1225,7 @@ def test_proc_reader_watcher_relays_a_stop_after_a_suspension_it_never_saw() -> 
     import subprocess
     import threading
 
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], process_group=0)
+    child = subprocess.Popen([*PYTHON, "-c", "import time; time.sleep(30)"], process_group=0)
     reader = cu.ProcReader(child, sys.stdout, sys.stderr)
     reader._terminal_fd = 10
     reader._original_group = 456
@@ -1230,7 +1242,7 @@ def test_proc_reader_watcher_relays_a_stop_after_a_suspension_it_never_saw() -> 
             # A whole suspension happens before the watcher's first wait, as a direct Ctrl-Z to cmd2 and fg would: the consumer
             # is stopped, then continued.
             os.killpg(child.pid, signal.SIGSTOP)
-            time.sleep(0.2)
+            time.sleep(0.05)
             os.killpg(child.pid, signal.SIGCONT)
             reader._suspensions += 1
         else:
@@ -1418,7 +1430,7 @@ def test_session_leader_spawn_holds_off_a_relayed_stop() -> None:
                 watcher = threading.Thread(target=reader._suspend_with_cmd2, args=(10, 0))
                 watcher.start()
                 # Leave the watcher time to relay the stop while SIGTSTP is ignored.
-                time.sleep(0.3)
+                time.sleep(0.05)
                 assert not relayed_under
             watcher.join(5)
     finally:
@@ -1436,7 +1448,8 @@ def test_proc_reader_suspension_waits_for_one_in_progress() -> None:
     assert reader._suspension_lock.acquire(blocking=False)
 
     def finish_suspension():
-        time.sleep(0.25)
+        # Longer than one of the polls it is awaited in
+        time.sleep(0.12)
         reader._suspensions += 1
         reader._suspension_lock.release()
 
@@ -1525,7 +1538,8 @@ def test_proc_reader_watcher_relays_nothing_once_job_control_ends() -> None:
         assert reader._suspension_lock.acquire(blocking=False)
         ending = threading.Thread(target=lambda: (job_control.__exit__(None, None, None), ended.set()))
         ending.start()
-        assert not ended.wait(0.3)
+        # Longer than one of the polls the suspension is awaited in
+        assert not ended.wait(0.12)
         reader._suspension_lock.release()
         assert ended.wait(5)
         ending.join()

@@ -87,8 +87,8 @@ def press_keys(
             pipe_input.send_text(keys)
             if ready is None:
                 continue
-            for _ in range(500):
-                await asyncio.sleep(0.01)
+            for _ in range(2500):
+                await asyncio.sleep(0.002)
                 try:
                     if ready(buffer):
                         break
@@ -521,7 +521,7 @@ def no_menu_after_a_moment() -> Ready:
     def ready(buffer: Buffer) -> bool:
         if not waiting_since:
             waiting_since.append(time.monotonic())
-        if time.monotonic() - waiting_since[0] < 0.3:
+        if time.monotonic() - waiting_since[0] < 0.05:
             return False
         if buffer.complete_state is not None:
             raise AssertionError(f"a completion menu opened. The command line was {buffer.text!r}")

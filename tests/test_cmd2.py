@@ -27,6 +27,7 @@ from prompt_toolkit.application import create_app_session, get_app
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import DummyCompleter
 from prompt_toolkit.input import DummyInput, create_pipe_input
+from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.shortcuts import CompleteStyle, PromptSession
 from rich.style import Style
@@ -1716,17 +1717,24 @@ def test_edit_blank(base_app, monkeypatch) -> None:
     assert base_app.last_result == 0
 
 
+@pytest.fixture(scope="module")
+def recording_editor_program(tmp_path_factory):
+    """Return a program that records its argument. The tests share it, since macOS checks a new program as it first runs."""
+    editor = tmp_path_factory.mktemp("editor") / "fake editor"
+    editor.write_text('#!/bin/sh\nprintf \'%s\' "$1" > "$RECEIVED"\n')
+    editor.chmod(0o755)
+    return editor
+
+
 @pytest.fixture
-def recording_editor(base_app, tmp_path, monkeypatch):
+def recording_editor(base_app, recording_editor_program, tmp_path, monkeypatch):
     """Make the editor a real program that records the file name it is given, and run from an empty directory."""
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     monkeypatch.chdir(work_dir)
     received = tmp_path / "received.txt"
-    editor = tmp_path / "fake editor"
-    editor.write_text(f"#!/bin/sh\nprintf '%s' \"$1\" > '{received}'\n")
-    editor.chmod(0o755)
-    base_app.editor = str(editor)
+    monkeypatch.setenv("RECEIVED", str(received))
+    base_app.editor = str(recording_editor_program)
     return received, work_dir
 
 
@@ -6200,3 +6208,26 @@ def test_bracketed_paste_multiline_command(multiline_app) -> None:
         assert line1 == "orate line 1\nline 2;"
         line2 = multiline_app._read_command_line("prompt> ")
         assert line2 == "help"
+
+
+@pytest.mark.parametrize(("platform", "read_as"), [("win32", ["\U0001f680"]), ("linux", ["\ud83d", "\ude80"])])
+def test_main_prompt_joins_surrogates_on_windows(base_app, monkeypatch, platform, read_as) -> None:
+    """A Windows console sends an emoji as two halves, which the main prompt's input reads as one character."""
+
+    class ConsoleInput(DummyInput):
+        def read_keys(self) -> list[KeyPress]:
+            return [KeyPress("\ud83d", "\ud83d"), KeyPress("\ude80", "\ude80")]
+
+    for stream in (base_app.stdin, base_app.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+    monkeypatch.setattr("cmd2.cmd2.create_input", lambda stdin: ConsoleInput())
+    with create_app_session(input=ConsoleInput(), output=DummyOutput()):
+        monkeypatch.setattr(sys, "platform", platform)
+        session = base_app._create_main_session(
+            auto_suggest=False,
+            complete_in_thread=False,
+            completekey="tab",
+            enable_rprompt=False,
+            refresh_interval=0.0,
+        )
+    assert [press.key for press in session.input.read_keys()] == read_as

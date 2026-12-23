@@ -55,6 +55,12 @@ and keeps refreshing beneath the paged output, and `cmd2` never gives up control
 Output which already fits in the space above the toolbar is printed directly, so there is no pager
 to dismiss.
 
+The embedded pager takes over the whole screen while it is open, and the terminal shows what it
+showed before once the pager is closed. So none of the paged output is left on the screen or in the
+terminal's scrollback to read or copy afterwards. The default external pager on POSIX systems,
+`less -RXF`, leaves the last page it showed. Applications whose users rely on that can set
+`self.use_builtin_pager = False`, as [External pagers](#external-pagers) describes.
+
 | Keys                               | Action                                            |
 | ---------------------------------- | ------------------------------------------------- |
 | `Space`, `PageDown`, `f`, `Ctrl-F` | Forward one page                                  |
@@ -71,9 +77,37 @@ to dismiss.
 Any other key is ignored. None of them edits or selects the output, and none is kept for the next
 prompt.
 
+Every match of a search is marked, and the one which was last gone to is marked apart from the
+others, since the embedded pager shows no cursor. Its style is `Cmd2Style.PAGER_SEARCH_CURRENT`,
+which a [theme](./theme.md#customizing-the-embedded-pager) can change. A match is in one line, so
+only the first line of text pasted into a search is searched for.
+
+The keys which scroll count rows of the screen, and a wrapped line takes more than one. `Down` moves
+the text up by one row, whether that row is a line of its own or one row of a wrapped line, and a
+page moves it by a screen less one row. A line taller than the screen is shown by itself while any
+row of it is at the top, so scrolling past its end brings the next line to the top all at once.
+Scrolling stops with the last row of the output at the bottom of the screen, which is also what `G`
+shows.
+
 Passing `chop=True` truncates lines longer than the screen width instead of wrapping them, and the
 hidden columns remain reachable with the left and right arrow keys. Unlike the default external
 pager on Windows (`more`), the embedded pager supports chopping on every platform.
+
+A truncated line has a `>` in the last column for as long as more of it is to the right, as in
+`less`:
+
+```
+Name        Department        Start date     Locat>
+Alice       Engineering       2021-03-15     Build>
+Bob         Sales
+```
+
+A line which just fits has no mark. Spaces at the end of a line count as more of it, so a line
+padded with them can have the mark with nothing to read to the right. The character under the mark
+is shown once the output is scrolled. A search scrolls far enough to show its match beside the mark
+and not under it, and a click on the mark does nothing. The style of the mark is
+`Cmd2Style.PAGER_LINE_CONTINUES`, which a [theme](./theme.md#customizing-the-embedded-pager) can
+change.
 
 Rich styles in the paged output are preserved: colors are rendered while scrolling and searching,
 and the visible text of a hyperlink is shown without its escape sequence metadata.
@@ -81,7 +115,46 @@ and the visible text of a hyperlink is shown without its escape sequence metadat
 The embedded pager keeps the last column of each row free, as a place for its cursor at the end of a
 line. So `ppaged()` renders for one column less than the pager's window has, and a table or rule
 which Rich makes as wide as the terminal is a column or two narrower there than `poutput()` prints
-it. That holds for short output which is printed without paging too.
+it. That holds for short output which is printed without paging too. Only a line too long for the
+row uses that column, for its text or for the `>`.
+
+#### Known limits
+
+These come from the pager itself, or from `prompt-toolkit`, which it is built on:
+
+- **A search looks for plain text only.** It has no regular expressions, and upper and lower case
+  are different.
+- **`Escape` takes about half a second to close the pager.** `prompt-toolkit` waits to see whether
+  it begins a longer sequence, such as the one an arrow key sends. `q` and `Ctrl-C` close the pager
+  at once.
+- **The first jump to the far end of a very long line can be slow.** Everything before the place
+  jumped to has to be read once. With a screen full of lines of 500,000 characters each, that takes
+  about a tenth of a second for most text, and up to 0.7 seconds in the worst case measured.
+  Scrolling from there is fast.
+- **Emoji made of several characters can be misplaced.** Examples are a red heart (❤️), a flag, and
+  an emoji with a skin tone or for a family. Terminals differ in how many columns they draw one on,
+  and `prompt-toolkit` adds up the columns of its characters. Where the two disagree, the rest of
+  the row is shifted, and scrolling can leave stray characters in it. Such an emoji can also be cut
+  in two at the right edge. An emoji which is a single character, such as 😀, is not affected.
+
+These are faults of particular terminals, which the pager cannot avoid:
+
+- **iTerm2** can leave a gap one character wide near the right edge after scrolling past characters
+  two columns wide, such as Chinese characters and emoji. It is mostly seen in wrapped output, since
+  the `>` on a truncated line takes the last column.
+- **tmux** puts an accent or another combining mark which is in the last column on the character
+  before it. So accented letters and Thai text can be wrong at the right edge, other than on a
+  truncated line with a `>` there.
+- **The classic Windows console** (`conhost.exe`) gives a combining mark a column of its own. So
+  accented letters written with combining marks and Thai text are misaligned at the right edge, and
+  scrolling leaves stray characters. It also loses an emoji which is pasted into a search, as it
+  does at any prompt. Typing one works. Windows Terminal has neither problem.
+- **A legacy Windows console**, which is one that
+  [cannot process escape sequences](./prompt.md#refreshing-the-toolbar), closes the pager at the
+  first `Escape` of a quick double `Escape`. The second one reaches the next prompt, where it can
+  spoil the first key typed within about a second.
+
+Applications whose users are affected can use an [external pager](#external-pagers) instead.
 
 ### External pagers
 
@@ -110,9 +183,10 @@ the `!` shortcut like so:
 
 !!! warning
 
-    Once you are in an external terminal pager, that program temporarily has control of your terminal,
-    **NOT** `cmd2`. Typically you can use either the arrow keys or `<PageUp>`/`<PageDown>` keys to
-    scroll around or type `q` to quit the pager and return control to your `cmd2` application.
+    Once you are in an external terminal pager, that program temporarily has control of your
+    terminal, **NOT** `cmd2`. Typically you can use either the arrow keys or `<PageUp>`/`<PageDown>`
+    keys to scroll around or type `q` to quit the pager and return control to your `cmd2`
+    application.
 
 ## Exit codes
 

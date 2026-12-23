@@ -217,6 +217,7 @@ from .pt_utils import (
     Cmd2History,
     Cmd2Lexer,
     _CompletionKeyEvent,
+    join_surrogate_pairs,
     pt_filter_style,
     pt_resolve_color_depth,
 )
@@ -924,13 +925,16 @@ class Cmd:
                     kwargs["input"] = create_input(stdin=self.stdin)
                 if self.stdout != sys.stdout:
                     kwargs["output"] = create_output(stdout=self.stdout)
-                return PromptSession(**kwargs)
-
+                session: PromptSession[str] = PromptSession(**kwargs)
             except _TERMINAL_INIT_ERRORS:
                 # Fallback to dummy input/output if PromptSession initialization fails.
                 # This can happen in some CI environments (like GitHub Actions on Windows)
                 # where isatty() is True but there is no real console.
                 pass
+            else:
+                if sys.platform.startswith("win"):
+                    join_surrogate_pairs(session.input)
+                return session
 
         # Fallback to dummy drivers for non-interactive environments.
         kwargs.update(
@@ -2088,7 +2092,8 @@ class Cmd:
         command instead; external pagers temporarily hide the toolbar. Where no toolbar is
         running, such as outside the command loop, the external pager is used regardless. That
         includes the rest of a command whose toolbar stopped after an error: if that happens while
-        the built-in pager is open, the output is paged again with the external pager.
+        the built-in pager is open, the output is paged again with the external pager, as it was
+        rendered for the built-in one.
 
         The built-in pager keeps the last column of each row free, so output is rendered for one
         column less than its window has. A ``width`` in ``rich_print_kwargs`` narrower than that
@@ -2100,6 +2105,7 @@ class Cmd:
 
         :param chop: True -> causes lines longer than the screen width to be chopped (truncated) rather than wrapped
                               - truncated text is still accessible by scrolling with the right & left arrow keys
+                              - the built-in pager shows a ``>`` at the right edge of a line which has more to the right
                               - chopping is ideal for displaying wide tabular data as is done in utilities like pgcli
                      False -> causes lines longer than the screen width to wrap to the next line
                               - wrapping is ideal when you want to keep users from having to use horizontal scrolling
@@ -2164,36 +2170,30 @@ class Cmd:
                 )
             output = capture.get()
 
-            if builtin_pager is not None:
-                if not builtin_pager.page(output, chop=chop):
-                    # The toolbar stopped after an error while its pager was open, and the pager with it. The command
-                    # carries on without a toolbar, so page the output again the way that is done where none is running.
-                    self.ppaged(
-                        *objects,
-                        sep=sep,
-                        end=end,
-                        style=style,
-                        chop=chop,
-                        soft_wrap=soft_wrap,
-                        justify=justify,
-                        emoji=emoji,
-                        markup=markup,
-                        highlight=highlight,
-                        rich_print_kwargs=rich_print_kwargs,
-                    )
+            if builtin_pager is not None and builtin_pager.page(output, chop=chop):
                 return
+            # Either no toolbar is running, or it stopped after an error while its pager was open, and the pager
+            # with it. That command carries on without a toolbar, so its output is paged the way that is done where
+            # none is running. It is not rendered again for that: what it was rendered from may not give it twice.
 
             if console.legacy_windows:
                 # A legacy Windows console prints ANSI style sequences as text when an external pager writes them.
                 output = su.strip_style(output)
-            if sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"} and not output.isascii():
-                # Windows more can silently drop Unicode text while returning exit code 0.
+
+            def write_output() -> None:
+                """Write the output as it was rendered, where nothing is there to page it."""
                 try:
                     self.stdout.write(output)
                 except UnicodeEncodeError:
                     encoding = getattr(self.stdout, "encoding", None) or "ascii"
                     self.stdout.write(output.encode(encoding, errors="backslashreplace").decode(encoding))
                 self.stdout.flush()
+
+            windows_more = sys.platform.startswith("win") and pager.casefold() in {"more", "more.com"}
+            if (windows_more and not output.isascii()) or pager in self._unrunnable_pagers:
+                # Windows more can silently drop Unicode text while returning exit code 0. A pager which could not
+                # be run is only got this far with by the built-in pager giving way, and is not tried again.
+                write_output()
                 return
 
             # As for a pipe: the pager gets UTF-8, and on Windows the console is UTF-8 while it runs.
@@ -2234,8 +2234,13 @@ class Cmd:
                 return
 
             # The shell has said why there is no pager. Remember that, so it is not asked every time.
-            # Nothing has been shown, so this once the objects are rendered a second time below.
             self._unrunnable_pagers.add(pager)
+            if builtin_pager is not None:
+                # The built-in pager gave way to a pager which has shown nothing. What it was showing is not
+                # rendered again for that either.
+                write_output()
+                return
+            # Nothing has been shown, so this once the objects are rendered a second time below.
 
         # Nothing is paging the output, so print it.
         self.poutput(

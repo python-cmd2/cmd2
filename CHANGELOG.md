@@ -97,6 +97,13 @@
     - `Cmd.select()` now returns `None` when the selected entry's value is `None` in a terminal
       menu. Previously, the menu was displayed again each time that entry was selected. The numbered
       menu shown when there is no terminal already returned it.
+    - `@with_annotated` commands now receive a fresh empty list each time an `append`, `extend`, or
+      `append_const` option without a default is omitted. Previously, a command which modified that
+      list changed what later calls received.
+    - On Windows, an emoji or another character outside the Basic Multilingual Plane can now be
+      typed at a prompt, and in Windows Terminal it can also be pasted. `prompt-toolkit` reads it as
+      two halves, so a command which printed it failed with `surrogates not allowed` or printed `??`
+      instead. Pasting such a character in the classic console (`conhost.exe`) still loses it.
 
 - Breaking Changes
     - Replaced `enable_bottom_toolbar` with `bottom_toolbar_mode` in `Cmd.__init__()`. The default,
@@ -119,8 +126,12 @@
     - Added an embedded pager which `Cmd.ppaged()` uses while the bottom toolbar is running, so the
       toolbar stays visible and refreshing instead of the terminal being handed to an external
       pager. It supports vertical and horizontal scrolling, incremental search, and chopped lines on
-      every platform, including Windows where the default external pager (`more`) always wraps.
-      Output which already fits on the screen is printed directly rather than paged. Set
+      every platform, including Windows where the default external pager (`more`) always wraps. A
+      chopped line which goes on to the right is marked with `>`, as in `less`, in the style
+      `Cmd2Style.PAGER_LINE_CONTINUES`. Output which already fits on the screen is printed directly
+      rather than paged. The embedded pager takes over the whole screen, so unlike the default
+      `less -RXF`, it leaves none of the output in the terminal's scrollback once it is closed. The
+      search match it last went to has a style of its own, `Cmd2Style.PAGER_SEARCH_CURRENT`. Set
       `self.use_builtin_pager = False` to keep using the external `pager`/`pager_chop` commands.
     - On Windows, cmd2 now asks the console to process escape sequences, and no longer treats one
       which does as a legacy console. The Windows console host (`conhost.exe`) processes them only

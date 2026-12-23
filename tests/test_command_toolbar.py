@@ -1,10 +1,12 @@
 """Command toolbar lifecycle and terminal integration tests."""
 
 import contextlib
+import gc
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from types import SimpleNamespace
@@ -18,7 +20,9 @@ from prompt_toolkit.input.typeahead import get_typeahead
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.output.vt100 import Vt100_Output
+from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.shortcuts import PromptSession
+from prompt_toolkit.styles import Style
 from rich.table import Table
 
 import cmd2.cmd2
@@ -27,6 +31,7 @@ from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
 
 from .conftest import RecordingOutput, Terminal
+from .test_cmd2 import RendersOnce
 from .test_pager import send_keys
 from .toolbar.support import ContendedLock
 
@@ -107,8 +112,8 @@ def test_command_toolbar_redirection_survives_suspension(toolbar_app, tmp_path) 
     assert app.stdout is output
 
 
-def test_command_toolbar_pipe_output(toolbar_app, running_pipe_process) -> None:
-    # The child needs only sys; -S skips site initialization while retaining real pipe I/O.
+@pytest.mark.usefixtures("short_pipe_start_wait")
+def test_command_toolbar_pipe_output(toolbar_app) -> None:
     app, _, output = toolbar_app
     with app._command_toolbar_context():
         app.onecmd_plus_hooks(f'help | "{sys.executable}" -S -c "import sys; print(sys.stdin.read().upper())"')
@@ -146,8 +151,9 @@ def test_pipeline_process_group_selection(toolbar_app, tmp_path, monkeypatch, ru
         assert options.keys().isdisjoint({"process_group", "start_new_session", "creationflags"} - {isolation})
 
 
+@pytest.mark.usefixtures("short_pipe_start_wait")
 @pytest.mark.parametrize("builtin_pager", [False, True])
-def test_command_toolbar_pipe_process_inherits_terminal(toolbar_app, tmp_path, builtin_pager, running_pipe_process) -> None:
+def test_command_toolbar_pipe_process_inherits_terminal(toolbar_app, tmp_path, builtin_pager) -> None:
     app, _, _ = toolbar_app
     app.use_builtin_pager = builtin_pager
     destination = tmp_path / "terminal.txt"
@@ -468,6 +474,60 @@ def test_command_toolbar_tells_the_proxy_how_many_rows_it_takes(toolbar_app) -> 
         assert app._command_toolbar._proxy._toolbar_rows() == 2
 
 
+@pytest.mark.usefixtures("short_cursor_report_wait")
+@pytest.mark.parametrize(
+    ("toolbar_text", "drawn_rows", "room"),
+    [
+        pytest.param("one\ntwo", 2, 22, id="drawn by the main prompt"),
+        pytest.param("one", None, 23, id="never drawn"),
+    ],
+)
+def test_builtin_pager_leaves_room_for_a_toolbar_which_is_not_drawn_yet(toolbar_text, drawn_rows, room) -> None:
+    """Output is paged if the toolbar would push its first rows off the screen once it is drawn.
+
+    prompt-toolkit leaves the toolbar out until the terminal has reported where its cursor is, and a
+    command can page its output before that. The toolbar measures no rows then. It is about to take
+    the rows it took when it was last drawn, or a row at least if it never was, and what is written
+    above it scrolls up by as many.
+    """
+    app = Cmd(allow_cli_args=False)
+    output = Terminal()
+    app.stdout = output
+
+    with create_pipe_input() as pipe:
+        app.main_session = PromptSession(
+            input=pipe,
+            output=CprOutput(output),
+            bottom_toolbar=toolbar_text,
+            refresh_interval=0.01,
+        )
+        ui = app.main_session.app
+        if drawn_rows is not None:
+            # What the main prompt leaves behind after drawing the toolbar.
+            window = app.main_session.layout.container.children[-1].content
+            window.render_info = SimpleNamespace(window_height=drawn_rows)
+        paged = []
+
+        def close(_) -> None:
+            if ui.full_screen:
+                paged.append(True)
+                send_keys(app, pipe, "q")
+
+        ui.after_render += close
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            assert not ui.renderer.height_is_known
+            assert toolbar.toolbar.preferred_height(80, 24).preferred == 0
+            # The terminal has 24 rows.
+            assert toolbar.page("fits\n" * room, chop=False) is True
+            assert not paged
+            assert toolbar.page("line\n" * (room + 1), chop=False) is True
+            assert paged
+
+    # What fits is written to the terminal, once it has had long enough to say where its cursor is.
+    assert output.getvalue().count("fits") == room
+
+
 class LegacyConsoleOutput(CursorOutput):
     """Report a size the way prompt-toolkit's Windows outputs do, one column short of the console's.
 
@@ -586,7 +646,15 @@ class CprOutput(RecordingOutput):
         return True
 
 
-def test_command_toolbar_flushes_writes_waiting_on_cursor_reports(monkeypatch) -> None:
+@pytest.fixture
+def short_cursor_report_wait(monkeypatch) -> None:
+    """Wait less than the second prompt-toolkit does for a terminal which never reports where its cursor is."""
+    wait = Renderer.wait_for_cpr_responses
+    monkeypatch.setattr(Renderer, "wait_for_cpr_responses", lambda renderer: wait(renderer, timeout=0.05))
+
+
+@pytest.mark.usefixtures("short_cursor_report_wait")
+def test_command_toolbar_flushes_writes_waiting_on_cursor_reports() -> None:
     app = Cmd(allow_cli_args=False)
     output = Terminal()
     app.stdout = output
@@ -598,15 +666,6 @@ def test_command_toolbar_flushes_writes_waiting_on_cursor_reports(monkeypatch) -
             bottom_toolbar="STATUS",
             refresh_interval=0.01,
         )
-        # Keep a real unanswered request, but expire its shutdown wait promptly.
-        # This test checks that queued output survives expiry, not the timeout duration.
-        renderer = app.main_session.app.renderer
-        wait_for_cpr = renderer.wait_for_cpr_responses
-
-        async def expire_cpr() -> None:
-            await wait_for_cpr(timeout=0.01)
-
-        monkeypatch.setattr(renderer, "wait_for_cpr_responses", expire_cpr)
         # Terminal writes wait for a pending cursor position report, so stopping the
         # display must not cancel them out from under the text.
         with app._command_toolbar_context():
@@ -615,6 +674,7 @@ def test_command_toolbar_flushes_writes_waiting_on_cursor_reports(monkeypatch) -
     assert "last words\n" in output.getvalue()
 
 
+@pytest.mark.usefixtures("short_cursor_report_wait")
 def test_command_toolbar_remembers_the_rows_its_toolbar_took_before_it_is_drawn_again() -> None:
     """A command's first output can arrive before the toolbar has been drawn for that command.
 
@@ -862,37 +922,7 @@ def test_command_toolbar_ui_call_propagates_failures(toolbar_app, monkeypatch) -
             toolbar._call_in_ui(lambda: fail(TimeoutError("slow ui call")))
 
         # A callback that outlives the poll interval keeps waiting instead of giving up.
-        entered = threading.Event()
-        release = threading.Event()
-
-        class PendingFuture(Future):
-            polled = False
-
-            def result(self, timeout=None):
-                if not self.polled:
-                    self.polled = True
-                    assert timeout is not None
-                    assert entered.wait(5)
-                    raise FutureTimeoutError
-                return super().result(timeout=5)
-
-        def finish():
-            entered.set()
-            assert release.wait(5)
-            return "finished"
-
-        check_running = toolbar._check_running
-
-        def checked():
-            check_running()
-            release.set()
-
-        monkeypatch.setattr(command_toolbar, "Future", PendingFuture)
-        monkeypatch.setattr(toolbar, "_check_running", checked)
-        try:
-            assert toolbar._call_in_ui(finish) == "finished"
-        finally:
-            release.set()
+        assert toolbar._call_in_ui(lambda: time.sleep(0.11) or "finished") == "finished"
 
 
 def test_command_toolbar_ui_call_returns_a_result_that_lands_during_the_poll(toolbar_app, monkeypatch) -> None:
@@ -1548,6 +1578,53 @@ def test_builtin_pager_output_survives_a_toolbar_which_fails_while_paging(toolba
     assert app.main_session.app.layout is prompt_layout
 
 
+@pytest.mark.parametrize(
+    ("runnable", "status"),
+    [(True, 0), (False, 0), (True, 127)],
+    ids=["an external pager", "no external pager", "an external pager which turns out not to run"],
+)
+def test_builtin_pager_output_is_not_rendered_again_when_the_toolbar_fails_while_paging(
+    toolbar_app, monkeypatch, capsys, runnable, status
+) -> None:
+    """What the built-in pager was showing goes on as it was rendered, since rendering it again can give something else.
+
+    It goes to the external pager, or to the terminal if that pager is known not to run, or is found not to.
+    """
+    app, _, terminal = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    # What a POSIX shell says of a pager it cannot find. On Windows that is told by looking for the program.
+    monkeypatch.setattr(app, "_pager_failed_to_start", lambda _command, returncode: returncode == 127)
+    if not runnable:
+        app._unrunnable_pagers.add(app.pager)
+
+    def toolbar_text():
+        if app.main_session.app.full_screen:
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    rows = [f"row {i:03d}" for i in range(100)]
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        external.return_value.returncode = status
+        app.ppaged(RendersOnce(*rows))
+        assert not app._command_toolbar.is_active
+
+    if runnable:
+        external.assert_called_once()
+        (paged,) = external.return_value.communicate.call_args.args
+        assert paged.decode().splitlines() == rows
+    else:
+        external.assert_not_called()
+    if status or not runnable:
+        assert app.pager in app._unrunnable_pagers
+        written = terminal.getvalue()
+        assert written[written.index("row 000") :].splitlines()[: len(rows)] == rows
+    err = capsys.readouterr().err
+    assert err.count("Bottom toolbar stopped after an error") == 1
+
+
 def test_builtin_pager_output_survives_a_toolbar_which_failed_before_paging(toolbar_app, monkeypatch, capsys) -> None:
     """A toolbar which stops while the output is being made ready is not there to page it.
 
@@ -1586,6 +1663,56 @@ def test_builtin_pager_output_survives_a_toolbar_which_failed_before_paging(tool
     (paged,) = external.return_value.communicate.call_args.args
     assert b"row 000" in paged
     assert b"row 099" in paged
+    err = capsys.readouterr().err
+    assert err.count("Bottom toolbar stopped after an error") == 1
+    assert "broken toolbar" in err
+    assert "Traceback" not in err
+
+
+def test_builtin_pager_output_survives_a_toolbar_which_fails_as_it_is_measured(toolbar_app, monkeypatch, capsys) -> None:
+    """page() measures the toolbar to know how many rows are left for the text, which can call the toolbar's callback.
+
+    A callback which raises then ends the display, as one which raises for a frame does. The command is not
+    ended by it, and what it has to show goes on some other way.
+    """
+    app, _, _ = toolbar_app
+    app.use_builtin_pager = True
+    monkeypatch.setattr(app, "stdin", Terminal())
+    monkeypatch.setenv("TERM", "xterm")
+    rows = [f"row {i:03d}" for i in range(100)]
+    with mock.patch("subprocess.Popen") as external, app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        call_in_ui = toolbar._call_in_ui
+        measure = toolbar.toolbar.preferred_height
+        measuring = False
+
+        def call_measuring(func):
+            def measured():
+                nonlocal measuring
+                measuring = True
+                try:
+                    return func()
+                finally:
+                    measuring = False
+
+            return call_in_ui(measured)
+
+        def preferred_height(*args):
+            # Only for page(), and not for the frames the display goes on drawing in the meantime.
+            if measuring:
+                raise ValueError("broken toolbar")
+            return measure(*args)
+
+        monkeypatch.setattr(toolbar, "_call_in_ui", call_measuring)
+        monkeypatch.setattr(toolbar.toolbar, "preferred_height", preferred_height)
+        external.return_value.returncode = 0
+        app.ppaged(RendersOnce(*rows))
+        assert not toolbar.is_active
+        app.poutput("the command carries on")
+
+    external.assert_called_once()
+    (paged,) = external.return_value.communicate.call_args.args
+    assert paged.decode().splitlines() == rows
     err = capsys.readouterr().err
     assert err.count("Bottom toolbar stopped after an error") == 1
     assert "broken toolbar" in err
@@ -1640,6 +1767,102 @@ def test_command_toolbar_ui_call_after_display_failed(toolbar_app, capsys) -> No
     assert "broken toolbar" in capsys.readouterr().err
 
 
+def test_builtin_pager_gives_way_when_the_toolbar_stops_between_being_found_and_being_asked(toolbar_app, capsys) -> None:
+    """A display which an error stops closes its loop, which a thread can have found open a moment before."""
+    app, _, _ = toolbar_app
+    broken = threading.Event()
+
+    def toolbar_text():
+        if broken.is_set():
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        loop = toolbar.app.loop
+        broken.set()
+        toolbar._thread.join(timeout=5)
+        assert loop.is_closed()
+        with mock.patch.object(toolbar.app, "loop", loop):
+            with pytest.raises(ValueError, match="broken toolbar") as raised:
+                toolbar._call_in_ui(lambda: None)
+            assert raised.value is toolbar._error
+            assert toolbar.page("line\n" * 100, chop=False) is False
+        # One which stopped for no error of its own has none to tell of.
+        toolbar._error = None
+        with mock.patch.object(toolbar.app, "loop", loop), pytest.raises(RuntimeError, match="Toolbar is not running"):
+            toolbar._call_in_ui(lambda: None)
+
+    assert capsys.readouterr().err.count("Bottom toolbar stopped after an error") == 1
+
+
+def test_builtin_pager_which_was_closed_has_paged_when_the_toolbar_stops_after_it(toolbar_app, capsys) -> None:
+    """Output which its reader has closed the pager on is not to be shown again some other way.
+
+    page() asks the display to put the toolbar's layout back, whether or not closing the pager did. A
+    display which stops before it answers has put nothing back, and has nothing more to say about the output.
+    """
+    app, pipe, _ = toolbar_app
+    broken = threading.Event()
+
+    def toolbar_text():
+        if broken.is_set():
+            raise ValueError("broken toolbar")
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = toolbar_text
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        ui = toolbar.app
+        layout = ui.layout
+        call_in_ui = toolbar._call_in_ui
+        calls = []
+
+        def call(func):
+            calls.append(func.__name__)
+            if func.__name__ == "enter":
+                result = call_in_ui(func)
+                send_keys(app, pipe, "q")
+                return result
+            if func.__name__ == "leave":
+                # The pager has been closed, and the toolbar stops before it is asked to put its layout back.
+                broken.set()
+                toolbar._thread.join(timeout=5)
+                assert not toolbar._thread.is_alive()
+            return call_in_ui(func)
+
+        with mock.patch.object(toolbar, "_call_in_ui", side_effect=call):
+            assert toolbar.page("line\n" * 100, chop=False) is True
+        assert calls[-2:] == ["enter", "leave"]
+        assert ui.layout is layout
+        assert not ui.full_screen
+
+    assert capsys.readouterr().err.count("Bottom toolbar stopped after an error") == 1
+
+
+def test_builtin_pager_does_not_take_what_interrupts_a_running_toolbar_for_its_stopping(toolbar_app) -> None:
+    """Only a display which has stopped is excused from putting the toolbar's layout back."""
+    app, pipe, _ = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        call_in_ui = toolbar._call_in_ui
+
+        def call(func):
+            if func.__name__ == "enter":
+                result = call_in_ui(func)
+                send_keys(app, pipe, "q")
+                return result
+            if func.__name__ == "leave":
+                # Ctrl-C, while the command waits for the display to answer.
+                raise KeyboardInterrupt
+            return call_in_ui(func)
+
+        with mock.patch.object(toolbar, "_call_in_ui", side_effect=call), pytest.raises(KeyboardInterrupt):
+            toolbar.page("line\n" * 100, chop=False)
+        assert toolbar.is_active
+
+
 @pytest.mark.parametrize(("supported", "enabled"), [(True, True), (True, False), (False, True)])
 def test_builtin_pager_ctrl_z(toolbar_app, supported, enabled) -> None:
     """Ctrl-Z suspends the application from its pager as it does while a command prints."""
@@ -1677,6 +1900,94 @@ def test_builtin_pager_says_whether_the_text_was_shown(toolbar_app) -> None:
     with app._command_toolbar_context():
         assert app._command_toolbar.page("short", chop=False) is True
         assert app._command_toolbar.page("line\n" * 100, chop=False) is True
+
+
+def test_builtin_pager_text_is_let_go_of_when_it_closes(request, toolbar_app) -> None:
+    """A pager's text takes as much memory as the output, and is not kept after the pager closes.
+
+    prompt-toolkit keeps the key bindings it merged for each of the last windows to have had the
+    focus. Those of a pager's window lead to the pager, its text, and the styles of each line.
+    """
+    app, pipe, _ = toolbar_app
+    made = []
+
+    class Tracked(command_toolbar.Pager):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            made.extend(weakref.ref(part) for part in (self, self.text.buffer, self._control.styled))
+
+    def close(ui) -> None:
+        if ui.full_screen:
+            send_keys(app, pipe, "q")
+
+    app.main_session.app.after_render += close
+    # What was there before is not gone through for what can be let go of, which takes long after many other tests.
+    request.addfinalizer(gc.unfreeze)
+    gc.freeze()
+    with mock.patch("cmd2.command_toolbar.Pager", Tracked):
+        for number in range(3):
+            with app._command_toolbar_context():
+                assert app._command_toolbar.page(f"output {number}\n" * 100, chop=False) is True
+    # The binding for the last key pressed is kept until the application runs again, which is for the next command.
+    with app._command_toolbar_context():
+        pass
+    del Tracked
+    gc.collect()
+
+    assert len(made) == 9
+    assert [ref() for ref in made] == [None] * 9
+
+
+LINK = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+
+
+@pytest.mark.parametrize(
+    ("text", "written"),
+    [
+        ("\x1b[31mred\x1b[0m \x1b[mplain", "\x1b[31mred\x1b[0m \x1b[mplain"),
+        (f"a {LINK} b", f"a {LINK} b"),
+        ("a\x1b[2J\x1b[5;5Hb", "ab"),
+        ("a\x9b2J\x9b31mb\x1b[0m", "a\x1b[31mb\x1b[0m"),
+        ("a\x1bcb\x1b7", "ab"),
+        # What follows a sequence which is not ended is not taken for a part of it, but for one character.
+        ("a\x1b[5;\x00b", "ab"),
+        ("a\x1b[?25lb\x1b[?25h", "ab"),
+        (f"a\x1b[{LINK}", f"a{LINK}"),
+        ("a\x1b]0;title\x1b\\b\x1b]52;c;aGk=", "ab52;c;aGk="),
+        ("a\x1b]8;;x\x9b2J\x1b\\b", "ab"),
+        ("nul \x00, so \x0e, del \x7f, dcs \x90, tab\tnext", "nul ^@, so ^N, del ^?, dcs <90>, tab\tnext"),
+        ("a\xa0b", "a\xa0b"),
+    ],
+    ids=[
+        "styles",
+        "link",
+        "csi",
+        "c1 csi",
+        "other",
+        "unended",
+        "private",
+        "unended link",
+        "osc",
+        "bad link",
+        "characters",
+        "space",
+    ],
+)
+@pytest.mark.parametrize("legacy", [False, True], ids=["terminal", "legacy console"])
+def test_output_which_fits_is_written_with_nothing_which_controls_the_terminal(
+    toolbar_app, monkeypatch, text, written, legacy
+) -> None:
+    """Output which is paged is drawn, which no sequence in it has a part in. Output which fits was written as it was."""
+    app, _, _ = toolbar_app
+    monkeypatch.setattr(command_toolbar, "is_legacy_console", lambda _output: legacy)
+    with app._command_toolbar_context():
+        proxy = mock.Mock(wraps=app.stdout)
+        with mock.patch.object(app, "stdout", proxy):
+            app._command_toolbar.page(f"{text}\nlast\n", chop=False)
+    if legacy:
+        written = su.strip_style(written.replace(LINK, "link"))
+        assert "\x1b" not in written
+    proxy.write.assert_called_once_with(f"{written}\nlast\n")
 
 
 class WindowsSys:
@@ -1735,13 +2046,10 @@ def test_external_pager_suspends_shared_application(toolbar_app, monkeypatch) ->
         assert app._command_toolbar.is_active
 
 
-def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> None:
-    """iTerm2 keeps a screen which is erased from its top-left corner, and so each page so erased.
-
-    A renderer erases its screen that way when it is reset, which it is when the pager closes
-    and each time the terminal is resized.
-    """
+def written_by_resized_pager(monkeypatch) -> tuple[str, str, Vt100_Output]:
+    """Return what a pager 24 rows high writes to its own screen, before and after one resize, and the output it writes to."""
     stream = Terminal()
+    before_resize: list[str] = []
     entered, resized = threading.Event(), threading.Event()
     with create_pipe_input() as pipe:
         terminal = Vt100_Output(stream, lambda: Size(rows=24, columns=80), enable_cpr=False)
@@ -1755,6 +2063,7 @@ def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> N
             ui = app.main_session.app
 
             def resize() -> None:
+                before_resize.append(stream.getvalue())
                 ui._on_resize()
                 resized.set()
 
@@ -1774,12 +2083,75 @@ def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> N
                     interaction.result(timeout=2)
 
     written = stream.getvalue()
-    paged = written[written.index("\x1b[?1049h") : written.rindex("\x1b[?1049l")]
+    begin, resize_at = written.index("\x1b[?1049h"), len(before_resize[0])
+    return written[begin:resize_at], written[resize_at : written.rindex("\x1b[?1049l")], terminal
+
+
+def test_builtin_pager_never_erases_its_screen_from_the_corner(monkeypatch) -> None:
+    """iTerm2 keeps a screen which is erased from its top-left corner, and so each page so erased.
+
+    A renderer erases its screen that way when it is reset, which it is when the pager closes
+    and each time the terminal is resized.
+    """
+    before, after, terminal = written_by_resized_pager(monkeypatch)
+    paged = before + after
     # Once for the pager's first frame, once for the resize, once for the frame after it, once to close.
     assert paged.count("\x1b[J") >= 4
     assert paged.count("\x1b[J") == paged.count(command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN)
     # The terminal's own way of erasing is back once the pager has closed.
     assert "erase_down" not in vars(terminal)
+
+
+def test_builtin_pager_scrolls_nothing_off_a_terminal_which_became_shorter(monkeypatch) -> None:
+    """iTerm2 keeps what scrolls off the top of the alternate screen, and so the top of a page drawn as it shrinks.
+
+    The size is read before a frame is drawn, so while a window is dragged smaller a frame can have more
+    rows than the terminal has by then.
+    """
+    import pyte
+
+    before, after, terminal = written_by_resized_pager(monkeypatch)
+    screen = pyte.HistoryScreen(80, 15)
+    pyte.Stream(screen).feed(before + after)
+    assert list(screen.history.top) == []
+    # The terminal's own way of writing is back once the pager has closed.
+    assert "write" not in vars(terminal)
+
+
+def test_builtin_pager_begins_at_the_top_of_a_terminal_which_put_rows_there(monkeypatch) -> None:
+    """xterm brings rows back from its scrollback when it becomes taller, which moves the page and the cursor down."""
+    import pyte
+
+    before, after, _ = written_by_resized_pager(monkeypatch)
+    # What the pager writes as it closes erases the page.
+    page = after[: after.rindex(command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN)]
+    screen = pyte.Screen(80, 27)
+    stream = pyte.Stream(screen)
+    stream.feed(before)
+    top, column = screen.cursor.y, screen.cursor.x
+    stream.feed(f"\x1b[H\x1b[3L\x1b[{top + 4};{column + 1}H{page}")
+    assert [row.rstrip() for row in screen.display[:22]] == [f"row {number:03d}" for number in range(22)]
+    assert "STATUS" in screen.display[23]
+    assert [row.strip() for row in screen.display[24:]] == [""] * 3
+
+
+def test_lent_terminal_is_erased_and_written_to_where_the_cursor_is() -> None:
+    """What a suspended pager's renderer does goes to the shell's screen, whose rows above the cursor are not the pager's."""
+    import pyte
+
+    stream = Terminal()
+    output = Vt100_Output(stream, lambda: Size(rows=5, columns=20), enable_cpr=False)
+    renderer = Renderer(Style([]), output, full_screen=True)
+    with (
+        command_toolbar.erasing_from_the_second_column(renderer),
+        command_toolbar.moving_down_without_line_breaks(renderer),
+    ):
+        output.write("\r\n")
+        # As a renderer does when the terminal is resized.
+        renderer.erase(leave_alternate_screen=False)
+    screen = pyte.Screen(20, 5)
+    pyte.Stream(screen).feed("one\r\ntwo\r\nthree\r\nfour\r\nfive" + stream.getvalue())
+    assert [row.rstrip() for row in screen.display] == ["two", "three", "four", "five", ""]
 
 
 @pytest.mark.parametrize("row", [0, 1, 11, 23])
@@ -1799,7 +2171,7 @@ def test_erase_down_from_first_column_erases_what_erase_down_does(row) -> None:
     assert shown(command_toolbar.ERASE_DOWN_FROM_FIRST_COLUMN) == (kept + [" " * 20] * (24 - row), 0, row)
 
 
-def test_builtin_pager_eof_restores_prompt(toolbar_app, monkeypatch) -> None:
+def test_builtin_pager_eof_restores_prompt(toolbar_app, capsys) -> None:
     app, pipe, output = toolbar_app
     layout = app.main_session.app.layout
 
@@ -1808,29 +2180,47 @@ def test_builtin_pager_eof_restores_prompt(toolbar_app, monkeypatch) -> None:
             pipe.close()
 
     app.main_session.app.after_render += close_input
-    original_pager = command_toolbar.Pager
-
-    def pager(*args, **kwargs):
-        instance = original_pager(*args, **kwargs)
-
-        def expired(timeout=None):
-            assert timeout is not None
-            display = app._command_toolbar
-            display._thread.join(5)
-            assert not display._thread.is_alive()
-            assert not instance.closed.is_set()
-            return False
-
-        monkeypatch.setattr(instance.closed, "wait", expired)
-        return instance
-
-    monkeypatch.setattr(command_toolbar, "Pager", pager)
-    with pytest.raises(EOFError), app._command_toolbar_context():
-        app._command_toolbar.page("line\n" * 100, chop=False)
+    with app._command_toolbar_context():
+        # Losing the terminal's input while the pager is open ends the display as an ordinary shutdown, as it
+        # does while no pager is open. The pager had the text, so it counts as shown, and the command carries on.
+        assert app._command_toolbar.page("line\n" * 100, chop=False)
+        assert app._command_toolbar._error is None
+        app.poutput("after eof")
+    assert capsys.readouterr().err == ""
+    assert "after eof\n" in output.getvalue()
     assert app.main_session.app.layout is layout
     assert not app.main_session.app.full_screen
     assert not app.main_session.app.renderer.full_screen
     assert app.stdout is output
+
+
+def test_builtin_pager_eof_before_it_opens_leaves_the_text_unshown(toolbar_app, monkeypatch) -> None:
+    app, _, _ = toolbar_app
+
+    def input_ended(_func):
+        # The terminal's input ended before the UI thread answered, which ends the display without an error.
+        raise EOFError
+
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        monkeypatch.setattr(toolbar, "_call_in_ui", input_ended)
+        # Nothing has shown the text, so it is left for ppaged() to show some other way.
+        assert not toolbar.page("line\n" * 100, chop=False)
+
+
+def test_builtin_pager_after_eof_leaves_the_text_unshown(toolbar_app, capsys) -> None:
+    """The terminal's input can end while a command runs, which then pages its output with no display left to do it."""
+    app, pipe, output = toolbar_app
+    with app._command_toolbar_context():
+        toolbar = app._command_toolbar
+        pipe.close()
+        toolbar._thread.join(timeout=2)
+        assert not toolbar._thread.is_alive()
+        assert toolbar._error is None
+        assert toolbar.page("line\n" * 100, chop=False) is False
+        app.poutput("after eof")
+    assert capsys.readouterr().err == ""
+    assert "after eof\n" in output.getvalue()
 
 
 def test_builtin_pager_does_not_capture_redirected_output(toolbar_app, monkeypatch, tmp_path) -> None:
