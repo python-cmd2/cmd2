@@ -223,9 +223,9 @@ class TestFallback:
             # Anything which changes what the toolbar shows has it painted again
             contents = iter(range(1000))
             rows.app.main_session.bottom_toolbar = lambda: f"BAR {next(contents)}"
-            while rows.app.reserved_toolbar.bridge is not None:
+            for _ in range(3):
                 assert rows.read_prompt() == "next"
-            assert rows.read_prompt() == "next"
+            assert rows.app.reserved_toolbar.bridge is None
             assert told(rows) == [LOST_ROWS]
 
     @staticmethod
@@ -238,17 +238,6 @@ class TestFallback:
             raise OSError("no terminal")
 
         reserved.display.renew_region = fail
-
-    def test_as_a_command_begins(self, make_rows) -> None:
-        rows = make_rows(1)
-        with rows.app._reserved_toolbar_context():
-            assert rows.read_prompt() == "next"
-            self.fail_at_the_next_renewal(rows)
-            with rows.app._command_toolbar_context():
-                assert not rows.app.reserved_toolbar.is_active
-                rows.write("one\n")
-                assert wait_for(lambda: "one" in rows.shown and "BAR 1" in rows.shown)
-        assert told(rows) == [LOST_ROWS]
 
     @pytest.mark.parametrize("ask", ["prompt", "input", "select"])
     def test_as_a_prompt_begins(self, make_rows, monkeypatch, ask) -> None:

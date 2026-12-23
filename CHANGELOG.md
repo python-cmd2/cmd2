@@ -54,9 +54,6 @@
       size of the terminal is now looked at before each write, and the old toolbar is cleared from
       wherever the terminal has moved it. Output which is still on its way to the terminal at the
       moment of the resize can be affected.
-    - The reserved toolbar comes back at the next prompt or command after something has reset the
-      terminal, such as `tput reset` in a command, or a window on Windows which was made shorter and
-      put back within half a second. It was gone for the rest of the session.
     - Background output printed above an active reserved prompt through `run_in_terminal()` or
       `patch_stdout()` is preserved when the prompt redraws.
     - Reserved rendering preserves unfinished command output when the main prompt returns by

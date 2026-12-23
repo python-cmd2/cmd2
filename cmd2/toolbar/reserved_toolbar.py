@@ -460,11 +460,12 @@ class ReservedToolbar:
                         raise
 
     def renew(self) -> None:
-        """Take the rows again and draw all of the toolbar again, as a command or a prompt begins.
+        """Take the rows again and draw all of the toolbar again, as a prompt begins.
 
-        The terminal can have lost both, and nothing tells of it. Output can reset the terminal, as
-        ``tput reset`` does. On Windows, a window can be made shorter and put back between two
-        looks at its size. Nothing else would bring the toolbar back before the next resize.
+        The terminal can have lost either, and nothing tells of it. A command can clear the screen or
+        reset the terminal, as ``clear`` and ``tput reset`` do. On Windows, a window can be made shorter
+        and put back between two looks at its size. Writing only what changed would leave most of the
+        toolbar missing until the next resize.
         """
         if self._display is None or self._painter is None:
             return
@@ -472,7 +473,7 @@ class ReservedToolbar:
             with self._lock.transaction("renew the reserved rows"):
                 self._display.renew_region()
                 self._painter.repaint()
-        except Exception as error:  # noqa: BLE001 - neither the command nor the prompt is to fail for it
+        except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
             self._paint_failed(error)
 
     def _invalidate_ownership(self, reason: str) -> None:

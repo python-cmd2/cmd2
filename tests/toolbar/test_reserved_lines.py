@@ -511,33 +511,55 @@ class TestLostRegion:
         assert rows.band != rows.names
 
     def test_at_the_prompt(self, make_rows, lines) -> None:
-        """The next command has them from its start, whether or not it prints anything."""
+        """The next one has them again, above it all of what the command between them wrote."""
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context():
             assert rows.read_prompt() == "next"
             self.lose(rows)
             with rows.app._command_toolbar_context():
-                assert rows.band == rows.names
                 rows.write("".join(f"{number}\n" for number in range(40)))
-                assert wait_for(lambda: rows.band == rows.names)
-                assert rows.is_reserved(24)
-                assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row.isdigit()] == [str(n) for n in range(40)]
-
-    def test_a_terminal_which_does_not_take_them_back(self, make_rows, monkeypatch, lines) -> None:
-        """The command goes on without them, and the prompt has them again."""
-        rows = make_rows(lines)
-        with rows.app._reserved_toolbar_context():
-            assert rows.read_prompt() == "next"
-            self.lose(rows)
-            renew_region = rows.app.reserved_toolbar.display.renew_region
-            monkeypatch.setattr(rows.app.reserved_toolbar.display, "renew_region", lambda: 1 / 0)
-            with rows.app._command_toolbar_context():
-                monkeypatch.setattr(rows.app.reserved_toolbar.display, "renew_region", renew_region)
-                rows.write("one\n")
             assert rows.read_prompt() == "next"
             assert rows.is_reserved(24)
             assert rows.band == rows.names
-            assert "one" in rows.shown
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row.isdigit()] == [str(n) for n in range(40)]
+
+    def test_a_cleared_screen(self, make_rows, lines) -> None:
+        """What a command clears the screen with clears the toolbar too, whatever the scroll region is."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            with rows.app._command_toolbar_context():
+                rows.terminal.write("\x1b[2J\x1b[H")
+                assert rows.band != rows.names
+                rows.write("cleared\n")
+            assert rows.read_prompt() == "next"
+            assert rows.band == rows.names
+            assert [row for row in rows.shown[:-lines] if row] == ["cleared", "TEST> next"]
+
+    def test_the_toolbar_is_written_once_for_each_prompt(self, make_rows, lines) -> None:
+        """What it shows has not changed, so nothing else writes it."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            written = len(rows.terminal.getvalue())
+            with rows.app._command_toolbar_context():
+                rows.write("one\n")
+                assert not any(name in rows.terminal.getvalue()[written:] for name in rows.names)
+            assert rows.read_prompt() == "next"
+            assert [rows.terminal.getvalue()[written:].count(name) for name in rows.names] == [1] * lines
+
+    def test_a_terminal_which_does_not_take_them_back(self, make_rows, monkeypatch, lines) -> None:
+        """The prompt is read without them, and the next one has them again."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            self.lose(rows)
+            with monkeypatch.context() as patched:
+                patched.setattr(rows.app.reserved_toolbar.display, "renew_region", lambda: 1 / 0)
+                assert rows.read_prompt() == "next"
+            assert rows.read_prompt() == "next"
+            assert rows.is_reserved(24)
+            assert rows.band == rows.names
 
     @pytest.mark.parametrize("output", ["", "partial", "done\n"])
     def test_during_a_command(self, make_rows, lines, output) -> None:
