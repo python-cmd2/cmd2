@@ -3199,9 +3199,11 @@ class Cmd:
         # If custom_settings is None, then we are completing a command's argument.
         # Parse the command line to get the command token.
         command = ""
+        multiline_command = False
         if custom_settings is None:
             partial_statement = self.statement_parser.parse_command_only(line)
             command = partial_statement.command
+            multiline_command = partial_statement.multiline_command
 
             # Malformed command line (e.g. quoted command token)
             if not command:
@@ -3327,12 +3329,21 @@ class Cmd:
                 _quote_char = utils._shell_quote_char(matches)
                 _add_opening_quote = bool(_quote_char)
 
-            # Everything else only needs quotes to keep a match with a space as a single token
-            elif any(" " in match for match in matches):
-                _add_opening_quote = True
+            # Everything else only needs quotes to keep a match as a single token
+            else:
+                _add_opening_quote = any(" " in match for match in matches)
+
+                # A command's argument can also have a character in it which the parser splits a command line at
+                if not _add_opening_quote and custom_settings is None:
+                    terminators = self.statement_parser.terminators
+                    redirection = not multiline_command or any(token.startswith(terminators) for token in raw_tokens[:-1])
+                    _add_opening_quote = not all(
+                        self.statement_parser.is_single_token(match, redirection=redirection) for match in matches if match
+                    )
 
                 # Determine best quote (single vs double) based on text content
-                _quote_char = "'" if any('"' in t for t in matches) else '"'
+                if _add_opening_quote:
+                    _quote_char = "'" if any('"' in t for t in matches) else '"'
 
         # Check if we need to remove text from the beginning of completions
         elif text_to_remove:

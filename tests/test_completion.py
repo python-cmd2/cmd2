@@ -1030,7 +1030,7 @@ def test_add_opening_quote_unpaired_bracket(cmd_app, tmp_path, monkeypatch) -> N
         ("help | cat ", True),
         ("help | cat -n ", True),
         ("help | cat > ", True),
-        # Nothing else is, so these are only quoted if a match has a space
+        # Nothing else is, so these are only quoted if cmd2 would split a match
         ("edit ", False),
         ("run_script ", False),
         ("help > ", False),
@@ -1134,6 +1134,81 @@ def test_add_opening_quote_not_added_to_command_name(cmd_app) -> None:
     completions = cmd_app.complete(text, line, begidx, endidx)
     assert completions.to_strings() == ("zz*",)
     assert not completions._add_opening_quote
+
+
+class SplitMatchesApp(cmd2.Cmd):
+    """Application with completion results which have characters in them which split a command line."""
+
+    def __init__(self, *choices: str) -> None:
+        super().__init__(multiline_commands=["multiline"], terminators=[";", "&"])
+        self.choices = choices
+
+    def do_pick(self, statement: cmd2.Statement) -> None:
+        self.poutput(statement.argv[1:])
+
+    def complete_pick(self, text, line, begidx, endidx) -> Completions:
+        return self.basic_complete(text, line, begidx, endidx, self.choices)
+
+    do_multiline = do_pick
+    complete_multiline = complete_pick
+
+
+@pytest.mark.parametrize(
+    ("choice", "quoted"),
+    [
+        ("a>b", '"a>b"'),
+        ("a>>b", '"a>>b"'),
+        ("a|b", '"a|b"'),
+        ("a;b", '"a;b"'),
+        ("a&b", '"a&b"'),
+        ("a\tb", '"a\tb"'),
+        ('a"b;', "'a\"b;'"),
+        ("'a", '"\'a"'),
+        ("'a'b", "\"'a'b\""),
+        # The parser leaves these alone
+        ("a's", "a's"),
+        ("a#b", "a#b"),
+        ('a="b>c;d"', 'a="b>c;d"'),
+    ],
+)
+def test_completed_argument_stays_single(choice, quoted) -> None:
+    app = SplitMatchesApp(choice)
+    line = "pick "
+    completions = list(Cmd2Completer(app).get_completions(Document(line), None))
+    assert [completion.text for completion in completions] == [f"{quoted} "]
+
+    out, err = run_cmd(app, line + completions[0].text)
+    assert out == [str([choice])]
+    assert not err
+
+
+@pytest.mark.parametrize(
+    ("line", "choices", "quoted"),
+    [
+        # Redirection characters are literal in the arguments of a multiline command, but a terminator is not
+        ("multiline ", [">=", "a|b", "ab"], False),
+        ("multiline ", ["a;b", "ab"], True),
+        ("multiline x; ", ["a|b", "ab"], True),
+        ("pick ", ["a|b", "ab"], True),
+        # These have no other text which the character could split them from
+        ("pick ", [">", ">>", "|", ";", "ab", ""], False),
+    ],
+)
+def test_add_opening_quote_for_split_match(line, choices, quoted) -> None:
+    app = SplitMatchesApp(*choices)
+    completions = app.complete("", line, len(line), len(line))
+    assert len(completions) == len(choices)
+    assert completions._add_opening_quote == quoted
+
+
+def test_add_opening_quote_redirection_target(cmd_app, tmp_path, monkeypatch) -> None:
+    (tmp_path / "a;b.txt").touch()
+    monkeypatch.chdir(tmp_path)
+    line = "help > a"
+
+    completions = cmd_app.complete("a", line, len(line) - 1, len(line))
+    assert completions.to_strings() == ("a;b.txt",)
+    assert completions._add_opening_quote
 
 
 def test_add_opening_quote_glob_character_already_quoted(cmd_app, tmp_path, monkeypatch) -> None:

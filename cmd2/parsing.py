@@ -690,6 +690,26 @@ class StatementParser:
 
         return command, args
 
+    def is_single_token(self, text: str, *, redirection: bool = True) -> bool:
+        """Determine whether an argument stays a single token when it is typed without quotes around it.
+
+        :param text: the argument
+        :param redirection: whether redirection characters split it. They don't in the arguments of a multiline command,
+                            which only a terminator can end. Defaults to True.
+        :return: False if the argument needs quotes to stay a single token
+        """
+        # shlex is slow, and it can only split text which has whitespace in it or begins with a quote
+        if text[:1] in constants.QUOTES or text.split() != [text]:
+            try:
+                if shlex_split(text) != [text]:
+                    return False
+            except ValueError:
+                # The quote is never closed
+                return False
+
+        tokens = self.split_on_punctuation([text])
+        return len(tokens) == 1 or not (redirection or any(token.startswith(self.terminators) for token in tokens))
+
     def split_on_punctuation(self, tokens: list[str]) -> list[str]:
         """Further splits tokens from a command line using punctuation characters.
 

@@ -1,3 +1,13 @@
+## 4.5.1 (TBD)
+
+- Bug Fixes
+    - Tab completion now also quotes a match which cmd2 would split at a redirection character, a
+      command terminator, a tab or a leading quote. Previously, only a match with a space was
+      quoted, so completing the name of a file `a>b.txt` gave a command the argument `a` and wrote
+      its output to `b.txt`. See the
+      [Quotes Added by Completion](docs/features/completion.md#quotes-added-by-completion)
+      documentation for details.
+
 ## 4.5.0 (2026-12-22)
 
 - Enhancements
