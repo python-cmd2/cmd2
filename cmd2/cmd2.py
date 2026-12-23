@@ -50,6 +50,7 @@ from code import InteractiveConsole
 from collections import deque
 from collections.abc import (
     Callable,
+    Collection,
     Container,
     Generator,
     Iterable,
@@ -229,6 +230,8 @@ from .utils import (
 if TYPE_CHECKING:  # pragma: no cover
     from prompt_toolkit.buffer import Buffer
 
+    from ._mcp_server import McpServer
+
 
 # Errors raised when prompt-toolkit can't use a terminal. For example, GitHub Actions on Windows reports
 # isatty() as True but has no real console.
@@ -272,6 +275,9 @@ class CommandParsers:
         # same spec. Each spec is stored so that no later one can get its id.
         self._parsers: dict[int, tuple[ArgparseCommandSpec, Cmd2ArgumentParser]] = {}
 
+        # What to_describe() has built for a method which has no parser of its own yet, or why it could not.
+        self._to_describe: dict[int, tuple[ArgparseCommandSpec, Cmd2ArgumentParser | Exception]] = {}
+
     @staticmethod
     def _get_spec(command_method: BoundCommandFunc[...]) -> ArgparseCommandSpec | None:
         """Return the spec of a command method, or None if it's not an argparse-based one.
@@ -303,25 +309,65 @@ class CommandParsers:
             return None
 
         if id(spec) not in self._parsers:
-            command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
-            owner = self._cmd_app.find_commandset_for_command(command) or self._cmd_app
-            parser = self._cmd_app._build_parser(owner, spec.parser_source)
-
-            # To ensure accurate usage strings, recursively update 'prog' values
-            # within the parser to match the command name.
-            parser.update_prog(command)
-
-            # If the description has not been set, then use the method docstring if one exists
-            if parser.description is None and command_method.__doc__:
-                parser.description = strip_doc_annotations(command_method.__doc__)
-
-            self._parsers[id(spec)] = (spec, parser)
+            self._parsers[id(spec)] = (spec, self._build(command_method, spec))
+            self._to_describe.pop(id(spec), None)
 
         return self._parsers[id(spec)][1]
 
+    def to_describe(self, command_method: BoundCommandFunc[...]) -> Cmd2ArgumentParser | None:
+        """Return a parser to describe a given method by, or None if the method is not argparse-based.
+
+        It is the method's own, if that exists. If not, it is one which the method will not use, since a factory may
+        depend on what other commands do before the method is first used. That one is only built once, even if it fails.
+
+        :raises Exception: whatever the factory raised, or a RuntimeError if it called sys.exit(). That ends the
+                           application when the command is used, but to describe the command must not.
+        """
+        spec = self._get_spec(command_method)
+        if spec is None:
+            return None
+        if id(spec) in self._parsers:
+            return self._parsers[id(spec)][1]
+
+        # Read it once: completion can run on another thread, where get() may build the method's own and remove this one.
+        described = self._to_describe.get(id(spec))
+        if described is None:
+            built: Cmd2ArgumentParser | Exception
+            try:
+                built = self._build(command_method, spec)
+            except Exception as ex:  # noqa: BLE001 - a factory may raise anything, and it is raised again below
+                built = ex
+            except SystemExit as ex:
+                if ex.code in (129, 143):  # what termination_signal_handler() exits with for SIGHUP and SIGTERM
+                    raise  # it only happened to come while the factory ran
+                built = RuntimeError(f"its parser factory exited: {ex}")
+            described = self._to_describe[id(spec)] = (spec, built)
+
+        found = described[1]
+        if isinstance(found, Exception):
+            raise found.with_traceback(None)  # or its traceback would get longer each time
+        return found
+
+    def _build(self, command_method: BoundCommandFunc[...], spec: ArgparseCommandSpec) -> Cmd2ArgumentParser:
+        """Build a new parser for a given method."""
+        command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
+        owner = self._cmd_app.find_commandset_for_command(command) or self._cmd_app
+        parser = self._cmd_app._build_parser(owner, spec.parser_source)
+
+        # To ensure accurate usage strings, recursively update 'prog' values
+        # within the parser to match the command name.
+        parser.update_prog(command)
+
+        # If the description has not been set, then use the method docstring if one exists
+        if parser.description is None and command_method.__doc__:
+            parser.description = strip_doc_annotations(command_method.__doc__)
+        return parser
+
     def remove(self, command_method: BoundCommandFunc[...]) -> None:
         """Remove a given method's parser if it exists."""
-        self._parsers.pop(id(self._get_spec(command_method)), None)
+        spec_id = id(self._get_spec(command_method))
+        self._parsers.pop(spec_id, None)
+        self._to_describe.pop(spec_id, None)
 
 
 @dataclass(kw_only=True)
@@ -514,6 +560,9 @@ class Cmd:
         include_ipy: bool = False,
         include_py: bool = False,
         intro: RenderableType = "",
+        mcp_port: int | None = None,
+        mcp_name: str = "cmd2 application",
+        mcp_leave_out: Collection[str] = (),
         multiline_commands: Iterable[str] | None = None,
         persistent_history_file: str = "",
         persistent_history_length: int = 1000,
@@ -558,6 +607,11 @@ class Cmd:
         :param include_ipy: should the "ipy" command be included for an embedded IPython shell
         :param include_py: should the "py" command be included for an embedded Python shell
         :param intro: introduction to display at startup
+        :param mcp_port: enable the read-only, loopback MCP server on this port during cmdloop().
+                         Use 0 for an available port. The default, None, disables MCP.
+                         Install the optional ``cmd2[mcp]`` extra to run the server.
+        :param mcp_name: application name reported to MCP clients
+        :param mcp_leave_out: command names to exclude from MCP discovery
         :param multiline_commands: Iterable of commands allowed to accept multi-line input
         :param persistent_history_file: file path to load a persistent cmd2 command history from
         :param persistent_history_length: max number of history items to write
@@ -582,6 +636,8 @@ class Cmd:
                             and you want terminators to be treated as literals by the parser,
                             then set this to None.
         """
+        self._mcp: McpServer | None = None
+
         # Check if py or ipy need to be disabled in this instance
         if not include_py:
             setattr(self, "do_py", None)  # noqa: B010
@@ -899,6 +955,34 @@ class Cmd:
 
         # the current command being executed
         self.current_command: Statement | None = None
+
+        if mcp_port is not None:
+            from . import _mcp_server
+
+            self._mcp = _mcp_server.McpServer(self, port=mcp_port, name=mcp_name, leave_out=mcp_leave_out)
+
+    def mcp_start(self) -> None:
+        """Start the configured read-only MCP server when driving commands without cmdloop().
+
+        Use [cmd2.Cmd.mcp_url][] or [cmd2.Cmd.mcp_status][] to check startup.
+        """
+        if self._mcp is None:
+            raise ValueError("Configure mcp_port when constructing Cmd to enable the MCP server")
+        self._mcp.mcp_start()
+
+    def mcp_stop(self) -> None:
+        """Stop this application's MCP server and release its listener. Safe to call repeatedly."""
+        if self._mcp is not None:
+            self._mcp.mcp_stop()
+
+    @property
+    def mcp_url(self) -> str | None:
+        """Loopback URL of the running MCP server, or None if it is not serving."""
+        return self._mcp.mcp_url if self._mcp is not None else None
+
+    def mcp_status(self) -> list[str]:
+        """Return human-readable lines describing the MCP listener and its latest snapshot."""
+        return self._mcp.mcp_status() if self._mcp is not None else ["No MCP server: no port was configured"]
 
     def _should_continue_multiline(self) -> bool:
         """Return whether prompt-toolkit should continue prompting the user for a multiline command."""
@@ -3692,7 +3776,12 @@ class Cmd:
         previous_pager_failure = self._pager_failure.in_command
         self._pager_failure.in_command = False
 
+        mcp = self._mcp
+        commands_in_progress = mcp._in_progress.commands if mcp is not None else 0
         try:
+            if mcp is not None:
+                mcp._in_progress.commands = commands_in_progress + 1
+
             # Convert the line into a Statement
             statement = self._input_line_to_statement(line)
 
@@ -3803,6 +3892,14 @@ class Cmd:
                 self.pexcept(ex)
             finally:
                 self._pager_failure.in_command = previous_pager_failure
+                if mcp is not None:
+                    # Not one less than it is: where Ctrl-C came just before a nested command got here, it is one too many.
+                    mcp._in_progress.commands = commands_in_progress
+                    try:
+                        mcp._mcp_rebuild()
+                    except KeyboardInterrupt:  # sigint_protection holds off no handler but the one which cmdloop() installs
+                        if raise_keyboard_interrupt and not stop:
+                            raise
 
         return stop
 
@@ -4739,6 +4836,8 @@ class Cmd:
             # pre_prompt() are considered current.
             self._alert_prompt_timestamp = time.monotonic()
             self.pre_prompt()
+            if self._mcp is not None:
+                self._mcp._mcp_rebuild()
 
             # Start alerter thread if it's not already running.
             if self._alert_thread is None or not self._alert_thread.is_alive():
@@ -7126,27 +7225,31 @@ class Cmd:
             original_sigterm_handler = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGTERM, self.termination_signal_handler)
 
+        mcp = self._mcp
         try:
-            # Always run the preloop first
-            for func in self._preloop_hooks:
-                func()
-            self.preloop()
+            with mcp.command_loop() if mcp is not None else contextlib.nullcontext():
+                # Always run the preloop first
+                for func in self._preloop_hooks:
+                    func()
+                self.preloop()
 
-            # If an intro was supplied in the method call, allow it to override the default
-            if intro:
-                self.intro = intro
+                # If an intro was supplied in the method call, allow it to override the default
+                if intro:
+                    self.intro = intro
 
-            # Print the intro, if there is one, right after the preloop
-            if self.intro:
-                self.poutput(self.intro)
+                # Print the intro, if there is one, right after the preloop
+                if self.intro:
+                    self.poutput(self.intro)
 
-            # And then call _cmdloop() to enter the main loop
-            self._cmdloop()
+                # And then call _cmdloop() to enter the main loop
+                if mcp is not None:
+                    mcp.preloop_finished()
+                self._cmdloop()
 
-            # Run the postloop() once the loop has ended
-            for func in self._postloop_hooks:
-                func()
-            self.postloop()
+                # Run the postloop() once the loop has ended
+                for func in self._postloop_hooks:
+                    func()
+                self.postloop()
         finally:
             # Restore the original signal handlers however cmdloop() ends, and not before the postloop has run.
             # Leaving cmd2's handlers installed would outlive the application in its host process. Restoring
