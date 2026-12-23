@@ -1,3 +1,10 @@
+## 4.6.0 (TBD)
+
+- Bug Fixes
+    - Commands which are made by the same function, such as a factory which returns a `do_*`
+      function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
+      of whichever of them was used first.
+
 ## 4.5.0 (2026-12-22)
 
 - Enhancements

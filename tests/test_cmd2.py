@@ -1,5 +1,6 @@
 """Cmd2 unit/functional testing"""
 
+import argparse
 import contextlib
 import datetime as dt
 import gc
@@ -15,7 +16,7 @@ import weakref
 from code import InteractiveConsole
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import (
     Any,
     NoReturn,
@@ -6005,6 +6006,13 @@ def test_command_parser_retrieval(outsim_app: cmd2.Cmd) -> None:
     # Pass a non-command method
     assert outsim_app.command_parsers.get(outsim_app.__init__) is None
 
+    # Pass an argparse-based function whose name is not that of a command
+    @cmd2.with_argparser(cmd2.Cmd2ArgumentParser())
+    def not_a_command(_: cmd2.Cmd, __: argparse.Namespace) -> None:
+        """Do nothing."""
+
+    assert outsim_app.command_parsers.get(not_a_command) is None
+
 
 def test_command_synonym_parser() -> None:
     # Make sure a command synonym returns the same parser as what it aliases
@@ -6018,6 +6026,76 @@ def test_command_synonym_parser() -> None:
 
     assert synonym_parser is not None
     assert synonym_parser is help_parser
+
+
+def _generated_command(option: str) -> Callable[..., None]:
+    """Return a command function which takes one option. All which this makes have the same qualified name."""
+    parser = cmd2.Cmd2ArgumentParser()
+    parser.add_argument(f"--{option}")
+
+    @cmd2.with_argparser(parser)
+    def do_generated(self: cmd2.Cmd, args: argparse.Namespace) -> None:
+        self.poutput(f"{option} is {getattr(args, option)}")
+
+    return do_generated
+
+
+def test_commands_made_by_one_function_have_their_own_parsers() -> None:
+    class GeneratedApp(cmd2.Cmd):
+        do_paint = _generated_command("color")
+        do_resize = _generated_command("width")
+
+    app = GeneratedApp()
+    assert run_cmd(app, "paint --color red") == (["color is red"], [])
+    assert run_cmd(app, "resize --width 80") == (["width is 80"], [])
+
+    # Removing the parser of one leaves the other's.
+    paint_parser = app.command_parsers.get(app.do_paint)
+    resize_parser = app.command_parsers.get(app.do_resize)
+    app.command_parsers.remove(app.do_paint)
+    assert app.command_parsers.get(app.do_paint) is not paint_parser
+    assert app.command_parsers.get(app.do_resize) is resize_parser
+
+
+def test_annotated_commands_made_by_one_function_have_their_own_parsers() -> None:
+    def generate(value_type: type) -> Callable[..., None]:
+        @cmd2.with_annotated
+        def do_generated(self: cmd2.Cmd, value: value_type) -> None:
+            self.poutput(repr(value))
+
+        return do_generated
+
+    class GeneratedApp(cmd2.Cmd):
+        do_name = generate(str)
+        do_resize = generate(int)
+
+    app = GeneratedApp()
+    assert run_cmd(app, "name 80") == (["'80'"], [])
+    assert run_cmd(app, "resize 80") == (["80"], [])
+
+
+def test_commands_decorated_with_the_same_parser_each_have_a_copy() -> None:
+    shared_parser = cmd2.Cmd2ArgumentParser()
+
+    class SharedApp(cmd2.Cmd):
+        @cmd2.with_argparser(shared_parser)
+        def do_start(self, _: argparse.Namespace) -> None:
+            """Start it."""
+
+        @cmd2.with_argparser(shared_parser)
+        def do_stop(self, _: argparse.Namespace) -> None:
+            """Stop it."""
+
+    app = SharedApp()
+    parsers = [app.command_parsers.get(command) for command in (app.do_start, app.do_stop)]
+    assert [(parser.prog, parser.description) for parser in parsers] == [("start", "Start it."), ("stop", "Stop it.")]
+
+
+def test_a_command_which_replaces_another_has_its_own_parser() -> None:
+    app = cmd2.Cmd()
+    for number in range(20):  # enough for one to be created where another which is gone was in memory
+        app.do_generated = MethodType(_generated_command(f"option_{number}"), app)
+        assert run_cmd(app, f"generated --option_{number} x") == ([f"option_{number} is x"], [])
 
 
 def test_command_parsers_contains() -> None:
