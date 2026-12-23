@@ -1136,18 +1136,42 @@ class ExitsApp(cmd2.Cmd):
         pass
 
 
-def test_a_parser_factory_which_exits_does_not_end_the_application_before_its_command_is_used() -> None:
-    app = ExitsApp(lambda _: sys.exit("no config file"))
+@pytest.mark.parametrize("code", ["no config file", 255])
+def test_a_parser_factory_which_exits_does_not_end_the_application_before_its_command_is_used(code) -> None:
+    app = ExitsApp(lambda _: sys.exit(code))
     assert app.cmdloop() == 0
-    why = "This command could not be described: RuntimeError: its parser factory exited: no config file"
+    why = f"This command could not be described: RuntimeError: its parser factory exited: {code}"
     assert snapshot_api.answer_help(app._mcp.mcp_snapshot, "report") == why
 
 
-def test_a_signal_to_terminate_while_a_parser_is_built_ends_the_application() -> None:
-    app = ExitsApp(lambda app: app.termination_signal_handler(signal.SIGTERM, None))
+@pytest.mark.parametrize("signum", [1, 15])  # SIGHUP, which Windows has no name for, and SIGTERM
+def test_a_signal_to_terminate_while_a_parser_is_built_ends_the_application(signum) -> None:
+    app = ExitsApp(lambda app: app.termination_signal_handler(signum, None))
     with pytest.raises(SystemExit) as ended:
         app.cmdloop()
-    assert ended.value.code == 128 + signal.SIGTERM
+    assert ended.value.code == 128 + signum
+
+
+def test_a_parser_factory_which_runs_a_command_is_called_once_to_describe_its_own(capsys) -> None:
+    calls = []
+
+    def factory() -> cmd2.Cmd2ArgumentParser:
+        calls.append(app.onecmd_plus_hooks("shortcuts"))
+        return cmd2.Cmd2ArgumentParser(description="Take a while.")
+
+    class AsksApp(RebuildApp):
+        @cmd2.with_argparser(factory)
+        def do_report(self, _: argparse.Namespace) -> None:
+            pass
+
+    app = AsksApp()
+    app.mcp_start()
+    assert len(calls) == 1
+    assert app._mcp.mcp_snapshot.generation == 1
+    assert "Take a while." in snapshot_api.answer_help(app._mcp.mcp_snapshot, "report")
+    assert capsys.readouterr().err == ""
+    app.onecmd_plus_hooks("load")
+    assert "extra" in _listed(app)  # the refreshes go on
 
 
 def _command_from_one_function(option: str | None) -> Callable[..., None]:
@@ -2032,6 +2056,36 @@ def test_a_subcommand_which_cannot_be_described_is_reported_once(capsys) -> None
     assert err.count("could not be described") == 1
     assert 'MCP: "server broken": This command could not be described: TypeError' in err
     assert "1 could not be described: server broken" in app.mcp_status()
+
+
+def test_a_start_inside_a_command_serves_nothing_from_before_the_last_stop() -> None:
+    class RestartsApp(RebuildApp):
+        def do_again(self, _: cmd2.Statement) -> None:
+            self.mcp_start()
+            self.meanwhile = self._mcp.mcp_snapshot
+
+    app = RestartsApp()
+    app.mcp_start()
+    app.mcp_stop()
+    app.disable_command("gated", "not now")
+    app.onecmd_plus_hooks("again")
+    assert (app.meanwhile.error, app.meanwhile.commands) == ("The description has not been built yet.", ())
+    assert _listed(app)
+    assert "gated" not in _listed(app)
+
+    # A start while it is active already changes nothing.
+    built = app._mcp.mcp_snapshot
+    app.onecmd_plus_hooks("again")
+    assert app.meanwhile is built
+
+
+def test_a_second_start_whose_first_build_fails_serves_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = RebuildApp()
+    app.mcp_start()
+    app.mcp_stop()
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=RuntimeError("a defect")))
+    app.mcp_start()
+    assert (app._mcp.mcp_snapshot.error, app._mcp.mcp_snapshot.commands) == ("RuntimeError: a defect", ())
 
 
 def test_the_server_leaves_out_the_commands_it_is_told_to() -> None:

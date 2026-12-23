@@ -297,9 +297,6 @@ class McpServer:
             if outermost:
                 self._mcp_starting = True
             if owns_server:
-                if self.mcp_snapshot.error != _NOT_BUILT:
-                    self.mcp_snapshot = failed_snapshot(self.mcp_snapshot.generation + 1, _NOT_BUILT)
-                self.mcp_build_error = None
                 self._app.mcp_start()
             yield
         finally:
@@ -331,7 +328,8 @@ class McpServer:
     def _mcp_start(self) -> None:
         """Build the first description, then serve it from a worker thread.
 
-        When cmdloop() calls it, it does not build: cmdloop() builds the first description once preloop() has returned.
+        When cmdloop() calls it, it does not build: cmdloop() builds the first description once preloop() has returned. Nor
+        does it inside a command, whose end builds it. Until then, clients are told that there is no description yet.
 
         Does no more than build when mcp_port is None or this application is serving already. A start which fails is one
         warning, and the application carries on without a server: it never raises an Exception.
@@ -346,6 +344,11 @@ class McpServer:
         self.active = True
         if self._mcp_loops == 0:
             self._command_thread = threading.get_ident()
+        if not was_active:
+            # What was served before the last stop may no longer be so.
+            if self.mcp_snapshot.error != _NOT_BUILT:
+                self.mcp_snapshot = failed_snapshot(self.mcp_snapshot.generation + 1, _NOT_BUILT)
+            self.mcp_build_error = None
         try:
             self._mcp_rebuild()
         except KeyboardInterrupt:
@@ -602,6 +605,7 @@ class McpServer:
             return
         with self._app.sigint_protection:
             warnings: list[str] = []
+            self._in_progress.commands += 1  # so that a command which a parser factory runs does not build one as well
             try:
                 snapshot = self._mcp_build()
             except Exception as error:  # noqa: BLE001 - a rebuild never raises
@@ -624,6 +628,8 @@ class McpServer:
                     for each in snapshot.descriptions.values()
                     if each.error is not None and (each.path, each.error) not in reported
                 )
+            finally:
+                self._in_progress.commands -= 1
             for warning in warnings:
                 # A warning which cannot be written has nowhere else to go, and a rebuild never raises.
                 with contextlib.suppress(Exception):

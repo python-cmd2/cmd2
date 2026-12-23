@@ -338,8 +338,8 @@ class CommandParsers:
             except Exception as ex:  # noqa: BLE001 - a factory may raise anything, and it is raised again below
                 built = ex
             except SystemExit as ex:
-                if isinstance(ex.code, int) and ex.code > 128:
-                    raise  # from termination_signal_handler(), so it only happened to come while the factory ran
+                if ex.code in (129, 143):  # what termination_signal_handler() exits with for SIGHUP and SIGTERM
+                    raise  # it only happened to come while the factory ran
                 built = RuntimeError(f"its parser factory exited: {ex}")
             described = self._to_describe[id(spec)] = (spec, built)
 
