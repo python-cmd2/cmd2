@@ -23,6 +23,7 @@ from prompt_toolkit.filters import Condition, to_filter
 from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer
 from prompt_toolkit.output import Output
@@ -579,6 +580,8 @@ class CommandToolbar:
         self._note_toolbar_height()
         self._layout = Layout(HSplit([Window(height=0), Window(), self.toolbar]))
         self._display_stack: contextlib.ExitStack | None = None
+        # Whether the terminal has yet to say if whatever had it before the display left the cursor partway along a line.
+        self._line_may_be_unfinished = False
         bindings = KeyBindings()
 
         @bindings.add("<any>")
@@ -615,6 +618,18 @@ class CommandToolbar:
             # redraws the toolbar after the process resumes.
             event.app.suspend_to_background()
 
+        @bindings.add(Keys.CPRResponse, save_before=lambda _: False)
+        def cursor_reported(event: KeyPressEvent) -> None:
+            # The display asks for this as it starts. It waits for the answer before it draws the toolbar, writes output
+            # above it or stops, so nothing has moved the cursor yet.
+            row, column = map(int, event.data[2:-1].split(";"))
+            if self._line_may_be_unfinished:
+                self._line_may_be_unfinished = False
+                if column > 1:
+                    self._end_line()
+                    row = min(row + 1, self.app.output.get_size().rows)
+            event.app.renderer.report_absolute_cursor_row(row)
+
         self._bindings = bindings
         self._suspend_binding = suspend
 
@@ -622,6 +637,16 @@ class CommandToolbar:
     def _suspend_to_background(suspend_group: bool = True) -> None:
         """Suspend like upstream's ``Application.suspend_to_background()``, from any thread."""
         run_in_terminal(functools.partial(suspend_process_group, suspend_group))
+
+    def _end_line(self) -> None:
+        """Give the display rows of its own, below a line which something else left unfinished.
+
+        A renderer takes the cursor to be in the first column when it begins. It draws the toolbar from the start of that
+        row, and erases it from there, which would take with it what a program such as ``printf foo`` wrote on the row.
+        """
+        output = self.app.output
+        output.write_raw("\r\n")
+        output.flush()
 
     def _after_render(self, app: Application[str]) -> None:  # noqa: ARG002
         self._note_toolbar_height()
@@ -706,6 +731,14 @@ class CommandToolbar:
             renderer.full_screen = True
             stack.enter_context(erasing_from_the_second_column(renderer))
             stack.enter_context(moving_down_without_line_breaks(renderer))
+        self._line_may_be_unfinished = False
+        if not own_screen:
+            screen_buffer_info = getattr(self.app.output, "get_win32_screen_buffer_info", None)
+            if screen_buffer_info is None:
+                self._line_may_be_unfinished = True
+            elif screen_buffer_info().dwCursorPosition.X:
+                # A Windows console answers at once, and the toolbar is in the first frame there.
+                self._end_line()
         self.app.after_render += self._after_render
         stack.callback(self.app.after_render.remove_handler, self._after_render)
         self._keep_terminal_raw_while_writing(stack)
