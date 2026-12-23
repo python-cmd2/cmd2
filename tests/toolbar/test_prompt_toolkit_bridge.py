@@ -852,6 +852,29 @@ class TestReviewRegressions:
         harness.bridge.note_managed_write(data="\n")
         assert harness.bridge.has_unfinished_command_output is False
 
+    @pytest.mark.parametrize("pieces", [("A\x1b", "7"), ("A\x1b", "[s"), ("A\x1b[", "s"), ("\x1b", "", "7")])
+    def test_a_cursor_save_split_between_writes_is_seen(self, pieces) -> None:
+        """A program which writes a byte at a time saves the cursor all the same."""
+        harness = Harness()
+        for piece in pieces:
+            harness.bridge.note_managed_write(data=piece)
+        assert harness.bridge.command_saved_the_cursor is True
+
+    @pytest.mark.parametrize("pieces", [("A\x1b", "[31m7"), ("A\x1b[", "1s"), ("A\x1b", "x7")])
+    def test_what_only_begins_like_a_cursor_save_is_not_one(self, pieces) -> None:
+        harness = Harness()
+        for piece in pieces:
+            harness.bridge.note_managed_write(data=piece)
+        assert harness.bridge.command_saved_the_cursor is False
+
+    def test_the_start_of_a_cursor_save_is_forgotten_with_the_line(self) -> None:
+        """After a prompt or another program, a 7 is only a 7."""
+        harness = Harness()
+        harness.bridge.note_managed_write(data="A\x1b")
+        harness.bridge.forget_unfinished_command_output()
+        harness.bridge.note_managed_write(data="7")
+        assert harness.bridge.command_saved_the_cursor is False
+
     def test_a_bare_carriage_return_keeps_the_line_unfinished(self) -> None:
         harness = Harness()
         harness.bridge.note_managed_write(data="progress 50%")

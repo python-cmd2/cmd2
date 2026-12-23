@@ -63,6 +63,9 @@ _INVISIBLE_CONTROL = re.compile(r"\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(
 #: What saves the cursor: DECSC, and the form of it which SCO's console had
 _CURSOR_SAVE = re.compile(r"\x1b7|\x1b\[s")
 
+#: The start of one of those which a write can end with, for the next write to finish
+_CURSOR_SAVE_START = re.compile(r"\x1b\[?\Z")
+
 
 class ReservedModeFailureError(RuntimeError):
     """Raised when reserved rendering cannot continue safely.
@@ -188,6 +191,8 @@ class PromptToolkitBridge:
         # flag above: after a guest program neither is known. An erase clears only the flag above.
         self._command_output_ended_a_line = False
         self._command_saved_the_cursor = False
+        # The start of a sequence which saves the cursor, if the last write ended with one
+        self._cursor_save_start = ""
 
     # -- what is known ---------------------------------------------------------------------
 
@@ -295,8 +300,12 @@ class PromptToolkitBridge:
             if visible:
                 self._unfinished_command_output = not visible.endswith("\n")
                 self._command_output_ended_a_line = visible.endswith("\n")
-            if _CURSOR_SAVE.search(data):
+            # A sequence can be split between two writes, as by a program which writes a byte at a time
+            joined = self._cursor_save_start + data
+            if _CURSOR_SAVE.search(joined):
                 self._command_saved_the_cursor = True
+            start = _CURSOR_SAVE_START.search(joined)
+            self._cursor_save_start = start.group() if start else ""
         self._prompt_anchor = prompt_anchor
         # Only the frame in flight goes; it was prepared against the cursor and content this
         # write moved, so committing it would emit a stale frame. The renderer's baseline is
@@ -339,6 +348,7 @@ class PromptToolkitBridge:
         self._unfinished_command_output = False
         self._command_output_ended_a_line = False
         self._command_saved_the_cursor = False
+        self._cursor_save_start = ""
 
     def note_line_left_unfinished(self) -> None:
         """Record that a guest gave the terminal back partway along a line.
@@ -382,6 +392,7 @@ class PromptToolkitBridge:
         """
         with self._lock.transaction("finish command output"):
             self._command_saved_the_cursor = False
+            self._cursor_save_start = ""
             if self._unfinished_command_output:
                 self._display.output.write_raw("\r\n")
                 self._display.output.flush()
