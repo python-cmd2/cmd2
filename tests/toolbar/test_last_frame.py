@@ -4,6 +4,7 @@ An application asks for another frame when one could not be drawn. The last one 
 it: what it does not draw is lost, and the output of the command goes where the line should be.
 """
 
+import itertools
 import threading
 
 import pytest
@@ -144,8 +145,37 @@ class TestResizedAfterEnter:
 
 
 @pytest.mark.parametrize("lines", COUNTS)
-def test_the_reply_to_a_request_is_waited_for(make_rows, lines) -> None:
-    """Unread, a reply would be echoed over the command's output, or be taken for something typed."""
+def test_a_window_which_is_never_the_same_size_twice(make_rows, lines) -> None:
+    """The frame is given up in the end, and with it what is on the screen, but not what was typed."""
+    rows = make_rows(lines)
+    with rows.app._reserved_toolbar_context():
+        bridge = rows.app.reserved_toolbar.bridge
+        prepare = bridge.prepare
+        heights = itertools.cycle([23, 24])
+
+        def prepared_then_resized(*args, **kwargs):
+            prepared = prepare(*args, **kwargs)
+            resize(rows.harness, rows.terminal, next(heights), 80)
+            return prepared
+
+        def keep_resizing() -> None:
+            bridge.prepare = prepared_then_resized
+
+        submit(rows, keep_resizing)
+        del bridge.prepare
+        rows.read_prompt()
+        assert rows.is_reserved(rows.terminal.screen.lines)
+        assert rows.band == rows.names
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+@pytest.mark.parametrize("heard_twice", [False, True])
+def test_the_reply_to_a_request_is_waited_for(make_rows, lines, heard_twice) -> None:
+    """Unread, a reply would be echoed over the command's output, or be taken for something typed.
+
+    prompt-toolkit looks at the size of the terminal now and then besides being told of a new one, and
+    asks once more if it does so just then. A slow machine gives it the time.
+    """
     rows = make_rows(lines)
     renderer = rows.app.main_session.app.renderer
     replies: list[str] = []
@@ -155,12 +185,14 @@ def test_the_reply_to_a_request_is_waited_for(make_rows, lines) -> None:
         # The frame which follows asks where the cursor is, and the terminal is slow to reply
         rows.terminal.screen.write_process_input = replies.append
         resize(rows.harness, rows.terminal, 20, 80)
+        if heard_twice:
+            rows.app.main_session.app._on_resize()
 
     async def reply_late(*args) -> None:
         # The application has drawn its last frame, and reads on only for what it is known to have asked for
-        assert len(replies) == 1
-        assert renderer.waiting_for_cpr
-        rows.harness.pipe.send_text(replies[0])
+        assert len(replies) > heard_twice
+        assert len(renderer._waiting_for_cpr_futures) == len(replies)
+        rows.harness.pipe.send_text("".join(replies))
         await wait_for_replies(*args)
         assert not renderer.waiting_for_cpr
         replies.clear()
