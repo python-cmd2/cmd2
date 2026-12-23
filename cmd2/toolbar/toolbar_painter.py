@@ -499,6 +499,18 @@ class ToolbarPainter:
             self._last_band = band
             return True
 
+    def repaint(self) -> None:
+        """Write the whole band as it was last painted, for a terminal which may no longer show it.
+
+        Where it still does, the same cells are written over themselves and nothing is seen of it.
+        """
+        with self._lock.transaction("repaint"):
+            frame, attrs, band = self._last_frame, self._last_attrs, self._last_band
+            if frame is None or attrs is None or band is None:
+                return
+            self.invalidate()
+            self.paint(PreparedFrame(frame=frame, attrs=attrs, color_depth=self._color_depth, generation=band[-1]))
+
     def _recover_from_failed_paint(self, saved_cursor: bool) -> None:
         """Undo what a half-finished paint left on the terminal.
 

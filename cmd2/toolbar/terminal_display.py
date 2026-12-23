@@ -507,6 +507,18 @@ class TerminalDisplay:
             self._adapter = ReservedOutput(self._terminal.output, self)
         return True
 
+    def renew_region(self) -> None:
+        """Install the region again as it is, for a terminal which may have lost it.
+
+        Nothing changes in one which has not: the cursor is above the band, and making room for
+        that moves it down into the band and back.
+        """
+        if self._geometry is None:
+            return
+        self._terminal.release_region()
+        self._terminal.make_room_below_cursor(self._geometry.reserved_rows)
+        self._terminal.install_region(self._geometry)
+
     def release_region_for_handoff(self, *, defer_band_clear: bool = False) -> None:
         """Restore full-screen margins for a program taking the terminal over.
 

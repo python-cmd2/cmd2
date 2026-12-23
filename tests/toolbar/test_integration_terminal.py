@@ -963,6 +963,8 @@ class TestNestedPrompts:
 
         with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
             before = len(terminal.getvalue())
+            # The command's output reset the terminal
+            terminal.screen.set_margins()
             watchdog = threading.Timer(5, harness.pipe.close)
             watchdog.start()
             try:
@@ -979,7 +981,8 @@ class TestNestedPrompts:
                 assert result.rstrip() == expected
                 assert seen[0][0] == pyte.screens.Margins(0, 22)
                 assert seen[0][1].startswith("STATUS")
-                assert "\x1b[r" not in terminal.getvalue()[before:]
+                # They are given back with what is in them erased
+                assert "\x1b[J\x1b[r" not in terminal.getvalue()[before:]
                 assert harness.app._command_toolbar.thread_is_alive
                 assert harness.app._read_raw_input("Next: ", harness.app.main_session) == "trailing"
                 assert not harness.app.reserved_toolbar._nested_bridges

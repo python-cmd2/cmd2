@@ -4802,8 +4802,7 @@ class Cmd:
         reserved = self._reserved_toolbar
         owns_the_reservation = session is self.main_session or (reserved is not None and reserved.can_manage(session))
         with self._quiesce_bottom_toolbar() if owns_the_reservation else self.suspend_bottom_toolbar():
-            if owns_the_reservation and reserved is not None and reserved.bridge is not None:
-                reserved.bridge.finish_command_output()
+            if owns_the_reservation and reserved is not None and reserved.begin_prompt():
                 with reserved.prompt_session(session):
                     return self._read_raw_input_now(prompt, session, **prompt_kwargs)
             return self._read_raw_input_now(prompt, session, **prompt_kwargs)
@@ -6026,9 +6025,7 @@ class Cmd:
                         self._select_app_session = app_session
                         try:
                             reserved = self._reserved_toolbar
-                            if reserved is not None and reserved.can_manage(self.main_session):
-                                if reserved.bridge is not None:
-                                    reserved.bridge.finish_command_output()
+                            if reserved is not None and reserved.can_manage(self.main_session) and reserved.begin_prompt():
                                 # ChoiceInput.prompt() constructs and runs in one step. Binding
                                 # its application first gives the initial frame reserved geometry.
                                 selection = ChoiceInput(

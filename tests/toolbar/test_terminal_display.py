@@ -225,6 +225,31 @@ class TestAcquisition:
 
 
 @pytest.mark.parametrize("reserved", [1, 2, 3])
+class TestRenewal:
+    def test_the_region_is_installed_again(self, reserved: int) -> None:
+        output, stream, _screen = make_resizable_output(rows=24, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
+        display.acquire()
+        geometry = display.geometry
+        stream.truncate(0), stream.seek(0)
+        display.renew_region()
+        written = stream.getvalue()
+        assert written.index("\x1b[r") < written.index("\x1bD") < written.index(f"\x1b[1;{24 - reserved}r")
+        assert "\x1b[J" not in written, "what the toolbar shows is to stay until it is drawn again"
+        assert display.geometry is geometry
+
+    def test_a_region_which_is_not_installed_is_not(self, reserved: int) -> None:
+        output, stream, _screen = make_resizable_output(rows=24, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
+        display.renew_region()
+        display.acquire()
+        display.release_region_for_handoff()
+        stream.truncate(0), stream.seek(0)
+        display.renew_region()
+        assert stream.getvalue() == ""
+
+
+@pytest.mark.parametrize("reserved", [1, 2, 3])
 class TestTwoRowFloor:
     """The named regression ``test_one_usable_row_releases_reservation``."""
 

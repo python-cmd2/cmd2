@@ -315,6 +315,18 @@ class ReservedToolbar:
                 else:
                     del app.suspend_to_background
 
+    def begin_prompt(self) -> bool:
+        """Have the terminal ready for a prompt, after whatever the command wrote.
+
+        :return: whether the prompt is drawn above reserved rows, which can have been given up just now
+        """
+        bridge = self.bridge
+        if bridge is None:
+            return False
+        bridge.finish_command_output()
+        self.renew()
+        return self.bridge is not None
+
     def can_manage(self, session: "PromptSession[Any]") -> bool:
         """Whether a temporary prompt uses this terminal and its managed input reader."""
         return (
@@ -446,6 +458,22 @@ class ReservedToolbar:
                         with suppress(Exception):
                             self.stop()
                         raise
+
+    def renew(self) -> None:
+        """Take the rows again and draw all of the toolbar again, as a command or a prompt begins.
+
+        The terminal can have lost both, and nothing tells of it. Output can reset the terminal, as
+        ``tput reset`` does. On Windows, a window can be made shorter and put back between two
+        looks at its size. Nothing else would bring the toolbar back before the next resize.
+        """
+        if self._display is None or self._painter is None:
+            return
+        try:
+            with self._lock.transaction("renew the reserved rows"):
+                self._display.renew_region()
+                self._painter.repaint()
+        except Exception as error:  # noqa: BLE001 - neither the command nor the prompt is to fail for it
+            self._paint_failed(error)
 
     def _invalidate_ownership(self, reason: str) -> None:
         """Discard everything that described the screen before ownership changed.

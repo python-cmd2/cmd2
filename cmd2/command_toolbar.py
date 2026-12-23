@@ -1029,6 +1029,8 @@ class CommandToolbar:
         :return: whether serialized writing was installed
         """
         reserved = self.cmd.reserved_toolbar
+        if reserved is not None:
+            reserved.renew()
         if reserved is None or reserved.bridge is None:
             return False
         self._output_hold = OutputHold(reserved.lock)

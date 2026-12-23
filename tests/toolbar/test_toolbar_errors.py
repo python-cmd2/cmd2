@@ -228,6 +228,51 @@ class TestFallback:
             assert rows.read_prompt() == "next"
             assert told(rows) == [LOST_ROWS]
 
+    @staticmethod
+    def fail_at_the_next_renewal(rows: Rows) -> None:
+        """Have the terminal not take the rows back, just after it did not take what the toolbar shows."""
+        reserved = rows.app.reserved_toolbar
+
+        def fail() -> None:
+            reserved._consecutive_paint_failures = 1
+            raise OSError("no terminal")
+
+        reserved.display.renew_region = fail
+
+    def test_as_a_command_begins(self, make_rows) -> None:
+        rows = make_rows(1)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            self.fail_at_the_next_renewal(rows)
+            with rows.app._command_toolbar_context():
+                assert not rows.app.reserved_toolbar.is_active
+                rows.write("one\n")
+                assert wait_for(lambda: "one" in rows.shown and "BAR 1" in rows.shown)
+        assert told(rows) == [LOST_ROWS]
+
+    @pytest.mark.parametrize("ask", ["prompt", "input", "select"])
+    def test_as_a_prompt_begins(self, make_rows, monkeypatch, ask) -> None:
+        """It is asked with legacy rendering, and answered."""
+        rows = make_rows(1)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            bridge = rows.app.reserved_toolbar.bridge
+            finish = bridge.finish_command_output
+
+            def finish_then_fail() -> None:
+                finish()
+                self.fail_at_the_next_renewal(rows)
+
+            monkeypatch.setattr(bridge, "finish_command_output", finish_then_fail)
+            rows.harness.pipe.send_text("1\r")
+            with bounded(rows.harness.pipe.close):
+                if ask == "prompt":
+                    answer = rows.app._read_raw_input("TEST> ", rows.app.main_session)
+                else:
+                    answer = rows.app.read_input("TEST> ") if ask == "input" else rows.app.select(["1", "2"])
+            assert answer == "1"
+            assert not rows.app.reserved_toolbar.is_active
+        assert told(rows) == [LOST_ROWS]
+
     def test_a_failure_which_does_not_last_is_not_worth_a_message(self, make_rows, broken_paint) -> None:
         rows = make_rows(1)
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():

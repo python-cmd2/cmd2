@@ -491,3 +491,76 @@ class TestNoLines:
             assert harness.written() == "out\n"
         finally:
             harness.close()
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+class TestLostRegion:
+    """The rows are taken again if the terminal gave them up without cmd2 hearing of it.
+
+    On Windows, a window which is made shorter and put back between two looks at its size has lost them,
+    and has the size it had. Output which resets the terminal does the same anywhere.
+    """
+
+    @staticmethod
+    def lose(rows: Rows) -> None:
+        rows.terminal.screen.set_margins()
+        cursor = rows.terminal.screen.cursor.y
+        for row in range(rows.terminal.screen.lines - rows.lines, rows.terminal.screen.lines):
+            if row != cursor:
+                rows.terminal.screen.buffer.pop(row, None)
+        assert rows.band != rows.names
+
+    def test_at_the_prompt(self, make_rows, lines) -> None:
+        """The next command has them from its start, whether or not it prints anything."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            self.lose(rows)
+            with rows.app._command_toolbar_context():
+                assert rows.band == rows.names
+                rows.write("".join(f"{number}\n" for number in range(40)))
+                assert wait_for(lambda: rows.band == rows.names)
+                assert rows.is_reserved(24)
+                assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row.isdigit()] == [str(n) for n in range(40)]
+
+    def test_a_terminal_which_does_not_take_them_back(self, make_rows, monkeypatch, lines) -> None:
+        """The command goes on without them, and the prompt has them again."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            self.lose(rows)
+            renew_region = rows.app.reserved_toolbar.display.renew_region
+            monkeypatch.setattr(rows.app.reserved_toolbar.display, "renew_region", lambda: 1 / 0)
+            with rows.app._command_toolbar_context():
+                monkeypatch.setattr(rows.app.reserved_toolbar.display, "renew_region", renew_region)
+                rows.write("one\n")
+            assert rows.read_prompt() == "next"
+            assert rows.is_reserved(24)
+            assert rows.band == rows.names
+            assert "one" in rows.shown
+
+    @pytest.mark.parametrize("output", ["", "partial", "done\n"])
+    def test_during_a_command(self, make_rows, lines, output) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            with rows.app._command_toolbar_context():
+                rows.write("".join(f"{number}\n" for number in range(40)) + output)
+                self.lose(rows)
+            assert rows.read_prompt() == "next"
+            assert rows.is_reserved(24)
+            assert rows.band == rows.names
+            expected = [str(number) for number in range(40)] + output.split() + ["TEST> next"]
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == expected
+
+    def test_output_which_went_on_in_them_is_kept(self, make_rows, lines) -> None:
+        """It is above the toolbar when that is drawn again."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            with rows.app._command_toolbar_context():
+                self.lose(rows)
+                rows.write("\n".join(str(number) for number in range(40)))
+                assert rows.shown[-1] == "39"
+            assert rows.read_prompt() == "next"
+            assert rows.band == rows.names
+            expected = [*(str(number) for number in range(40)), "TEST> next"]
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == expected

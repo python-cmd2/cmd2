@@ -49,13 +49,14 @@
     - The reserved bottom toolbar is drawn as a reverse-video bar, as the toolbar is in legacy mode.
       It was drawn as plain text. Theme rules for `bottom-toolbar` and `bottom-toolbar.text` now
       apply to its text as well as to the rest of the row.
-    - Resizing the terminal while a command is printing damages its output far less often in
-      reserved toolbar mode. In iTerm2, a line was printed over the old toolbar and the rest of the
-      toolbar left in the output, and growing the window erased a line of output. A resize during a
-      command is now acted on at once where there is a window-change signal, instead of within half
-      a second, and the old toolbar is cleared from wherever the terminal has moved it. A line can
-      still be printed over the old toolbar when a command is printing hundreds of lines a second as
-      the window is resized.
+    - Resizing the terminal while a command is printing no longer leaves parts of the toolbar in the
+      command's output in reserved toolbar mode, or has lines of output written over each other. The
+      size of the terminal is now looked at before each write, and the old toolbar is cleared from
+      wherever the terminal has moved it. Output which is still on its way to the terminal at the
+      moment of the resize can be affected.
+    - The reserved toolbar comes back at the next prompt or command after something has reset the
+      terminal, such as `tput reset` in a command, or a window on Windows which was made shorter and
+      put back within half a second. It was gone for the rest of the session.
     - Background output printed above an active reserved prompt through `run_in_terminal()` or
       `patch_stdout()` is preserved when the prompt redraws.
     - Reserved rendering preserves unfinished command output when the main prompt returns by
