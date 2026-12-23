@@ -48,11 +48,13 @@ if TYPE_CHECKING:  # pragma: no cover
 #: callback which raises once is given another chance; one which always raises is not.
 _MAX_PREPARATION_RETRIES = 2
 
-#: Trailing control that moves nothing the user can see: carriage returns, CSI sequences such
-#: as an SGR reset, and OSC sequences such as a window title. Stripped before deciding whether
-#: output ended on a fresh line, so a reset emitted after the newline does not count as text
-#: on a new line, and a write made only of control says nothing about the line at all.
-_TRAILING_CONTROL = re.compile(r"(?:\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))+\Z")
+#: Control that moves nothing the user can see: carriage returns, CSI sequences such as an SGR
+#: reset, and OSC sequences such as a window title. Removed before deciding whether output ended
+#: on a fresh line, so a reset emitted after the newline does not count as text on a new line,
+#: and a write made only of control says nothing about the line at all. It matches one sequence
+#: at a time. A pattern for a whole run of them at the end of the text would be tried again from
+#: each sequence of every run, which takes a time that goes up with the square of its length.
+_INVISIBLE_CONTROL = re.compile(r"\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
 class ReservedModeFailureError(RuntimeError):
@@ -291,7 +293,7 @@ class PromptToolkitBridge:
         """
         self._terminal_generation += 1
         if data:
-            visible = _TRAILING_CONTROL.sub("", data)
+            visible = _INVISIBLE_CONTROL.sub("", data)
             if visible:
                 self._unfinished_command_output = not visible.endswith("\n")
                 self._command_output_ended_a_line = visible.endswith("\n")

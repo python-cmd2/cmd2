@@ -11,6 +11,7 @@ recorded operations and the flags left behind are the ones production would see.
 
 import asyncio
 import threading
+import time
 from collections import deque
 from concurrent.futures import Future
 from typing import Any
@@ -857,6 +858,18 @@ class TestReviewRegressions:
         harness = Harness()
         harness.bridge.note_managed_write(data="progress 50%")
         harness.bridge.note_managed_write(data="\r")
+        assert harness.bridge.has_unfinished_command_output is True
+
+    @pytest.mark.parametrize("control", ["\r", "\x1b[0m", "\x1b]\x07"])
+    def test_output_with_many_control_sequences_is_examined_quickly(self, control) -> None:
+        """The time taken goes up with the length of the output, and not with its square.
+
+        This is the thread's own processor time, so a busy computer does not count against it.
+        """
+        harness = Harness()
+        started = time.thread_time()
+        harness.bridge.note_managed_write(data=control * 12_000 + "x")
+        assert time.thread_time() - started < 0.25
         assert harness.bridge.has_unfinished_command_output is True
 
     def test_a_managed_write_can_supply_the_new_prompt_origin(self) -> None:
