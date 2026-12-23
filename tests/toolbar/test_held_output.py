@@ -58,6 +58,8 @@ class TestHeldOutput:
             rows.app.stdout.flush()
 
         def talk() -> None:
+            # The toolbar is the last of the page to be drawn, and this began with the first
+            assert wait_for(lambda: rows.band == rows.names)
             page = rows.shown
             on_another_thread(write)
             # Nothing of it reaches the terminal, let alone the page
