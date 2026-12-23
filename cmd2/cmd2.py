@@ -3858,7 +3858,11 @@ class Cmd:
                 if mcp is not None:
                     # Not one less than it is: where Ctrl-C came just before a nested command got here, it is one too many.
                     mcp._mcp_depth = mcp_depth
-                    mcp._mcp_rebuild()
+                    try:
+                        mcp._mcp_rebuild()
+                    except KeyboardInterrupt:  # sigint_protection holds off no handler but the one which cmdloop() installs
+                        if raise_keyboard_interrupt and not stop:
+                            raise
 
         return stop
 

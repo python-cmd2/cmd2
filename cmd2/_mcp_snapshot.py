@@ -7,7 +7,7 @@ import inspect
 import itertools
 import json
 import re
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -21,7 +21,7 @@ from . import utils
 from .argparse_utils import Cmd2ArgumentParser
 from .constants import HELP_FUNC_PREFIX
 from .parsing import shlex_split
-from .rich_utils import Cmd2HelpFormatter, HelpFormatterRenderable
+from .rich_utils import Cmd2HelpFormatter
 
 if TYPE_CHECKING:
     from .cmd2 import Cmd
@@ -170,13 +170,17 @@ def _listed_choices(choices: Iterable[object] | None) -> tuple[tuple[str, ...] |
     """Return the first MAX_CHOICES of an argument's choices as plain text, or None for none, and whether there are more.
 
     No more of them are read than that. Choices which are an iterator are not listed at all: listing them would use up
-    what argparse checks each value against.
+    what argparse checks each value against. Nor are those which cannot be iterated: argparse needs only "in".
     """
     if choices is None:
         return None, False
-    if isinstance(choices, Iterator):
+    try:
+        iterator = iter(choices)
+    except TypeError:
         return None, True
-    first = list(itertools.islice(choices, MAX_CHOICES + 1))
+    if iterator is choices:
+        return None, True
+    first = list(itertools.islice(iterator, MAX_CHOICES + 1))
     return tuple(plain_text(str(choice)) for choice in first[:MAX_CHOICES]), len(first) > MAX_CHOICES
 
 
@@ -217,9 +221,9 @@ def _snapshot_formatter(parser: Cmd2ArgumentParser, prog: str, **kwargs: Any) ->
 
 
 def _first_line(value: object) -> str:
-    """Return the first non-blank line of a string or a Rich renderable as plain text."""
+    """Return the first line of a string or a Rich renderable as plain text, passing over those with no letter or digit."""
     for line in plain_text(value).splitlines():
-        if line.strip():
+        if any(character.isalnum() for character in line):
             return line.strip()
     return ""
 
@@ -232,9 +236,10 @@ def _formatted(parser: Cmd2ArgumentParser, text: Any) -> str:
 
 
 def _parser_summary(parser: Cmd2ArgumentParser) -> str:
-    """Return the first line of the description as text, using the parser's formatter when required."""
+    """Return the first line of the description as text. Only the parser's formatter can render all which is not a string."""
     description = parser.description
-    return _first_line(_formatted(parser, description) if isinstance(description, HelpFormatterRenderable) else description)
+    plain = description is None or isinstance(description, str)
+    return _first_line(description if plain else _formatted(parser, description))
 
 
 def _is_described(action: argparse.Action) -> bool:

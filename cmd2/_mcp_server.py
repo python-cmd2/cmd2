@@ -306,7 +306,9 @@ class McpServer:
             if outermost:
                 self._mcp_starting = False
             if owns_server:
-                self._app.mcp_stop()
+                # Ctrl-C ends the wait for the server, not the application: cmdloop() has an exit code to return.
+                with contextlib.suppress(KeyboardInterrupt):
+                    self._app.mcp_stop()
 
     def preloop_finished(self) -> None:
         """Publish the initial snapshot after the owning loop's preloop hooks and intro."""

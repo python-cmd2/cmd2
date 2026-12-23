@@ -34,6 +34,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Group
+from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
@@ -898,6 +899,51 @@ def test_help_gives_each_command_one_line_of_the_list() -> None:
     assert ["wrong", "This command could not be described: RuntimeError: a defect over two lines"] in listed
 
 
+def _table(*columns: str, **kwargs: Any) -> Table:
+    table = Table(*columns, **kwargs)
+    table.add_row(*["value"] * len(columns))
+    return table
+
+
+def test_a_description_which_is_a_table_is_rendered_as_help_renders_it() -> None:
+    # Only the parser's formatter knows the styles of cmd2's theme. "help" shows both of these commands at the prompt.
+    class TableApp(cmd2.Cmd):
+        @cmd2.with_argparser(
+            cmd2.Cmd2ArgumentParser(description=_table("Name", "Use", border_style=cmd2.Cmd2Style.TABLE_BORDER))
+        )
+        def do_styled(self, _: argparse.Namespace) -> None:
+            pass
+
+        @staticmethod
+        def _parent() -> cmd2.Cmd2ArgumentParser:
+            parser = cmd2.Cmd2ArgumentParser(description="Parent.")
+            subparsers = parser.add_subparsers()
+            subparsers.add_parser("child", description=_table("Kind", border_style=cmd2.Cmd2Style.TABLE_BORDER))
+            return parser
+
+        @cmd2.with_argparser(_parent)
+        def do_parent(self, _: argparse.Namespace) -> None:
+            pass
+
+    snapshot = snapshot_api.build_snapshot(TableApp(), 1)
+    assert not [command.error for each in snapshot.categories for command in each.commands if command.error is not None]
+    # The summary is the first line which says something: not the border above it.
+    assert snapshot.descriptions["styled"].summary == "┃ Name  ┃ Use   ┃"
+    assert snapshot.descriptions["parent child"].summary == "┃ Kind  ┃"
+    assert "│ value │ value │" in snapshot_api.answer_help(snapshot, "styled")
+
+
+@pytest.mark.parametrize("description", [Panel("In a panel."), "-----------\nIn a panel.", "\n\nIn a panel."])
+def test_a_summary_is_the_first_line_with_a_word(description: Any) -> None:
+    summary = snapshot_api._parser_summary(cmd2.Cmd2ArgumentParser(description=description))
+    assert summary.strip("│ ") == "In a panel."
+
+
+@pytest.mark.parametrize("description", [None, "", "\n", "---"])
+def test_a_description_with_no_word_gives_no_summary(description: str | None) -> None:
+    assert snapshot_api._parser_summary(cmd2.Cmd2ArgumentParser(description=description)) == ""
+
+
 def test_help_says_that_a_blank_line_ends_a_multiline_command() -> None:
     # It always does: a client which did not know would suggest a statement which runs before it is finished.
     lines = _overview(SnapshotApp(multiline_commands=["note"])).splitlines()
@@ -1197,6 +1243,24 @@ def test_a_command_which_is_another_commands_function_is_described_by_its_own_na
     assert app.command_parsers.get(app.do_orate).prog == "speak"  # the parser which the prompt uses is as it was
 
 
+def test_choices_which_cannot_be_iterated_are_said_not_to_be_listed() -> None:
+    class Even:
+        """All that argparse needs, where the argument has a metavar."""
+
+        def __contains__(self, value: object) -> bool:
+            return isinstance(value, int) and value % 2 == 0
+
+    class Letters:
+        """Iterated through __getitem__() alone."""
+
+        def __getitem__(self, index: int) -> str:
+            return "ab"[index]
+
+    unlisted = "one of a fixed set of values which is not listed here"
+    assert _note("--n", type=int, choices=Even(), metavar="EVEN") == f"--n: {unlisted}; type int"
+    assert _note("--letter", choices=Letters(), metavar="LETTER") == "--letter: one of a, b"
+
+
 def _power_parser() -> cmd2.Cmd2ArgumentParser:
     """A parser whose choices are iterators, which argparse reads up to the value given each time it checks one.
 
@@ -1395,6 +1459,38 @@ def test_ctrl_c_which_ends_the_loop_does_not_freeze_the_next_one() -> None:
         app.cmdloop()
     assert pressed
     assert app._mcp._mcp_depth == 0
+
+
+@pytest.mark.parametrize(
+    ("line", "raise_keyboard_interrupt", "expected"),
+    [("quit", False, True), ("shortcuts", False, False), ("quit", True, True), ("shortcuts", True, KeyboardInterrupt)],
+)
+def test_ctrl_c_during_a_rebuild_is_handled_as_it_is_during_the_command(
+    line: str, raise_keyboard_interrupt: bool, expected: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In an application with a loop of its own, Python's handler raises KeyboardInterrupt: nothing holds it off.
+    app = RebuildApp()
+    app.mcp_start()
+    monkeypatch.setattr(app._mcp, "_mcp_build", mock.Mock(side_effect=KeyboardInterrupt))
+    raises = pytest.raises(KeyboardInterrupt) if expected is KeyboardInterrupt else contextlib.nullcontext()
+    with raises:
+        assert app.onecmd_plus_hooks(line, raise_keyboard_interrupt=raise_keyboard_interrupt) is expected
+    app._mcp._mcp_build.assert_called_once_with()
+    monkeypatch.undo()
+    app.onecmd_plus_hooks("load")
+    assert "extra" in _listed(app)
+
+
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_ctrl_c_while_the_server_stops_does_not_lose_the_exit_code() -> None:
+    app = RebuildApp(stdin=io.StringIO("quit\n"))
+    app.exit_code = 7
+    run = app._mcp._mcp_run = server_api._Run(0)
+    run.worker = mock.Mock()
+    run.worker.join.side_effect = lambda _: signal.raise_signal(signal.SIGINT)  # while the stop waits for the worker
+    assert app.cmdloop() == 7
+    run.worker.join.assert_called_once()
+    assert run.stop_finished  # Ctrl-C ended the wait, and nothing else
 
 
 def test_a_command_on_another_thread_does_not_hold_back_the_description() -> None:
