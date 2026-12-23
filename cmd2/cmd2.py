@@ -267,17 +267,22 @@ class CommandParsers:
         """
         self._cmd_app = cmd_app
 
-        # Keyed by the fully qualified method names. This is more reliable than
-        # the methods themselves, since wrapping a method will change its address.
-        self._parsers: dict[str, Cmd2ArgumentParser] = {}
+        # Keyed by the id of the spec which the argparse decorator gave the method. Wrapping a method changes its
+        # address but keeps its spec, and methods which one function made have the same qualified name but not the
+        # same spec. Each spec is stored so that no later one can get its id.
+        self._parsers: dict[int, tuple[ArgparseCommandSpec, Cmd2ArgumentParser]] = {}
 
     @staticmethod
-    def _fully_qualified_name(command_method: BoundCommandFunc[...]) -> str:
-        """Return the fully qualified name of a method or None if a method wasn't passed in."""
-        try:
-            return f"{command_method.__module__}.{command_method.__qualname__}"
-        except AttributeError:
-            return ""
+    def _get_spec(command_method: BoundCommandFunc[...]) -> ArgparseCommandSpec | None:
+        """Return the spec of a command method, or None if it's not an argparse-based one.
+
+        The argparse decorators pass their own function here, which is not bound, so the spec is read from it
+        directly: Cmd.get_argparse_command_spec() is given only bound methods.
+        """
+        if not getattr(command_method, "__name__", "").startswith(COMMAND_FUNC_PREFIX):
+            return None
+        spec: ArgparseCommandSpec | None = getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
+        return spec
 
     def __contains__(self, command_method: BoundCommandFunc[...]) -> bool:
         """Return whether a given method's parser is in self.
@@ -293,21 +298,12 @@ class CommandParsers:
 
         If the parser does not yet exist, it will be created.
         """
-        full_method_name = self._fully_qualified_name(command_method)
-        if not full_method_name:
+        spec = self._get_spec(command_method)
+        if spec is None:
             return None
 
-        if full_method_name not in self._parsers:
-            if not command_method.__name__.startswith(COMMAND_FUNC_PREFIX):
-                return None
+        if id(spec) not in self._parsers:
             command = command_method.__name__[len(COMMAND_FUNC_PREFIX) :]
-
-            # The argparse decorators pass their own function here, which is not bound, so the spec is read from it
-            # directly: Cmd.get_argparse_command_spec() is given only bound methods.
-            spec: ArgparseCommandSpec | None = getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None)
-            if spec is None:
-                return None
-
             owner = self._cmd_app.find_commandset_for_command(command) or self._cmd_app
             parser = self._cmd_app._build_parser(owner, spec.parser_source)
 
@@ -319,15 +315,13 @@ class CommandParsers:
             if parser.description is None and command_method.__doc__:
                 parser.description = strip_doc_annotations(command_method.__doc__)
 
-            self._parsers[full_method_name] = parser
+            self._parsers[id(spec)] = (spec, parser)
 
-        return self._parsers.get(full_method_name)
+        return self._parsers[id(spec)][1]
 
     def remove(self, command_method: BoundCommandFunc[...]) -> None:
         """Remove a given method's parser if it exists."""
-        full_method_name = self._fully_qualified_name(command_method)
-        if full_method_name in self._parsers:
-            del self._parsers[full_method_name]
+        self._parsers.pop(id(self._get_spec(command_method)), None)
 
 
 @dataclass(kw_only=True)
