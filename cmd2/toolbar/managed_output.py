@@ -22,6 +22,7 @@ lines, embedded control sequences, a resize mid-write -- is not something this l
 a guess would put the next prompt over committed output. Recovery asks the terminal instead.
 """
 
+from collections import deque
 from itertools import groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,9 @@ if TYPE_CHECKING:  # pragma: no cover
 
     from prompt_toolkit.output import Output
 
+#: The most characters which are held while the pager is open. Past this, the oldest are let go.
+_MAX_HELD_CHARACTERS = 1_000_000
+
 
 class OutputHold:
     """Keep output back while the pager has the screen, and write it once the pager is closed.
@@ -41,21 +45,31 @@ class OutputHold:
     page, on a screen whose contents are thrown away when the pager closes. It is kept instead,
     and the thread does not have to wait. Everything here happens inside the terminal transaction,
     so no write can fall between the last of the output which was held and the first which is not.
+
+    A thread which goes on writing while a pager is left open would have what is held grow without
+    end. Only the newest writes are kept, as a terminal keeps only the newest lines of its
+    scrollback, and a line which says how much was let go is written before them.
     """
 
-    def __init__(self, lock: TerminalLock) -> None:
+    def __init__(self, lock: TerminalLock, limit: int = _MAX_HELD_CHARACTERS) -> None:
         """Hold nothing yet.
 
         :param lock: the terminal transaction lock which the writers share
+        :param limit: the most characters to hold. The newest write is always held, however long.
         """
         self._lock = lock
-        self._held: list[tuple[SerializedTerminalWriter, str]] | None = None
+        self._limit = limit
+        self._held: deque[tuple[SerializedTerminalWriter, str]] | None = None
+        self._size = 0
+        self._dropped = 0
 
     def start(self) -> None:
         """Keep what is written from now on."""
         with self._lock.transaction("hold output"):
             if self._held is None:
-                self._held = []
+                self._held = deque()
+                self._size = 0
+                self._dropped = 0
 
     def keep(self, writer: "SerializedTerminalWriter", data: str) -> bool:
         """Keep output back if that is what is being done, inside the writer's own transaction.
@@ -67,6 +81,11 @@ class OutputHold:
         if self._held is None:
             return False
         self._held.append((writer, data))
+        self._size += len(data)
+        while self._size > self._limit and len(self._held) > 1:
+            _, oldest = self._held.popleft()
+            self._size -= len(oldest)
+            self._dropped += len(oldest)
         return True
 
     def release(self) -> None:
@@ -77,6 +96,10 @@ class OutputHold:
         """
         with self._lock.transaction("write held output"):
             held, self._held = self._held, None
+            dropped, self._dropped = self._dropped, 0
+            self._size = 0
+            if held and dropped:
+                held[0][0].write(f"[{dropped:,} characters of output were dropped while the pager was open]\n")
             for writer, pieces in groupby(held or (), key=itemgetter(0)):
                 writer.write("".join(data for _, data in pieces))
 

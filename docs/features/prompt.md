@@ -281,7 +281,9 @@ again, only after all suspensions end.
 A command which runs on another thread closes no pager and hides no toolbar unless it suspends the
 toolbar, even if its output is captured through `PyBridge` or redirected to a file. If it calls
 `ppaged()` while the built-in pager is open, short output is there once the pager closes, and longer
-output opens in a second pager on top of the first.
+output opens in a second pager on top of the first. In reserved rendering, whatever else such a
+command prints while the pager is open is shown once it closes. Only the newest million characters
+of it are kept, and a line before them says how many were dropped.
 
 Suspending matters for subprocesses even when they only print. While the toolbar is displayed, the
 terminal is in raw mode, so the kernel generates no signals from keystrokes. cmd2 sends `Ctrl-C` on
