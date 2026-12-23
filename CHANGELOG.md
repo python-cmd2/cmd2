@@ -22,6 +22,9 @@
           `2 > &1`.
     - `shell`, `alias create` and `macro create` no longer drop a `--` which comes right after the
       command. For example, `!ls -- -x` ran `ls -x`.
+    - With the bottom toolbar enabled, the last line of output from a shell command, a pipeline, or
+      another program which was given the terminal is no longer erased if it does not end with a
+      newline, as in `!printf foo`. What follows, such as the next prompt, starts on a new line.
 
 ## 4.5.0 (2026-12-22)
 
