@@ -5,9 +5,13 @@
       after splitting it. Previously, this changed the meaning of:
         - Shell commands, aliases and macros with text right after a closing quote. For example,
           `!rm "my dir"/*.txt` ran `rm "my dir" /*.txt`.
-        - Operators in the arguments of a multiline command. For example, `>=` became `> =`.
+        - Operators in the arguments of a multiline command. For example, `>=` became `> =`. The
+          `argv` and `arg_list` of such a command change as well: `a>=5` is one argument now instead
+          of three.
         - Redirection in a shell command which output is piped to. For example, `2>&1` became
           `2 > &1`.
+    - `shell`, `alias create` and `macro create` no longer drop a `--` which comes right after the
+      command. For example, `!ls -- -x` ran `ls -x`.
 
 ## 4.5.0 (2026-12-22)
 

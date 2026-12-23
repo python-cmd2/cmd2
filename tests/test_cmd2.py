@@ -461,9 +461,21 @@ def test_shell_manual_call(base_app) -> None:
     base_app.do_shell(cmd)
 
 
-@pytest.mark.parametrize("command", ['ls "my dir"/*.txt', 'ls "my dir" /*.txt', "echo 'it'\\''s'", """echo "a"'b'"""])
+@pytest.mark.parametrize(
+    "command",
+    [
+        'ls "my dir"/*.txt',
+        'ls "my dir" /*.txt',
+        "echo 'it'\\''s'",
+        """echo "a"'b'""",
+        "ls -- -x",
+        "ls -- -- -x",
+        "ls ls -- ls",
+        "ls --",
+    ],
+)
 def test_shell_command_as_typed(base_app, monkeypatch, command) -> None:
-    """The shell gets no whitespace after a closing quote unless the user typed some."""
+    """The shell gets no whitespace after a closing quote unless the user typed some, and argparse drops nothing."""
     shell_mock = mock.MagicMock(name="_run_shell_command")
     monkeypatch.setattr("cmd2.Cmd._run_shell_command", shell_mock)
 
@@ -477,6 +489,24 @@ def test_shell_expands_user_before_adjoining_text(base_app, monkeypatch) -> None
 
     run_cmd(base_app, '!ls "~/my dir"/*.txt')
     shell_mock.assert_called_once_with(f'ls "{os.path.expanduser("~/my dir")}"/*.txt')
+
+
+def test_shell_args_from_file(monkeypatch, tmp_path) -> None:
+    """The shell gets the arguments which the parser read from a file instead of the name of the file."""
+
+    class FileArgumentParser(cmd2.Cmd2ArgumentParser):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, fromfile_prefix_chars="@", **kwargs)
+
+    monkeypatch.setattr("cmd2.argparse_utils.DEFAULT_ARGUMENT_PARSER", FileArgumentParser)
+    app = cmd2.Cmd()
+    shell_mock = mock.MagicMock(name="_run_shell_command")
+    monkeypatch.setattr(app, "_run_shell_command", shell_mock)
+
+    (tmp_path / "args.txt").write_text("a\nb\nc\n")
+    monkeypatch.chdir(tmp_path)
+    run_cmd(app, "!echo @args.txt")
+    shell_mock.assert_called_once_with("echo a b c")
 
 
 def pipeline_stdout(pipeline) -> tuple[io.TextIOWrapper, int]:
@@ -4556,13 +4586,39 @@ def test_macro_usage_with_extra_args(base_app) -> None:
 
 
 @pytest.mark.parametrize("kind", ["alias", "macro"])
-def test_alias_and_macro_as_typed(base_app, monkeypatch, kind) -> None:
-    """Neither the value nor the arguments get whitespace after a closing quote unless the user typed some."""
-    create_command = f'{kind} create fake shell ls "my dir"/*.txt'
-    run_cmd(base_app, create_command)
+@pytest.mark.parametrize(
+    ("typed", "listed"),
+    [
+        ('ls "my dir"/*.txt', 'ls "my dir"/*.txt'),
+        ("ls -- -x", "ls -- -x"),
+        # Redirection and terminator tokens are listed as tokens of their own
+        ('ls ">"out.txt', 'ls ">" out.txt'),
+        ('ls "my dir"">>""my file"', 'ls "my dir" ">>" "my file"'),
+        ('ls "|"wc', 'ls "|" wc'),
+        ('ls ";"ls', 'ls ";" ls'),
+        # Without the terminator, these would redirect the output of the create command
+        ("ls a>=5;", "ls a>=5 ;"),
+        ('ls a<>5 ">"out.txt;', 'ls a<>5 ">" out.txt ;'),
+    ],
+)
+def test_alias_and_macro_as_typed(base_app, kind, typed, listed) -> None:
+    """The value gets no whitespace which was not typed, and the command which 'list' prints creates it again."""
+    values = base_app.aliases if kind == "alias" else base_app.macros
+    run_cmd(base_app, f"{kind} create fake {typed}")
+    value = values["fake"]
 
     out, _err = run_cmd(base_app, f"{kind} list fake")
-    assert out == normalize(create_command)
+    assert out == [f"{kind} create fake {listed}"]
+
+    run_cmd(base_app, f"{kind} delete fake")
+    run_cmd(base_app, out[0])
+    assert values["fake"] == value
+
+
+@pytest.mark.parametrize("kind", ["alias", "macro"])
+def test_alias_and_macro_args_as_typed(base_app, monkeypatch, kind) -> None:
+    """The arguments get no whitespace after a closing quote unless the user typed some."""
+    run_cmd(base_app, f'{kind} create fake shell ls "my dir"/*.txt')
 
     shell_mock = mock.MagicMock(name="_run_shell_command")
     monkeypatch.setattr("cmd2.Cmd._run_shell_command", shell_mock)
