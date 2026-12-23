@@ -135,26 +135,54 @@ class TestCallback:
             assert not any(row.startswith("row 0") for row in rows.scrolled_off + rows.shown)
 
 
-def test_an_error_of_the_prompt_reaches_prompt_toolkit(make_rows) -> None:
+class TestPromptFails:
     """It is the application's to be told of, as it is with legacy rendering, and is not for the toolbar to hide."""
-    rows = make_rows(1)
-    handled = []
-    ui = rows.app.main_session.app
 
-    def broken() -> str:
-        raise ValueError("no prompt")
+    @pytest.mark.parametrize("anchor_known", [True, False])
+    def test_from_the_start(self, make_rows, anchor_known) -> None:
+        """The caller is told. prompt-toolkit would ask for Enter, and fail again at the next frame, without end."""
+        rows = make_rows(1)
+        handled = []
+        rows.app.main_session.app._handle_exception = lambda _loop, context: handled.append(context)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            if not anchor_known:
+                # Nothing can be drawn until the terminal says where, by when the prompt is well under way
+                rows.app.reserved_toolbar.bridge.forget_prompt_anchor()
+                rows.app.reserved_toolbar.bridge.require_resynchronization("another program had the terminal")
+            rows.app.main_session.message = lambda: 1 / 0
+            with bounded(rows.harness.pipe.close), pytest.raises(ZeroDivisionError):
+                rows.app.main_session.prompt()
+            assert not handled
+            rows.app.main_session.message = "TEST> "
+            assert rows.read_prompt() == "next"
 
-    def handle(loop, context) -> None:
-        handled.append(context["exception"])
-        ui.exit(result="given up")
+    def test_once_it_is_on_the_screen(self, make_rows) -> None:
+        """prompt-toolkit shows the error above the prompt, which is drawn again after it."""
+        rows = make_rows(1)
+        ui = rows.app.main_session.app
+        handled = []
+        failures = [ValueError("no prompt")]
 
-    ui._handle_exception = handle
-    with rows.app._reserved_toolbar_context():
-        rows.app.main_session.message = broken
-        with bounded(rows.harness.pipe.close), pytest.raises(ValueError, match="no prompt"):
-            # The last frame of a prompt which cannot be drawn fails as well
-            rows.app.main_session.prompt()
-    assert [str(error) for error in handled[:1]] == ["no prompt"]
+        def prompt() -> str:
+            if ui.current_buffer.text == "next" and failures:
+                raise failures.pop()
+            return "TEST> "
+
+        def handle(_loop, context) -> None:
+            handled.append(str(context["exception"]))
+            ui.invalidate()
+
+        ui._handle_exception = handle
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            rows.app.main_session.message = prompt
+            rows.harness.pipe.send_text("next")
+            ui.after_render += lambda _app: handled and rows.harness.pipe.send_text("\n")
+            with bounded(rows.harness.pipe.close):
+                assert rows.app.main_session.prompt() == "next"
+            assert handled == ["no prompt"]
+            assert "TEST> next" in rows.shown
 
 
 @pytest.fixture

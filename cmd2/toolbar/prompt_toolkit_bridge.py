@@ -46,10 +46,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from .terminal_display import TerminalDisplay
 
 
-#: How many frames in a row may fail to prepare and still be retried at once. A layout
-#: callback which raises once is given another chance; one which always raises is not.
-_MAX_PREPARATION_RETRIES = 2
-
 #: How many times the frame a prompt ends with is attempted. Each attempt is lost to something
 #: which happened to the terminal while it was made, such as one more step of a window which is
 #: being dragged, so there is nothing to be gained by many.
@@ -155,11 +151,8 @@ class PromptToolkitBridge:
         self._reserved_emission_stopped = False
         self._redraw_pending = False
         self._redraw_scheduler: Callable[[], None] | None = None
-        # Frames in a row whose preparation raised. A layout which raises every time is
-        # retried only so often; see _retry_frame().
-        self._failed_preparations = 0
-        # What the last preparation raised, until one succeeds
-        self._preparation_error: Exception | None = None
+        # The run of the application which last had a frame drawn, by the future it waits for
+        self._drawn_run: asyncio.Future[Any] | None = None
         self._prompt_anchor: int | None = None
         self._resynchronization_reason: str | None = None
         # One entry per outstanding request, in the order they went out. An entry is ``None``
@@ -479,17 +472,7 @@ class PromptToolkitBridge:
         ran this frame, so a retry coalesced into it would never be scheduled at all: a
         frame of the built-in pager's which could not be prepared would not be followed by
         another until a key or a refresh timer caused one.
-
-        A frame whose preparation keeps raising is retried only a few times. Its layout is
-        broken until something changes, and whatever changes it causes a frame of its own. The
-        error goes where it goes when the renderer raises it without a bridge: out of the
-        render, to whoever runs the application. Kept here instead, it would leave a prompt or a
-        pager which is not on the screen waiting for its keys, and nobody told why.
-
-        :raises Exception: what the last of several preparations in a row raised
         """
-        if self._failed_preparations > _MAX_PREPARATION_RETRIES and self._preparation_error is not None:
-            raise self._preparation_error
         self._redraw_pending = True
         if self._redraw_scheduler is not None:
             self._redraw_scheduler()
@@ -644,13 +627,22 @@ class PromptToolkitBridge:
                 self._frame_committed_handler()
             return
 
-        prepared = self.prepare(app, layout, is_done=is_done)
-        if prepared is None:
+        try:
+            prepared = self.prepare(app, layout, is_done=is_done)
+        except Exception as error:
+            if app.is_running and app.future is not self._drawn_run:
+                # Without a bridge, the first frame is drawn before the application waits for
+                # anything, and its error goes to whoever runs the application. Here it can have
+                # had to wait for the terminal to say where the cursor is. Raised from there, it
+                # would go to prompt-toolkit, which asks for Enter and draws the frame again: a
+                # prompt which can never be drawn would never end.
+                app.exit(exception=error)
+                return
+            raise
+        if prepared is None or not self.commit(prepared):
             self._retry_frame()
             return
-        if not self.commit(prepared):
-            self._retry_frame()
-            return
+        self._drawn_run = app.future
         self._last_emission_committed = True
         if self._frame_committed_handler is not None:
             self._frame_committed_handler()
@@ -670,8 +662,10 @@ class PromptToolkitBridge:
         :param app: the application being rendered
         :param layout: the layout to render
         :return: whether the frame was emitted
-        :raises Exception: what preparing the frame raised, if it did so to the last
         """
+        if self._renderer.full_screen:
+            # It would be gone with the alternate screen, which the renderer leaves right after it
+            return False
         for _ in range(_LAST_FRAME_ATTEMPTS):
             self._reconfigure_if_resized()
             if self._needs_resynchronization:
@@ -682,8 +676,6 @@ class PromptToolkitBridge:
             prepared = self.prepare(app, layout, is_done=True)
             if prepared is not None and self.commit(prepared):
                 return True
-        if self._preparation_error is not None:
-            raise self._preparation_error
         return False
 
     def _reconfigure_if_resized(self) -> None:
@@ -856,6 +848,7 @@ class PromptToolkitBridge:
         :param layout: the layout to render; the application's own by default
         :param is_done: whether this is the final frame of a prompt
         :return: the prepared frame, or ``None`` if one cannot be prepared right now
+        :raises Exception: what the application's layout, or a callback of it, raised
         """
         assert_no_terminal_transaction("preparing a renderer frame")
         if self._reserved_emission_stopped or self._needs_resynchronization or self._preparing or self._in_flight is not None:
@@ -883,20 +876,16 @@ class PromptToolkitBridge:
         in_alternate_screen = self._renderer._in_alternate_screen
         # What the terminal was last sent, and where that left the cursor. The renderer takes
         # the frame it is about to prepare as both, whether or not the frame is emitted.
-        baseline = (self._renderer._last_screen, self._renderer._cursor_pos)
+        last_screen, cursor = self._renderer._last_screen, self._renderer._cursor_pos
         try:
             render(app, app.layout if layout is None else layout, is_done)
-        except Exception as error:  # noqa: BLE001 - a layout callback must not end a command
-            self._preparation_error = error
-            self._failed_preparations += 1
+        except Exception:
             self._forget_screen_switch(in_alternate_screen)
             self.require_resynchronization("preparing the frame raised")
-            return None
+            raise
         finally:
             self._renderer.output = original
             self._preparing = False
-        self._failed_preparations = 0
-        self._preparation_error = None
 
         with self._lock.transaction("publish"):
             # Checking and publishing are one step. Apart, they are two, and a writer that
@@ -909,6 +898,7 @@ class PromptToolkitBridge:
                 # reservation outright. Either way the operations are recorded against a
                 # terminal that has moved on.
                 self._retire()
+                self._renderer._cursor_pos = cursor
                 self._forget_screen_switch(in_alternate_screen)
                 return None
 
@@ -924,7 +914,7 @@ class PromptToolkitBridge:
                 # the next one would find nothing to draw where the two agree, and what is on
                 # the terminal would stay as it was.
                 self._in_flight = None
-                self._renderer._last_screen, self._renderer._cursor_pos = baseline
+                self._renderer._last_screen, self._renderer._cursor_pos = last_screen, cursor
                 self._forget_screen_switch(in_alternate_screen)
                 return None
 
@@ -932,7 +922,7 @@ class PromptToolkitBridge:
                 batch=recorder.batch(),
                 generations=generations,
                 in_alternate_screen=in_alternate_screen,
-                cursor_before=baseline[1],
+                cursor_before=cursor,
             )
             self._in_flight = prepared
             return prepared
@@ -961,7 +951,9 @@ class PromptToolkitBridge:
             except Exception:  # noqa: BLE001 - the terminal's state is now unknown
                 # Not reported: the frame is drawn again once the terminal is in a known state.
                 # A terminal which cannot be put into one has the reservation given up, and what
-                # kept it from being is what is reported then.
+                # kept it from being is what is reported then. As far as can be told, the
+                # cursor is where it was: a write which fails has most often sent nothing.
+                self._renderer._cursor_pos = prepared.cursor_before
                 if not replaying:
                     # None of the frame was sent, so the screen is the one it was before, and
                     # the renderer is told so. Left believing the frame's switch to the

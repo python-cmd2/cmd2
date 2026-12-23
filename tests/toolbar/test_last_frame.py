@@ -145,6 +145,56 @@ class TestResizedAfterEnter:
 
 
 @pytest.mark.parametrize("lines", COUNTS)
+def test_the_terminal_does_not_take_it_at_first(make_rows, lines) -> None:
+    """It is drawn again, from where the cursor was before it."""
+    rows = make_rows(lines)
+    with rows.app._reserved_toolbar_context():
+        bridge = rows.app.reserved_toolbar.bridge
+        output = rows.app.reserved_toolbar.display.output
+        commit = bridge.commit
+
+        def flush() -> None:
+            del output.flush
+            rows.harness.backend._buffer.clear()
+            raise OSError("not now")
+
+        def commit_failing(prepared) -> bool:
+            del bridge.commit
+            output.flush = flush
+            return commit(prepared)
+
+        def fail_once() -> None:
+            bridge.forget_prompt_anchor()
+            bridge.commit = commit_failing
+
+        output_then_prompt(rows, fail_once)
+        assert "flush" not in vars(output)
+        assert everything(rows) == expected()
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+@pytest.mark.parametrize("erased", [False, True])
+def test_the_terminal_changes_hands_as_it_is_prepared(make_rows, lines, erased) -> None:
+    """What was prepared is not drawn, and has not moved the cursor. Neither has an erase, which is part of it."""
+    rows = make_rows(lines)
+    with rows.app._reserved_toolbar_context():
+        bridge = rows.app.reserved_toolbar.bridge
+        render = bridge._originals["render"]
+
+        def interrupted(*args) -> None:
+            bridge._originals["render"] = render
+            if erased:
+                rows.app.main_session.app.renderer.erase()
+            render(*args)
+            bridge.forget_prompt_anchor()
+            bridge.require_resynchronization("another program had the terminal")
+
+        output_then_prompt(rows, lambda: bridge._originals.update(render=interrupted))
+        assert bridge._originals["render"] is render
+        assert everything(rows) == expected()
+
+
+@pytest.mark.parametrize("lines", COUNTS)
 def test_a_window_which_is_never_the_same_size_twice(make_rows, lines) -> None:
     """The frame is given up in the end, and with it what is on the screen, but not what was typed."""
     rows = make_rows(lines)

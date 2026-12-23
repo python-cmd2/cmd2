@@ -14,6 +14,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import Future
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -172,7 +173,8 @@ class TestPreparation:
             raise RuntimeError("layout failed")
 
         harness = Harness(content=boom)
-        assert harness.prepare() is None
+        with pytest.raises(RuntimeError, match="layout failed"):
+            harness.prepare()
         assert harness.bridge.needs_resynchronization is True
         assert harness.written() == ""
 
@@ -1524,12 +1526,12 @@ class TestRenderInterception:
         blank until a key or a refresh timer caused another frame.
         """
         redraws: list[int] = []
-        failures = [1]
+        interruptions = [1]
 
         def content() -> str:
-            if failures[0]:
-                failures[0] -= 1
-                raise RuntimeError("cannot be prepared this time")
+            if interruptions:
+                interruptions.pop()
+                harness.bridge.require_resynchronization("another program had the terminal")
             return "hello"
 
         harness = self.bound(content=content)
@@ -1545,29 +1547,33 @@ class TestRenderInterception:
         assert redraws == [1, 1]
         harness.bridge.unbind()
 
-    def test_a_frame_which_keeps_failing_is_not_retried_without_end(self) -> None:
-        """A layout callback which always raises must not turn into a redraw loop.
-
-        Its error leaves the last attempt, as it leaves the renderer without a bridge.
-        """
+    def test_a_layout_which_raises_does_so_out_of_the_render(self) -> None:
+        """Its error leaves the renderer as it does without a bridge, and asks for no other frame."""
         redraws: list[int] = []
 
         def content() -> str:
             raise RuntimeError("never renders")
 
         harness = self.bound(content=content)
-
-        def redraw() -> None:
-            # Serve each request at once, as the event loop would.
-            redraws.append(1)
-            if len(redraws) < 50:
-                harness.resynchronize()
-                harness.renderer.render(harness.app, harness.app.layout)
-
-        harness.bridge.set_redraw_scheduler(redraw)
+        harness.bridge.set_redraw_scheduler(lambda: redraws.append(1))
         with set_app(harness.app), pytest.raises(RuntimeError, match="never renders"):
             harness.renderer.render(harness.app, harness.app.layout)
-        assert 1 <= len(redraws) <= 3
+        assert redraws == []
+        assert harness.stream_recorder.getvalue() == ""
+        harness.bridge.unbind()
+
+    def test_the_last_frame_of_a_full_screen_application_is_not_drawn(self) -> None:
+        """Nothing of it would be left, and leaving the alternate screen is not for a frame to do."""
+        harness = self.bound()
+        harness.app.full_screen = harness.renderer.full_screen = True
+        with set_app(harness.app):
+            harness.renderer.render(harness.app, harness.app.layout)
+            assert harness.renderer._in_alternate_screen is True
+            harness.stream_recorder.truncate(0)
+            harness.renderer.render(harness.app, harness.app.layout, is_done=True)
+            assert harness.stream_recorder.getvalue() == ""
+            harness.renderer.reset()
+        assert "\x1b[?1049l" in harness.stream_recorder.getvalue()
         harness.bridge.unbind()
 
     def test_a_full_screen_frame_enters_the_alternate_screen_as_it_is_emitted(self) -> None:
@@ -1602,7 +1608,8 @@ class TestRenderInterception:
         harness = self.bound(content=content)
         harness.app.full_screen = harness.renderer.full_screen = True
         with set_app(harness.app):
-            harness.renderer.render(harness.app, harness.app.layout)
+            with pytest.raises(RuntimeError) if fault == "raised" else nullcontext():
+                harness.renderer.render(harness.app, harness.app.layout)
             assert harness.stream_recorder.getvalue() == ""
             assert harness.renderer._in_alternate_screen is False
 

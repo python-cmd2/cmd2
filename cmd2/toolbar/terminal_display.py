@@ -472,9 +472,10 @@ class TerminalDisplay:
         geometry = self._measure()
         if not geometry.is_eligible or not self._terminal.supports_reservation:
             if self._geometry is not None:
+                # First, so that it is attempted again if the terminal does not take it
+                self._terminal.release_region()
                 self._geometry = None
                 self._adapter = None
-                self._terminal.release_region()
                 # What is left of the toolbar would stay, and output be written over it. It is
                 # below the cursor's row, as it is after any other resize: see below.
                 self._terminal.make_room_below_cursor(1)

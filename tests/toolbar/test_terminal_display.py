@@ -263,6 +263,22 @@ class TestTwoRowFloor:
         assert written.startswith("\x1b7\x1b[r\x1b8"), "margins must be restored first, and not narrowed"
         assert not re.search(r"\x1b\[[0-9;]+r", written)
 
+    def test_a_region_which_could_not_be_released_is_released_later(self, reserved: int, monkeypatch) -> None:
+        """Forgotten, it would confine what a terminal which keeps its margins shows from then on."""
+        output, stream, screen = make_resizable_output(rows=24, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
+        display.acquire()
+
+        screen.rows = reserved + 1
+        stream.truncate(0), stream.seek(0)
+        with monkeypatch.context() as patched:
+            patched.setattr(display.terminal, "release_region", lambda: 1 / 0)
+            with pytest.raises(ZeroDivisionError):
+                display.reconfigure()
+        assert "\x1b[r" not in stream.getvalue()
+        assert not display.reconfigure()
+        assert "\x1b[r" in stream.getvalue()
+
     def test_growing_back_above_the_floor_reacquires(self, reserved: int) -> None:
         output, _stream, screen = make_resizable_output(rows=reserved + 1, columns=80)
         display = TerminalDisplay(output, reserved_rows=reserved)
