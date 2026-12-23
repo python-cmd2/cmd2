@@ -1,5 +1,7 @@
 """Tests for the bottom toolbar's modes, and for how ``Cmd`` takes one."""
 
+import sys
+
 import pytest
 
 import cmd2
@@ -38,7 +40,8 @@ class TestConstructorWiring:
         app = cmd2.Cmd(allow_cli_args=False, bottom_toolbar_mode=mode)
         assert app.bottom_toolbar_mode is mode
         assert (app.main_session.bottom_toolbar is not None) is (mode is not ToolbarMode.OFF)
-        assert app.use_builtin_pager is (mode is not ToolbarMode.OFF)
+        # Windows has the built-in pager without a toolbar too
+        assert app.use_builtin_pager is (mode is not ToolbarMode.OFF or sys.platform.startswith("win"))
 
     def test_a_mode_given_as_a_string_is_remembered_as_the_member(self) -> None:
         """Existing calls pass strings; they get the same behaviour and a real member back."""
