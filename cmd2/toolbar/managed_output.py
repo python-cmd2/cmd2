@@ -22,6 +22,8 @@ lines, embedded control sequences, a resize mid-write -- is not something this l
 a guess would put the next prompt over committed output. Recovery asks the terminal instead.
 """
 
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
 from .terminal_transaction import TerminalLock
@@ -32,10 +34,65 @@ if TYPE_CHECKING:  # pragma: no cover
     from prompt_toolkit.output import Output
 
 
+class OutputHold:
+    """Keep output back while the pager has the screen, and write it once the pager is closed.
+
+    Another thread can print while the pager is open. Written then, its output would go over the
+    page, on a screen whose contents are thrown away when the pager closes. It is kept instead,
+    and the thread does not have to wait. Everything here happens inside the terminal transaction,
+    so no write can fall between the last of the output which was held and the first which is not.
+    """
+
+    def __init__(self, lock: TerminalLock) -> None:
+        """Hold nothing yet.
+
+        :param lock: the terminal transaction lock which the writers share
+        """
+        self._lock = lock
+        self._held: list[tuple[SerializedTerminalWriter, str]] | None = None
+
+    def start(self) -> None:
+        """Keep what is written from now on."""
+        with self._lock.transaction("hold output"):
+            if self._held is None:
+                self._held = []
+
+    def keep(self, writer: "SerializedTerminalWriter", data: str) -> bool:
+        """Keep output back if that is what is being done, inside the writer's own transaction.
+
+        :param writer: what the output is to be written with
+        :param data: the text to keep
+        :return: whether it was kept, and is not to be written now
+        """
+        if self._held is None:
+            return False
+        self._held.append((writer, data))
+        return True
+
+    def release(self) -> None:
+        """Write what was kept, in the order it came, and keep nothing more.
+
+        Safe to call when nothing is being held: each of the ways in which a pager can come to its
+        end reaches this.
+        """
+        with self._lock.transaction("write held output"):
+            held, self._held = self._held, None
+            for writer, pieces in groupby(held or (), key=itemgetter(0)):
+                writer.write("".join(data for _, data in pieces))
+
+
 class SerializedTerminalWriter:
     """A stream that writes to the terminal under the terminal transaction lock."""
 
-    def __init__(self, stream: "TextIO", lock: TerminalLock, bridge: Any = None, *, output: "Output | None" = None) -> None:
+    def __init__(
+        self,
+        stream: "TextIO",
+        lock: TerminalLock,
+        bridge: Any = None,
+        *,
+        output: "Output | None" = None,
+        hold: OutputHold | None = None,
+    ) -> None:
         """Wrap the terminal's own stream.
 
         :param stream: the *original* terminal stream. Never a proxy over it: a physical
@@ -44,11 +101,13 @@ class SerializedTerminalWriter:
         :param bridge: the renderer bridge to inform of managed output, if one is active
         :param output: the qualified physical backend, when writing to a reserved terminal.
             Its outer flush owns platform setup such as Windows VT console mode.
+        :param hold: what keeps the output back while the pager has the screen
         """
         self._stream = stream
         self._lock = lock
         self.bridge = bridge
         self._output = output
+        self._hold = hold
         # prompt-toolkit's Windows backend sets the console mode around every flush, and the
         # mode it sets does not wrap at the end of a row: what is written past the last column
         # is written over it. Upstream's stdout proxy turns autowrap on before each write for
@@ -65,9 +124,11 @@ class SerializedTerminalWriter:
         """Write command output to the terminal, then record that it happened.
 
         :param data: the text to write
-        :return: the number of characters written
+        :return: the number of characters written, or kept to be written once the pager is closed
         """
         with self._lock.transaction("managed write"):
+            if self._hold is not None and self._hold.keep(self, data):
+                return len(data)
             try:
                 before_write = getattr(self.bridge, "before_managed_write", None)
                 if before_write is not None:

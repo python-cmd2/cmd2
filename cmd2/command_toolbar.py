@@ -33,7 +33,7 @@ from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 
 from .pager import Pager, output_fits, text_columns, writable
-from .toolbar.managed_output import SerializedTerminalWriter
+from .toolbar.managed_output import OutputHold, SerializedTerminalWriter
 from .toolbar.reserved_output import ReservedOutput
 
 if TYPE_CHECKING:
@@ -611,6 +611,8 @@ class CommandToolbar:
         # thread has ended.
         self._open_pagers: list[tuple[Layout, KeyBindings]] = []
         self._under_pagers = contextlib.ExitStack()
+        # What other threads write while a pager is open, when rows are reserved for the toolbar
+        self._output_hold: OutputHold | None = None
         self._pausers = 0
         # Held while the display is paused, resumed or stopped, which more than one thread can ask for. The suspensions
         # which are in force are counted, and whether the first of them paused the display for the last to resume.
@@ -1029,11 +1031,16 @@ class CommandToolbar:
         reserved = self.cmd.reserved_toolbar
         if reserved is None or reserved.bridge is None:
             return False
+        self._output_hold = OutputHold(reserved.lock)
         with self._lock:
             self._serialized = True
             for stream in self._streams:
                 stream.serializer = SerializedTerminalWriter(
-                    stream.original, reserved.lock, reserved.bridge, output=reserved.display.terminal.output
+                    stream.original,
+                    reserved.lock,
+                    reserved.bridge,
+                    output=reserved.display.terminal.output,
+                    hold=self._output_hold,
                 )
         # While the command display owns the terminal it has nothing of its own to draw, so its
         # renderer frames are suppressed: emitting one would reserve the usable height and
@@ -1117,6 +1124,11 @@ class CommandToolbar:
             # A deliberate pause restores the streams itself, in the right order.
             return
 
+        if self._output_hold is not None:
+            # A pager was open, and its screen is gone with the display. What other threads wrote meanwhile
+            # comes before what they write from now on. A terminal which does not take it has gone away too.
+            with contextlib.suppress(Exception):
+                self._output_hold.release()
         self._set_render_suppressed(False)
         with self._lock:
             # Leave self._proxy set so that the next _pause() still drains and closes
@@ -1649,6 +1661,11 @@ class CommandToolbar:
         """Set the application up for pagers, and the terminal for the first of them, until the last has closed."""
         renderer = self.app.renderer
         lent = self._under_pagers
+        if self._output_hold is not None:
+            # First, so that it is given up last: once the terminal is back on the screen the pager was
+            # opened from, with the toolbar's rows reserved there, and before the command goes on.
+            lent.callback(self._output_hold.release)
+            self._output_hold.start()
         bridge = self._reserved_bridge()
         if bridge is not None:
             # The erase below deletes whole lines from the cursor's row, before the pager
