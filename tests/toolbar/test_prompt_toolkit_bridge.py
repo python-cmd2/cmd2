@@ -565,27 +565,27 @@ class TestInvalidationCoalescing:
 
 
 class TestCursorPositionReports:
-    def test_cpr_uses_row_one_coordinate_contract(self) -> None:
+    @pytest.mark.parametrize("reserved", [1, 2, 3])
+    def test_cpr_uses_row_one_coordinate_contract(self, reserved: int) -> None:
         """A valid row yields exactly U - r + 1 because the region is anchored at row one."""
-        harness = Harness(rows=24, reserved_rows=1)
-        assert harness.bridge.request_cursor_position() is True
-        assert harness.bridge.report_cursor_row(4) is True
-        assert harness.renderer._min_available_height == 23 - 4 + 1
+        usable = 24 - reserved
+        for row in (4, usable):
+            harness = Harness(rows=24, reserved_rows=reserved)
+            assert harness.bridge.request_cursor_position() is True
+            assert harness.bridge.report_cursor_row(row) is True
+            assert harness.renderer._min_available_height == usable - row + 1
 
-    def test_cpr_in_reserved_band_is_rejected(self) -> None:
+    @pytest.mark.parametrize(
+        ("reserved", "row", "upstream_height"), [(1, 24, 0), (2, 23, 0), (2, 24, -1), (3, 22, 0), (3, 23, -1), (3, 24, -2)]
+    )
+    def test_cpr_in_reserved_band_is_rejected(self, reserved: int, row: int, upstream_height: int) -> None:
         """Named test 13.1: the upstream formula gives zero at U+1 and negative below it."""
-        harness = Harness(rows=24, reserved_rows=1)
+        harness = Harness(rows=24, reserved_rows=reserved)
         harness.bridge.request_cursor_position()
-        assert 23 - 24 + 1 == 0
-        assert harness.bridge.report_cursor_row(24) is False
+        assert (24 - reserved) - row + 1 == upstream_height
+        assert harness.bridge.report_cursor_row(row) is False
         assert harness.renderer._min_available_height == 0
         assert harness.bridge.needs_resynchronization is True
-
-        deeper = Harness(rows=24, reserved_rows=2)
-        deeper.bridge.request_cursor_position()
-        assert 22 - 24 + 1 == -1
-        assert deeper.bridge.report_cursor_row(24) is False
-        assert deeper.renderer._min_available_height == 0
 
     def test_a_rejected_reply_settles_the_pending_request(self) -> None:
         """A stuck future would leave the renderer waiting for a report that never comes."""

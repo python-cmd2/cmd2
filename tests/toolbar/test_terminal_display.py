@@ -223,57 +223,58 @@ class TestAcquisition:
             TerminalDisplay(output, reserved_rows=0)
 
 
+@pytest.mark.parametrize("reserved", [1, 2, 3])
 class TestTwoRowFloor:
     """The named regression ``test_one_usable_row_releases_reservation``."""
 
-    def test_one_usable_row_never_installs_a_degenerate_region(self) -> None:
+    def test_one_usable_row_never_installs_a_degenerate_region(self, reserved: int) -> None:
         """A terminal ignores ``1;1r`` and then scrolls straight through the reserved row.
 
         The failure is total, not degraded, so the only correct response is to release. This
         must catch a mutation that clamps the region to one row instead of refusing it.
         """
-        output, stream = make_output(rows=2)
-        display = TerminalDisplay(output)
+        output, stream = make_output(rows=reserved + 1)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         assert not display.acquire()
         assert not display.is_reserved
         assert "\x1b[1;1r" not in stream.getvalue()
         assert stream.getvalue() == ""
 
-    def test_full_geometry_and_the_plain_backend_are_used_while_released(self) -> None:
-        output, _ = make_output(rows=2)
-        display = TerminalDisplay(output)
+    def test_full_geometry_and_the_plain_backend_are_used_while_released(self, reserved: int) -> None:
+        output, _ = make_output(rows=reserved + 1)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         display.acquire()
         assert display.geometry is None
-        assert display.output.get_size() == Size(rows=2, columns=80)
+        assert display.output.get_size() == Size(rows=reserved + 1, columns=80)
         assert not isinstance(display.output, ReservedOutput)
 
-    def test_shrinking_below_the_floor_releases_an_installed_region(self) -> None:
+    def test_shrinking_below_the_floor_releases_an_installed_region(self, reserved: int) -> None:
         output, stream, screen = make_resizable_output(rows=24, columns=80)
-        display = TerminalDisplay(output)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         display.acquire()
         assert display.is_reserved
 
-        screen.rows = 2
+        screen.rows = reserved + 1
         stream.truncate(0), stream.seek(0)
         assert not display.reconfigure()
         assert not display.is_reserved
         assert stream.getvalue() == "\x1b7\x1b[r\x1b8", "margins must be restored, not narrowed"
 
-    def test_growing_back_above_the_floor_reacquires(self) -> None:
-        output, _stream, screen = make_resizable_output(rows=2, columns=80)
-        display = TerminalDisplay(output)
+    def test_growing_back_above_the_floor_reacquires(self, reserved: int) -> None:
+        output, _stream, screen = make_resizable_output(rows=reserved + 1, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         display.acquire()
         assert not display.is_reserved
 
-        screen.rows = 24
+        screen.rows = reserved + 2
         assert display.reconfigure()
         assert display.is_reserved
         assert display.geometry is not None
-        assert display.geometry.usable_rows == 23
+        assert display.geometry.usable_rows == 2
 
-    def test_reconfigure_does_nothing_without_a_lease(self) -> None:
+    def test_reconfigure_does_nothing_without_a_lease(self, reserved: int) -> None:
         output, stream = make_output(rows=24)
-        display = TerminalDisplay(output)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         assert not display.reconfigure()
         assert stream.getvalue() == ""
 

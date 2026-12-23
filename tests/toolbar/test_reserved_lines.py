@@ -192,7 +192,7 @@ class TestOwners:
                 sizes.append(rows.app.main_session.app.output.get_size())
                 # The pager has the whole screen, and draws the same toolbar below its text
                 assert rows.terminal.screen.margins is None
-                assert rows.band == rows.names
+                assert wait_for(lambda: rows.band == rows.names)
 
             assert run_pager(rows.harness, rows.terminal, while_open=look)
             assert sizes == [Size(rows=24, columns=80)]
@@ -370,7 +370,8 @@ class TestContent:
             assert rows.is_reserved(24)
             written = len(rows.terminal.getvalue())
             rows.content = content
-            rows.app.reserved_toolbar.refresh()
+            # On the display's thread, as cmd2 does it. One from here could be painted over by an earlier one from there.
+            rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
             band = expected[:lines]
             if any(content.split("\n")[lines:]) and not band[-1].endswith("…"):
                 # There are more lines than rows, which is marked at the right of the last row
