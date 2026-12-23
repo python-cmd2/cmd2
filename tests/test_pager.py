@@ -2449,24 +2449,31 @@ def test_pager_takes_little_memory_to_show_a_screen_of_long_lines(chop, line) ->
 
     A screen of chopped lines of 5,000 characters took 7 megabytes to open and 14 to look for something in.
     """
-    pager = Pager("\n".join([line] * 22), chop=chop)
+    text = "\n".join([line] * 22)
 
-    def draw() -> None:
-        content = pager._control.create_content(80, 22)
-        for number in range(22):
-            content.get_line(number)
+    def open_and_search(pager: Pager) -> tuple[int, int]:
+        """Return the most memory in use at once as the first screen is drawn, and as it is drawn again for a search."""
 
-    with drawing(pager):
-        tracemalloc.start()
-        try:
-            draw()
-            opened = tracemalloc.get_traced_memory()[1]
-            pager._control.search_state.text = "absent"
+        def draw() -> int:
             tracemalloc.reset_peak()
-            draw()
-            searched = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
+            content = pager._control.create_content(80, 22)
+            for number in range(22):
+                content.get_line(number)
+            return tracemalloc.get_traced_memory()[1]
+
+        with drawing(pager):
+            tracemalloc.start()
+            try:
+                opened = draw()
+                pager._control.search_state.text = "absent"
+                return opened, draw()
+            finally:
+                tracemalloc.stop()
+
+    # The first time any code runs, a coverage tool adds to its tables, and one which grows then takes hundreds of
+    # kilobytes at once. So the same is done with another pager first.
+    open_and_search(Pager(text, chop=chop))
+    opened, searched = open_and_search(Pager(text, chop=chop))
     assert max(opened, searched) < 800_000, (opened, searched)
 
 
