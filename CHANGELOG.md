@@ -1,3 +1,10 @@
+## 4.5.1 (TBD)
+
+- Bug Fixes
+    - Fixed tab completion of an argument whose `choices_provider` takes `arg_tokens` once a match
+      was typed in full. That match was left out as if it had already been used, so completing `red`
+      with the choices `red` and `reddish` turned it into `reddish`.
+
 ## 4.5.0 (2026-12-22)
 
 - Enhancements
