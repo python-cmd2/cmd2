@@ -100,6 +100,35 @@ back to `LEGACY` rendering elsewhere, including in dumb terminals (`TERM=dumb`, 
 shell), where prompt-toolkit itself shows no toolbar. Select `LEGACY` to always redraw the toolbar
 with the prompt, or `RESERVED` to require reserved rows and raise an error if unavailable.
 
+### Number of Toolbar Lines
+
+Reserved rendering keeps one terminal row for the toolbar. Set `bottom_toolbar_reserved_lines` to
+keep two or three, and return a line of content for each of them, separated by newlines:
+
+```py
+class App(cmd2.Cmd):
+    def __init__(self):
+        super().__init__(
+            bottom_toolbar_mode=cmd2.ToolbarMode.AUTO,
+            bottom_toolbar_reserved_lines=2,
+        )
+
+    def get_bottom_toolbar(self):
+        return "Connected to example.com\nF1 Help   F2 Refresh"
+```
+
+The number is fixed when the application is constructed, and does not follow the content. A toolbar
+with fewer lines leaves the other rows blank, and one with more has them cut off as described below.
+This keeps command output from moving up and down as the content changes.
+
+At least two rows are left for everything else, so three reserved rows need a terminal which is five
+rows tall. On a shorter one no rows are reserved and the toolbar is drawn with the prompt, as in
+`LEGACY` rendering, until the terminal is tall enough again.
+
+A value of `0` disables the toolbar, as `cmd2.ToolbarMode.OFF` does, and `bottom_toolbar_mode` is
+then `OFF`. `LEGACY` rendering does not use the number otherwise: it takes as many rows as the
+content needs.
+
 ### Customizing Toolbar Content
 
 You can customize the content of the toolbar by overriding the [cmd2.Cmd.get_bottom_toolbar][]
@@ -119,24 +148,25 @@ def get_bottom_toolbar(self) -> AnyFormattedText:
 
 ### Reserved Toolbar Overflow
 
-Reserved rendering currently reserves one terminal row. Each logical line is clipped to the terminal
-width; long lines do not wrap. A newline starts another logical line, which is omitted when there is
-no reserved row available. A leading newline therefore leaves an empty first line.
+In reserved rendering, each line of the content goes on a reserved row of its own and is clipped to
+the terminal width; long lines do not wrap. Only a newline starts another line, which is omitted
+when there is no reserved row left for it. A leading newline therefore leaves an empty first row.
 
 Whenever visible content is omitted, an ellipsis (`…`) appears in the rightmost column of the
 affected row. Omitted lines are indicated on the last reserved row. The indicator uses the toolbar's
-default style. For example, at a width of eight columns, `abcdefgh` fits unchanged, `abcdefghi`
-becomes `abcdefg…`, and `Ready\nDetails` becomes `Ready  …`. A leading newline displays spaces
-followed by `…`, rather than a completely blank toolbar. Overflow that nobody could have seen is not
-marked: trailing spaces, a trailing tab, and a trailing newline are dropped silently, so text padded
-to the terminal width or ending in a newline shows no indicator.
+default style. For example, at a width of eight columns, `abcdefgh` fits unchanged and `abcdefghi`
+becomes `abcdefg…`. With one reserved row, `Ready\nDetails` becomes `Ready  …`, and content which
+starts with a newline displays spaces followed by `…`, rather than a completely blank toolbar.
+Overflow that nobody could have seen is not marked: trailing spaces, a trailing tab, and a trailing
+newline are dropped silently, so text padded to the terminal width or ending in a newline shows no
+indicator.
 
 Widths are measured in terminal display columns, including wide and combining characters. Truncation
 never splits a wide character; it may leave a space before the ellipsis. Tabs expand to eight-column
 tab stops, and carriage returns are ignored. Control characters are displayed in caret notation, as
 `LEGACY` rendering displays them, rather than sent to the terminal: an escape character appears as
 `^[`. These rules apply to `RESERVED` and to `AUTO` when it selects reserved rendering. `LEGACY`
-retains prompt-toolkit's layout. The number of reserved rows is not yet configurable through `Cmd`.
+retains prompt-toolkit's layout.
 
 ### Refreshing the Toolbar
 

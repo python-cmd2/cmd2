@@ -39,7 +39,8 @@ such as the application name, current state, or even a real-time clock.
 - **Enablement**: Set `bottom_toolbar_mode=cmd2.ToolbarMode.AUTO` in the [cmd2.Cmd.__init__][]
   constructor.
 - **Customization**: Override the [cmd2.Cmd.get_bottom_toolbar][] method to return the content you
-  wish to display.
+  wish to display. Set `bottom_toolbar_reserved_lines` to `2` or `3` for a toolbar with
+  [more than one line](features/prompt.md#number-of-toolbar-lines).
 
 See the
 [getting_started.py](https://github.com/python-cmd2/cmd2/blob/main/examples/getting_started.py)

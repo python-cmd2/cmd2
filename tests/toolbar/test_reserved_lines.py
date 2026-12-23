@@ -1,0 +1,420 @@
+"""One, two and three reserved rows, through every change of the terminal's owner.
+
+The other modules take one row for granted. These tests are of what depends on how many there
+are: where the region ends, how short a terminal may be, that the rows are given up and taken
+back together, and that each line of the toolbar stays on the row which is its own.
+"""
+
+import re
+import signal
+import sys
+import threading
+from unittest import mock
+
+import pyte
+import pytest
+from prompt_toolkit.data_structures import Size
+from prompt_toolkit.shortcuts import PromptSession
+
+from cmd2 import command_toolbar
+from cmd2.toolbar_mode import ToolbarMode
+
+from .support import ApplicationHarness
+from .test_integration_terminal import EmulatedTerminal, resize, run_pager, wait_for
+
+COUNTS = [1, 2, 3]
+
+
+class Rows:
+    """An application with a number of reserved rows, on a terminal which the test can look at."""
+
+    def __init__(self, lines: int, rows: int = 24, *, mode: str = "reserved") -> None:
+        self.lines = lines
+        self.content = "\n".join(self.names)
+        self.harness = ApplicationHarness(mode=mode, rows=rows, toolbar=lambda: self.content, lines=lines)
+        self.app = self.harness.app
+        self.terminal = EmulatedTerminal(rows, self.harness.pipe.send_text)
+        self.harness.stream = self.harness.backend.stdout = self.app.stdout = self.terminal
+
+    @property
+    def names(self) -> list[str]:
+        """What the toolbar shows, one line for each row."""
+        return [f"BAR {number}" for number in range(1, self.lines + 1)]
+
+    @property
+    def shown(self) -> list[str]:
+        """The rows of the whole screen, without what pads them."""
+        return [row.rstrip() for row in self.terminal.screen.display]
+
+    @property
+    def band(self) -> list[str]:
+        """The rows at the bottom which are the toolbar's."""
+        return self.shown[-self.lines :]
+
+    @property
+    def scrolled_off(self) -> list[str]:
+        """The rows in the terminal's history."""
+        return ["".join(line[x].data for x in sorted(line)).rstrip() for line in self.terminal.screen.history.top]
+
+    def is_reserved(self, rows: int) -> bool:
+        """Whether exactly this many rows are withheld at the bottom of a terminal of this height, and are painted."""
+        display = self.app.reserved_toolbar.display
+        return (
+            self.terminal.screen.margins == pyte.screens.Margins(0, rows - self.lines - 1)
+            and display.geometry is not None
+            and display.geometry.reserved_rows == self.lines
+            and self.app.main_session.app.output.get_size().rows == rows - self.lines
+            and self.band == self.names
+        )
+
+    def write(self, text: str) -> None:
+        """Write as a command does."""
+        self.app.stdout.write(text)
+        self.app.stdout.flush()
+
+    def resize(self, rows: int, columns: int = 80) -> None:
+        """Resize during a command, and have the display hear of it now."""
+        resize(self.harness, self.terminal, rows, columns)
+        display = self.app._command_toolbar
+        display._call_in_ui(display.app._on_resize)
+
+    def read_prompt(self, text: str = "next") -> str:
+        """Answer a main prompt once the terminal has reported where it is."""
+        ui = self.app.main_session.app
+        sent = False
+
+        def ready(app) -> None:
+            nonlocal sent
+            if not sent and app.renderer._min_available_height > 0:
+                sent = True
+                self.harness.pipe.send_text(text + "\n")
+
+        ui.after_render += ready
+        watchdog = threading.Timer(5, self.harness.pipe.close)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            return self.app._read_raw_input("TEST> ", self.app.main_session)
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+            ui.after_render -= ready
+
+
+@pytest.fixture
+def make_rows():
+    """Make applications which are closed when the test is over."""
+    made: list[Rows] = []
+
+    def make(*args, **kwargs) -> Rows:
+        made.append(Rows(*args, **kwargs))
+        return made[-1]
+
+    yield make
+    for rows in made:
+        rows.harness.close()
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+class TestOwners:
+    def test_prompts_and_commands_leave_the_rows_alone(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            for _ in range(2):
+                assert rows.read_prompt() == "next"
+                assert rows.is_reserved(24)
+                with rows.app._command_toolbar_context():
+                    rows.write("".join(f"out {number}\n" for number in range(40)))
+                    assert rows.is_reserved(24)
+                    assert rows.shown[24 - lines - 2] == "out 39"
+        # All of them are given back, and none was ever scrolled up into the output
+        assert rows.terminal.screen.margins is None
+        assert not [row for row in rows.shown + rows.scrolled_off if "BAR" in row]
+        assert [row for row in rows.scrolled_off + rows.shown if row.startswith("out")] == [
+            f"out {number}" for number in range(40)
+        ] * 2
+
+    def test_output_which_ends_without_a_newline_is_kept_above_the_next_prompt(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            with rows.app._command_toolbar_context():
+                rows.write("out\n" * (24 - lines - 1) + "PARTIAL")
+                assert rows.shown[24 - lines - 1] == "PARTIAL"
+            rows.read_prompt()
+            assert "PARTIAL" in rows.shown[: 24 - lines]
+            assert rows.is_reserved(24)
+
+    @pytest.mark.parametrize("kind", ["input", "secret", "select"])
+    def test_a_prompt_of_a_command_keeps_them(self, make_rows, lines, kind) -> None:
+        rows = make_rows(lines)
+        seen = []
+
+        def ready(app) -> None:
+            if not seen and app.renderer._min_available_height > 0:
+                seen.append(rows.is_reserved(24))
+                rows.harness.pipe.send_text("1\r")
+
+        def make_session(*args, **kwargs):
+            session = PromptSession(*args, **kwargs)
+            session.app.after_render += ready
+            return session
+
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            watchdog = threading.Timer(5, rows.harness.pipe.close)
+            watchdog.start()
+            try:
+                if kind == "select":
+                    create = command_toolbar.Application.__init__
+
+                    def init(app, *args, **kwargs) -> None:
+                        create(app, *args, **kwargs)
+                        app.after_render += ready
+
+                    with mock.patch.object(command_toolbar.Application, "__init__", init):
+                        assert rows.app.select(["one", "two"]) == "one"
+                else:
+                    with mock.patch("cmd2.cmd2.PromptSession", make_session):
+                        ask = rows.app.read_input if kind == "input" else rows.app.read_secret
+                        assert ask("Value: ") == "1"
+            finally:
+                watchdog.cancel()
+                watchdog.join()
+            assert seen == [True]
+            assert wait_for(lambda: rows.is_reserved(24))
+
+    def test_the_pager_gives_them_back(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        sizes = []
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write("before\n")
+
+            def look() -> None:
+                sizes.append(rows.app.main_session.app.output.get_size())
+                # The pager has the whole screen, and draws the same toolbar below its text
+                assert rows.terminal.screen.margins is None
+                assert rows.band == rows.names
+
+            assert run_pager(rows.harness, rows.terminal, while_open=look)
+            assert sizes == [Size(rows=24, columns=80)]
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("after\n")
+            assert rows.is_reserved(24)
+
+    @pytest.mark.parametrize("cursor_reported", [True, False])
+    @pytest.mark.parametrize("end", ["", "\n"])
+    def test_text_which_fits_above_them_opens_no_pager(self, make_rows, lines, end, cursor_reported) -> None:
+        """They are left out of the terminal's size, and are not to be left out twice.
+
+        One row is kept for the text's first line, which may continue an unfinished one, and one
+        for the cursor if the text ends in a newline.
+        """
+        rows = make_rows(lines)
+        fits = 24 - lines - 1 - len(end)
+        text = [f"line {number:02d}" for number in range(fits + 1)]
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            display = rows.app._command_toolbar
+            with (
+                mock.patch.object(command_toolbar, "Pager", side_effect=ValueError("a pager opens")),
+                mock.patch.object(type(display.app.renderer), "height_is_known", cursor_reported),
+            ):
+                assert display.page("\n".join(text[:fits]) + end, chop=False)
+                assert rows.shown[:fits] == text[:fits]
+                assert rows.is_reserved(24)
+                with pytest.raises(ValueError, match="a pager opens"):
+                    display.page("\n".join(text) + end, chop=False)
+
+    def test_another_program_gets_all_of_the_screen(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write("before\n")
+            with rows.app.suspend_bottom_toolbar():
+                assert rows.terminal.screen.margins is None
+                assert not [row for row in rows.shown if "BAR" in row]
+                # It scrolls the whole screen, and leaves the cursor on the last row
+                rows.terminal.write("".join(f"guest {number}\n" for number in range(30)) + "guest end")
+            assert wait_for(lambda: rows.is_reserved(24))
+            assert rows.shown[24 - lines - 1] == "guest end"
+            assert not [row for row in rows.scrolled_off if "BAR" in row]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX job control")
+    def test_ctrl_z_gives_them_to_the_shell(self, make_rows, monkeypatch, lines) -> None:
+        rows = make_rows(lines)
+        rows.app.main_session.enable_suspend = True
+        stopped = threading.Event()
+        seen = []
+
+        def stop_process(pid: int, sig: int) -> None:
+            seen.append((sig, rows.terminal.screen.margins, [row for row in rows.shown if "BAR" in row]))
+            # The window can be another size by the time the job is resumed
+            resize(rows.harness, rows.terminal, 12, 80)
+            stopped.set()
+
+        monkeypatch.setattr("cmd2.command_toolbar.os.kill", stop_process)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.harness.pipe.send_text("\x1a")
+            assert stopped.wait(5)
+            rows.app._command_toolbar._call_in_ui(lambda: None)
+            assert seen == [(signal.SIGTSTP, None, [])]
+            assert wait_for(lambda: rows.is_reserved(12))
+
+    @pytest.mark.parametrize("error", [None, KeyboardInterrupt, SystemExit])
+    def test_they_are_given_back_however_the_loop_ends(self, make_rows, lines, error) -> None:
+        rows = make_rows(lines)
+
+        def run() -> None:
+            with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+                rows.write("done\n")
+                if error is not None:
+                    raise error
+
+        if error is None:
+            run()
+        else:
+            with pytest.raises(error):
+                run()
+        assert rows.terminal.screen.margins is None
+        assert [row for row in rows.shown if row] == ["done"]
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+class TestHeights:
+    """Two rows have to be left for everything else, or none are reserved: never fewer than asked for."""
+
+    @pytest.mark.parametrize("left", [1, 2, 3])
+    def test_a_loop_on_a_short_terminal(self, make_rows, lines, left) -> None:
+        rows = make_rows(lines, lines + left)
+        with rows.app._reserved_toolbar_context():
+            assert rows.app.reserved_toolbar.is_active is (left >= 2)
+            rows.read_prompt()
+            with rows.app._command_toolbar_context():
+                rows.write("one\ntwo\n")
+                if left >= 2:
+                    assert rows.is_reserved(lines + left)
+                else:
+                    assert rows.terminal.screen.margins is None
+                    assert rows.app.main_session.app.output.get_size().rows == lines + left
+        assert rows.terminal.screen.margins is None
+
+    @pytest.mark.parametrize("partial", ["", "PARTIAL"])
+    def test_a_command_on_a_terminal_which_shrinks_and_grows(self, make_rows, lines, partial) -> None:
+        rows = make_rows(lines, lines + 3)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write(partial)
+            for left in (2, 1, 2, 3, 1, 3, 20, 1, 2):
+                rows.resize(lines + left)
+                assert rows.app.reserved_toolbar.is_active is (left >= 2)
+                if left >= 2:
+                    assert wait_for(lambda left=left: rows.is_reserved(lines + left))
+                else:
+                    assert rows.terminal.screen.margins is None
+                if partial:
+                    assert any(row.startswith(partial) for row in rows.shown)
+            rows.write(" COMPLETE\n")
+            assert any(row.startswith(partial + " COMPLETE") for row in rows.shown)
+            assert rows.is_reserved(lines + 2)
+
+    @pytest.mark.parametrize("ahead", ["", "late", "late\n"])
+    @pytest.mark.parametrize("height", [25, 30])
+    def test_a_taller_window_keeps_nothing_of_the_old_rows(self, make_rows, lines, height, ahead) -> None:
+        """They are above the new ones, or partly under them, and output goes on from where it was.
+
+        A terminal sets its scroll region back to the whole screen when it is resized, so a line
+        which the command writes before cmd2 hears of it leaves the cursor on the first old row.
+        """
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            before = "".join(f"out {number}\n" for number in range(40))
+            rows.write(before)
+            resize(rows.harness, rows.terminal, height, 80)
+            rows.write(ahead)
+            display = rows.app._command_toolbar
+            display._call_in_ui(display.app._on_resize)
+            assert wait_for(lambda: rows.is_reserved(height))
+            rows.write("end\n")
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == (before + ahead + "end").split("\n")
+
+    def test_a_width_alone_clips_each_line_again(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        rows.content = "\n".join(f"{name} " + "x" * 40 for name in rows.names)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.band == rows.content.split("\n"))
+            rows.resize(24, 20)
+            assert wait_for(lambda: rows.band == [f"{name} " + "x" * 13 + "…" for name in rows.names])
+            assert rows.terminal.screen.margins == pyte.screens.Margins(0, 24 - lines - 1)
+            rows.resize(24, 80)
+            assert wait_for(lambda: rows.band == rows.content.split("\n"))
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+class TestContent:
+    """How many rows there are is the setting's to say. What the toolbar shows changes only what is on them."""
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ("", ["", "", ""]),
+            ("a", ["a", "", ""]),
+            ("a\n", ["a", "", ""]),
+            ("a\nb\nc", ["a", "b", "c"]),
+            ("a\n\nc", ["a", "", "c"]),
+            ("\nb", ["", "b", ""]),
+            ("a\nb\nc\nd", ["a", "b", "c"]),
+            ("a\nb\nc\n", ["a", "b", "c"]),
+            # The terminal emulator keeps an accent with its letter as the one character they make
+            ("広" * 41 + "\n" + "e\u0301" * 80, ["広" * 39 + " …", "\xe9" * 80, ""]),
+        ],
+    )
+    def test_each_line_has_its_own_row(self, make_rows, lines, content, expected) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert rows.is_reserved(24)
+            written = len(rows.terminal.getvalue())
+            rows.content = content
+            rows.app.reserved_toolbar.refresh()
+            band = expected[:lines]
+            if any(content.split("\n")[lines:]) and not band[-1].endswith("…"):
+                # There are more lines than rows, which is marked at the right of the last row
+                band[-1] = band[-1].ljust(79) + "…"
+            assert rows.band == band
+            assert rows.terminal.screen.margins == pyte.screens.Margins(0, 24 - lines - 1)
+            # The region was not so much as installed again
+            assert not re.search(r"\x1b\[[0-9;]*r", rows.terminal.getvalue()[written:])
+
+    def test_the_mode_which_draws_with_the_prompt_ignores_the_count(self, make_rows, lines) -> None:
+        rows = make_rows(lines, mode="legacy")
+        rows.content = "one\ntwo"
+        seen = []
+        ui = rows.app.main_session.app
+        ui.after_render += lambda _app: seen.append(rows.shown[-3:])
+        with rows.app._reserved_toolbar_context():
+            assert rows.app.reserved_toolbar is None
+            rows.read_prompt()
+        assert ["", "one", "two"] in seen
+        assert rows.terminal.screen.margins is None
+
+
+class TestNoLines:
+    @pytest.mark.parametrize("mode", list(ToolbarMode))
+    def test_there_is_no_toolbar_at_all(self, mode) -> None:
+        """In no mode is the callback called, a row reserved, or a command given a display.
+
+        That includes the mode which refuses to start where it cannot reserve rows. It was asked
+        to reserve none.
+        """
+        harness = ApplicationHarness(mode=mode, lines=0)
+        try:
+            app = harness.app
+            # The harness gives the application a session of its own. This one is as Cmd makes it.
+            app.main_session = PromptSession(input=harness.pipe, output=harness.backend, bottom_toolbar=None)
+            with (
+                mock.patch.object(app, "get_bottom_toolbar") as get_bottom_toolbar,
+                app._reserved_toolbar_context(),
+                app._command_toolbar_context(),
+            ):
+                assert app.reserved_toolbar is None
+                assert app._command_toolbar is None
+                app.poutput("out")
+            assert not get_bottom_toolbar.called
+            assert harness.written() == "out\n"
+        finally:
+            harness.close()

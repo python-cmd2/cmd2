@@ -13,6 +13,9 @@
       as in 4.5.0, which `LEGACY` always does. `RESERVED` raises a `ValueError` where rows cannot be
       reserved. Reserved rendering is experimental. See the
       [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
+    - Added a `bottom_toolbar_reserved_lines` parameter to `Cmd`, for reserved rendering of a
+      toolbar with up to three lines. The default is `1`, and `0` disables the toolbar. See
+      [Number of Toolbar Lines](docs/features/prompt.md#number-of-toolbar-lines).
     - With reserved rendering, `Cmd.select()` keeps the toolbar visible while it waits, as
       `Cmd.read_input()` and `Cmd.read_secret()` do.
     - With reserved rendering, Ctrl-Z gives the reserved rows back to the shell before the process
@@ -69,9 +72,9 @@
     - A reserved toolbar started in a terminal below the minimum height now activates when the
       terminal grows, including during a quiet command.
     - Reserved bottom toolbars now indicate clipped content with a right-edge ellipsis (`…`). Long
-      lines are truncated without wrapping, and newlines beyond the reserved row are indicated
-      instead of silently hiding content, including when the first line is empty. Trailing
-      whitespace and a trailing newline are not marked, since nothing visible is lost.
+      lines are truncated without wrapping, and lines beyond the reserved rows are indicated instead
+      of silently hiding content, including when the first line is empty. Trailing whitespace and a
+      trailing newline are not marked, since nothing visible is lost.
     - Reserved bottom toolbars display control characters in caret notation, as legacy rendering
       does, instead of sending them to the terminal.
     - Resizing the terminal while a reserved toolbar is active now reinstalls the reserved rows for

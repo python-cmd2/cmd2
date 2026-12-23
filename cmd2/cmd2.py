@@ -188,7 +188,7 @@ from .styles import Cmd2Style
 from .theme import get_pt_theme
 from .toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
 from .toolbar.selection import select_toolbar_mode
-from .toolbar_mode import ToolbarMode, _validate_toolbar_mode
+from .toolbar_mode import ToolbarMode, _validate_reserved_lines, _validate_toolbar_mode
 from .types import (
     BoundCommandFunc,
     BoundCompleter,
@@ -558,6 +558,7 @@ class Cmd:
         auto_load_commands: bool = False,
         auto_suggest: bool = True,
         bottom_toolbar_mode: ToolbarMode = ToolbarMode.OFF,
+        bottom_toolbar_reserved_lines: int = 1,
         complete_in_thread: bool = True,
         command_sets: Iterable[CommandSet[Any]] | None = None,
         enable_rprompt: bool = False,
@@ -616,6 +617,13 @@ class Cmd:
                                     rendering only on qualified terminals and falls back
                                     silently. Reserved rendering is experimental and not yet a
                                     supported configuration.
+        :param bottom_toolbar_reserved_lines: how many terminal rows reserved rendering keeps for the
+                                              toolbar, from 0 to 3. Each line of the toolbar's
+                                              content goes on a row of its own. The number does not
+                                              change with the content, and does not apply to legacy
+                                              rendering, which takes as many rows as the content
+                                              needs. ``0`` disables the toolbar, as
+                                              ``ToolbarMode.OFF`` does.
         :param enable_rprompt: if ``True``, enables a right prompt while at the main prompt.
                                Override ``get_rprompt()`` to define its content.
         :param include_ipy: should the "ipy" command be included for an embedded IPython shell
@@ -751,6 +759,10 @@ class Cmd:
         # How the bottom toolbar is rendered. Validated here rather than at the first prompt
         # so that a typo fails where it was written.
         self._bottom_toolbar_mode = _validate_toolbar_mode(bottom_toolbar_mode)
+        self._bottom_toolbar_reserved_lines = _validate_reserved_lines(bottom_toolbar_reserved_lines)
+        if not self._bottom_toolbar_reserved_lines:
+            # A toolbar with no lines is no toolbar. The mode alone says so from here on.
+            self._bottom_toolbar_mode = ToolbarMode.OFF
         self._reserved_toolbar: ReservedToolbar | None = None
         # A command display whose thread did not stop when it was asked to. It still owns the
         # terminal, so nothing may be handed the terminal until it lets go.
@@ -1825,9 +1837,21 @@ class Cmd:
         the command loop, so changing this while one is running would leave the terminal and
         the setting describing different things.
 
-        :return: the mode this application was constructed with
+        :return: the mode this application was constructed with, or ``ToolbarMode.OFF`` if it was
+            constructed with no lines for the toolbar
         """
         return self._bottom_toolbar_mode
+
+    @property
+    def bottom_toolbar_reserved_lines(self) -> int:
+        """How many terminal rows reserved rendering keeps for the bottom toolbar.
+
+        Read-only after construction, for the reason :attr:`bottom_toolbar_mode` is.
+
+        :return: the number this application was constructed with, whether or not its toolbar is
+            enabled and has them reserved
+        """
+        return self._bottom_toolbar_reserved_lines
 
     @property
     def allow_style(self) -> ru.AllowStyle:
@@ -2592,9 +2616,10 @@ class Cmd:
         your application. This could be information like the application name, current state,
         or even a real-time clock.
 
-        Reserved rendering uses one row and clips each logical line without wrapping. An
-        ellipsis in the rightmost column indicates omitted text or lines after a newline.
-        Widths are measured in terminal columns; wide characters are never split.
+        Reserved rendering uses as many rows as ``bottom_toolbar_reserved_lines`` says, whatever
+        this returns. Each line of the content goes on a row of its own, and is clipped without
+        wrapping. An ellipsis in the rightmost column indicates omitted text, or on the last row
+        omitted lines. Widths are measured in terminal columns; wide characters are never split.
 
         During command execution this callback runs in a background UI thread. Protect shared
         state with a lock when necessary, but never hold that lock in a command while it prompts
@@ -2748,9 +2773,9 @@ class Cmd:
         session in use *now*: a caller may have replaced ``main_session`` since, and the
         terminal it renders to is what decides whether a reservation is possible.
 
-        A refused reservation is not a refused loop. Below the two-row floor there is nothing
-        to reserve and the toolbar renders natively, which is why the object is kept even when
-        it is inactive -- the terminal can grow back.
+        A refused reservation is not a refused loop. A terminal which would be left with fewer
+        than two rows for everything else has none reserved, and the toolbar renders natively,
+        which is why the object is kept even when it is inactive -- the terminal can grow back.
         """
         mode, _reason = select_toolbar_mode(
             self._bottom_toolbar_mode,
@@ -2763,7 +2788,11 @@ class Cmd:
             yield
             return
 
-        toolbar = ReservedToolbar(self.main_session, lambda: self.main_session.bottom_toolbar)
+        toolbar = ReservedToolbar(
+            self.main_session,
+            lambda: self.main_session.bottom_toolbar,
+            reserved_rows=self._bottom_toolbar_reserved_lines,
+        )
         try:
             # Another thread can have a pager open in a display of its own, which has borrowed the application
             # that the reservation is bound to. No other can start once there is a reservation.
