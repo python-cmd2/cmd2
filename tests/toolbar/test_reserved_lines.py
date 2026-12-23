@@ -17,6 +17,7 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.shortcuts import PromptSession
 
 from cmd2 import command_toolbar
+from cmd2 import rich_utils as ru
 from cmd2.toolbar_mode import ToolbarMode
 
 from .support import ApplicationHarness
@@ -586,3 +587,71 @@ class TestLostRegion:
             assert rows.band == rows.names
             expected = [*(str(number) for number in range(40)), "TEST> next"]
             assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == expected
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+class TestResizedBeforeAPrompt:
+    """The display of the command has stopped, and that of the prompt has not started: nothing else looks at the size.
+
+    A hook which runs as a command ends writes then, and so does a command which has no display.
+    """
+
+    @pytest.mark.parametrize(("height", "width"), [(30, 80), (16, 80), (24, 60), (30, 60), (16, 100)])
+    @pytest.mark.parametrize("output", ["", "partial", "done\n"])
+    def test_nothing_is_written_over(self, make_rows, lines, height, width, output) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            assert rows.read_prompt() == "next"
+            with rows.app._command_toolbar_context():
+                rows.write("".join(f"{number}\n" for number in range(30)))
+                rows.write(output)
+            resize(rows.harness, rows.terminal, height, width)
+            if output != "partial":
+                rows.terminal.write("".join(f"hook {number}\n" for number in range(8)))
+            assert rows.read_prompt() == "next"
+            assert rows.is_reserved(height)
+            assert rows.band == rows.names
+            hook = [] if output == "partial" else [f"hook {number}" for number in range(8)]
+            expected = ["TEST> next", *(str(number) for number in range(30)), *output.split(), *hook, "TEST> next"]
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row and "BAR" not in row] == expected
+
+    def test_a_terminal_which_became_too_short(self, make_rows, lines) -> None:
+        """The prompt has all of it, and what was written is kept. Once it is taller again there is a toolbar."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            with rows.app._command_toolbar_context():
+                rows.write("one\n")
+            resize(rows.harness, rows.terminal, lines + 1, 80)
+            assert rows.read_prompt() == "next"
+            assert rows.terminal.screen.margins is None
+            resize(rows.harness, rows.terminal, 24, 80)
+            assert rows.read_prompt() == "next"
+            assert rows.is_reserved(24)
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row and "BAR" not in row] == [
+                "one",
+                "TEST> next",
+                "TEST> next",
+            ]
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+def test_the_toolbar_has_no_colors_once_there_are_to_be_none(make_rows, monkeypatch, lines) -> None:
+    """The text is the same, so all which can have it drawn again is the setting."""
+    monkeypatch.setattr(ru, "ALLOW_STYLE", ru.AllowStyle.ALWAYS)
+    rows = make_rows(lines)
+    rows.content = [("fg:ansired", rows.content)]
+    screen = rows.terminal.screen
+
+    def colors() -> set[str]:
+        return {screen.buffer[row][column].fg for row in range(24 - lines, 24) for column in range(5)}
+
+    with rows.app._reserved_toolbar_context():
+        assert rows.read_prompt() == "next"
+        assert colors() == {"red"}
+        rows.app.allow_style = ru.AllowStyle.NEVER
+        assert rows.read_prompt() == "next"
+        assert colors() == {"default"}
+        assert rows.band == rows.names
+        rows.app.allow_style = ru.AllowStyle.ALWAYS
+        assert rows.read_prompt() == "next"
+        assert colors() == {"red"}

@@ -890,7 +890,7 @@ class TestReviewRegressions:
         assert harness.display.lease_depth == 1
 
         harness.size = Size(rows=24, columns=40)
-        harness.bridge._reconfigure_if_resized()
+        harness.bridge.reconfigure_if_resized()
         assert harness.display.is_reserved
         assert harness.display.geometry is not None
         assert harness.display.geometry.physical_rows == 24
@@ -901,7 +901,7 @@ class TestReviewRegressions:
         harness = Harness(rows=24)
         harness.resize(2)
         assert harness.display.geometry is None
-        harness.bridge._reconfigure_if_resized()
+        harness.bridge.reconfigure_if_resized()
         assert harness.display.geometry is None
 
     def test_recovery_refuses_an_anchor_outside_the_usable_region(self) -> None:
@@ -1050,8 +1050,8 @@ class TestReviewRegressionsRoundTwo:
         harness = Harness()
         original = harness.bridge._initialize_renderer
 
-        def watched(policy: Any, origin: int) -> None:
-            original(policy, origin)
+        def watched(origin: int) -> None:
+            original(origin)
             seen.append(harness.bridge.needs_resynchronization)
 
         harness.bridge._initialize_renderer = watched  # type: ignore[method-assign]

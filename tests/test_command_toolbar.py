@@ -5801,6 +5801,50 @@ def test_command_toolbar_suspension_does_not_hand_over_a_terminal_it_still_owns(
         blocked.set()
 
 
+def test_finalization_hooks_run_though_the_display_does_not_stop(toolbar_app, monkeypatch, capsys) -> None:
+    """Such as one which closes a file or a connection. They need no terminal, and later commands have theirs as well."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    restored = mock.Mock()
+    monkeypatch.setattr(app, "_restore_terminal_settings", restored)
+    finalized = []
+
+    def hook(data: cmd2.plugin.CommandFinalizationData) -> cmd2.plugin.CommandFinalizationData:
+        finalized.append(data.statement.command)
+        return data
+
+    app.register_cmdfinalization_hook(hook)
+    try:
+        with app._command_toolbar_context():
+            _block_the_display(app, blocked)
+            assert app.onecmd_plus_hooks("set") is False
+            assert "did not stop" in capsys.readouterr().err
+            assert app.onecmd_plus_hooks("quit") is True
+            assert capsys.readouterr().err == ""
+        assert finalized == ["set", "quit"]
+        # The display still reads keys from the terminal
+        restored.assert_not_called()
+    finally:
+        blocked.set()
+
+
+def test_a_finalization_hook_which_finds_the_display_does_not_stop_runs_once(toolbar_app, monkeypatch, capsys) -> None:
+    """An error of its own is reported as any other of a hook's is."""
+    app, _, _ = toolbar_app
+    finalized = []
+
+    def hook(data: cmd2.plugin.CommandFinalizationData) -> cmd2.plugin.CommandFinalizationData:
+        finalized.append(data.statement.command)
+        raise command_toolbar._DisplayStillRunningError("the hook's own")
+
+    app.register_cmdfinalization_hook(hook)
+    with app._command_toolbar_context():
+        app.onecmd_plus_hooks("set")
+    assert finalized == ["set"]
+    assert "the hook's own" in capsys.readouterr().err
+
+
 def test_command_toolbar_that_would_not_stop_is_not_used_again(toolbar_app, monkeypatch) -> None:
     """The surviving thread outlives this display object, so the refusal has to as well."""
     app, _, _ = toolbar_app

@@ -228,7 +228,7 @@ class ReservedToolbar:
                 display=display,
                 lock=self._lock,
                 style=app.renderer.style,
-                color_depth=app.color_depth,
+                color_depth=lambda: app.color_depth,
                 default_style="class:bottom-toolbar",
                 text_style="class:bottom-toolbar class:bottom-toolbar.text",
             )
@@ -324,14 +324,19 @@ class ReservedToolbar:
         two looks at its size. Writing only what changed would leave most of the toolbar missing until
         the next resize.
 
+        If the terminal has been resized since something last looked at its size, as while a hook ran
+        after the command, the rows are taken where they are now. The toolbar is drawn there with the
+        prompt.
+
         :return: whether the prompt is drawn above reserved rows, which can have been given up just now
         """
         bridge, display, painter = self.bridge, self._display, self._painter
         if bridge is None or display is None or painter is None:
             return False
-        bridge.finish_command_output()
         try:
             with self._lock.transaction("renew the reserved rows"):
+                bridge.reconfigure_if_resized()
+                bridge.finish_command_output()
                 display.renew_region()
                 painter.repaint()
         except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
@@ -518,15 +523,19 @@ class ReservedToolbar:
     def _paint_once(self) -> bool:
         """Evaluate the content and paint it, letting any failure out.
 
+        Not while a command has the cursor saved, which painting would lose for it: see
+        :attr:`PromptToolkitBridge.command_saved_the_cursor`.
+
         :return: whether anything was written
         """
-        painter = self._painter
-        if painter is None:
+        bridge, painter = self._bridge, self._painter
+        if bridge is None or painter is None:
             return False
         prepared = painter.prepare(self.content)
         if prepared is None:
             return False
-        return painter.paint(prepared)
+        with self._lock.transaction("paint", generation=prepared.generation):
+            return not bridge.command_saved_the_cursor and painter.paint(prepared)
 
     def _paint_failed(self, error: BaseException) -> None:
         """Decide after a failed paint whether the reservation can continue.
@@ -586,7 +595,9 @@ class ReservedToolbar:
         self._bound_output = None
         self._original_app_output = None
         self._original_renderer_output = None
-        display.release()
+        # Another thread can be writing: the output of its command, or a toolbar which it had prepared
+        with self._lock.transaction("release"):
+            display.release()
         if self.stopped_handler is not None:
             self.stopped_handler()
 

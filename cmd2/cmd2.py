@@ -2653,7 +2653,7 @@ class Cmd:
         returned, a subprocess that finally exited -- and once it has, the terminal is ours
         again and this stops refusing.
 
-        :raises RuntimeError: while the surviving display still holds the terminal
+        :raises _DisplayStillRunningError: while the surviving display still holds the terminal
         """
         display = self._display_holding_terminal
         if display is None:
@@ -2664,7 +2664,7 @@ class Cmd:
             # application still dressed as the command display.
             self._display_holding_terminal = None
             return
-        raise RuntimeError("the bottom toolbar's display has not released the terminal")
+        raise command_toolbar._DisplayStillRunningError("the bottom toolbar's display has not released the terminal")
 
     def _await_terminal_ownership(self) -> bool:
         """Wait for a display that would not stop to release the terminal before the main prompt.
@@ -2806,18 +2806,32 @@ class Cmd:
             reserved_rows=self._bottom_toolbar_reserved_lines,
         )
         toolbar.message_handler = self._show_toolbar_message
-        try:
+
+        def stop() -> None:
+            try:
+                toolbar.stop()
+            finally:
+                self._reserved_toolbar = None
+
+        # Stopped under protection. A Ctrl-C which cut that short could leave the shell with a scroll region.
+        finish = self._display_protection.finishing(stop)
+        with finish, finish:
             # Another thread can have a pager open in a display of its own, which has borrowed the application
             # that the reservation is bound to. No other can start once there is a reservation.
             with self._suspend_pager_display():
                 self._reserved_toolbar = toolbar
                 toolbar.start()
             yield
-        finally:
-            try:
-                toolbar.stop()
-            finally:
-                self._reserved_toolbar = None
+
+    def _begin_prompt_above_reserved_rows(self, reserved: ReservedToolbar) -> bool:
+        """Have the terminal ready for a prompt, and tell whether it is drawn above reserved rows.
+
+        A Ctrl-C which cut this short could leave the terminal's lock held, which the thread of the next
+        command's display waits for, or the rows not reserved. This calls nothing of the application's which could
+        take long, so none is needed.
+        """
+        with self._display_protection:
+            return reserved.begin_prompt()
 
     @contextlib.contextmanager
     def _suspend_pager_display(self, *, close: bool = True) -> Generator[None]:
@@ -4133,9 +4147,22 @@ class Cmd:
         if threading.current_thread() is threading.main_thread():
             # The command loop runs here, and a prompt is what comes next. Nothing else is to have the terminal by then.
             # The prompt uses the reserved rows as well, so they are not given back.
-            with self._quiesce_bottom_toolbar():
-                self._restore_terminal_settings()
-                return self._call_cmdfinalization_hooks(stop, statement)
+            known = self._display_holding_terminal is not None
+            quiet = False
+            try:
+                with self._quiesce_bottom_toolbar():
+                    quiet = True
+                    self._restore_terminal_settings()
+                    return self._call_cmdfinalization_hooks(stop, statement)
+            except command_toolbar._DisplayStillRunningError as exc:
+                if quiet:
+                    # An error of a hook's, or of the display which was to go on after them
+                    raise
+                # The display keeps the terminal, whose settings are left as they are. The hooks may have a file or a
+                # connection to close, and need no terminal for it.
+                if not known:
+                    self.perror(f"Disabling the bottom toolbar during commands: {exc}")
+            return self._call_cmdfinalization_hooks(stop, statement)
 
         # The terminal is not this thread's to take. A toolbar which another thread's command shows stays, and so does a
         # pager which someone is reading. A display sets the terminal back as it stops, and none starts while the
@@ -4802,7 +4829,7 @@ class Cmd:
         reserved = self._reserved_toolbar
         owns_the_reservation = session is self.main_session or (reserved is not None and reserved.can_manage(session))
         with self._quiesce_bottom_toolbar() if owns_the_reservation else self.suspend_bottom_toolbar():
-            if owns_the_reservation and reserved is not None and reserved.begin_prompt():
+            if owns_the_reservation and reserved is not None and self._begin_prompt_above_reserved_rows(reserved):
                 with reserved.prompt_session(session):
                     return self._read_raw_input_now(prompt, session, **prompt_kwargs)
             return self._read_raw_input_now(prompt, session, **prompt_kwargs)
@@ -6025,7 +6052,11 @@ class Cmd:
                         self._select_app_session = app_session
                         try:
                             reserved = self._reserved_toolbar
-                            if reserved is not None and reserved.can_manage(self.main_session) and reserved.begin_prompt():
+                            if (
+                                reserved is not None
+                                and reserved.can_manage(self.main_session)
+                                and self._begin_prompt_above_reserved_rows(reserved)
+                            ):
                                 # ChoiceInput.prompt() constructs and runs in one step. Binding
                                 # its application first gives the initial frame reserved geometry.
                                 selection = ChoiceInput(

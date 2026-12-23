@@ -446,6 +446,69 @@ class TestResizeSignal:
         assert during == [before]
         assert signal.getsignal(signal.SIGWINCH) is before
 
+    def test_a_suspension_on_another_thread_leaves_no_handler_behind(self, terminal_harness) -> None:
+        """That thread cannot put back what the main one installed, and the next command would add its own to it."""
+        harness, _ = terminal_harness
+        app = harness.app
+        before = signal.getsignal(signal.SIGWINCH)
+        installed: list[Any] = []
+
+        def suspend() -> None:
+            with app.suspend_bottom_toolbar():
+                pass
+
+        with app._reserved_toolbar_context():
+            for _ in range(2):
+                with app._command_toolbar_context():
+                    for _ in range(2):
+                        installed.append(signal.getsignal(signal.SIGWINCH))
+                        thread = threading.Thread(target=suspend)
+                        thread.start()
+                        thread.join(timeout=5)
+                        # The toolbar is displayed again, and still hears of a resize
+                        assert signal.getsignal(signal.SIGWINCH) == installed[-1]
+                        with app.suspend_bottom_toolbar():
+                            assert signal.getsignal(signal.SIGWINCH) is before
+                assert signal.getsignal(signal.SIGWINCH) is before
+        assert before not in installed
+
+    @pytest.mark.parametrize("last", ["the other thread", "the main thread", "neither"])
+    def test_a_suspension_shared_with_another_thread_leaves_none_either(self, terminal_harness, last) -> None:
+        """The last of the two to be done has the toolbar displayed again, unless the command ends before."""
+        harness, _ = terminal_harness
+        app = harness.app
+        suspended, go_on = threading.Event(), threading.Event()
+        heard: list[int] = []
+
+        def suspend() -> None:
+            with app.suspend_bottom_toolbar():
+                suspended.set()
+                go_on.wait(5)
+
+        thread = threading.Thread(target=suspend)
+        before = signal.signal(signal.SIGWINCH, lambda signum, _frame: heard.append(signum))
+        try:
+            earlier = signal.getsignal(signal.SIGWINCH)
+            with app._reserved_toolbar_context():
+                with app._command_toolbar_context():
+                    thread.start()
+                    assert suspended.wait(5)
+                    if last != "neither":
+                        with app.suspend_bottom_toolbar():
+                            if last == "the main thread":
+                                go_on.set()
+                                thread.join(5)
+                        go_on.set()
+                        thread.join(5)
+                        assert app._command_toolbar.is_active
+                    signal.raise_signal(signal.SIGWINCH)
+                    assert heard == [signal.SIGWINCH]
+                assert signal.getsignal(signal.SIGWINCH) is earlier
+        finally:
+            go_on.set()
+            thread.join(5)
+            signal.signal(signal.SIGWINCH, before)
+
 
 class TestResize:
     """A resize during a command reaches a display off the main thread through the size poll.
@@ -1778,6 +1841,60 @@ class TestCtrlC:
             assert app._command_toolbar.is_active
             assert free_for_another_thread(reserved.lock)
 
+    @pytest.fixture
+    def interrupted_lock(self, terminal_harness, monkeypatch):
+        """Have a Ctrl-C arrive once the terminal's lock is held, and before anything is there to let go of it."""
+
+        def interrupt(lock) -> list[bool]:
+            interrupted: list[bool] = []
+            real = lock._lock
+
+            def acquire(*args: Any, **kwargs: Any) -> bool:
+                taken = real.acquire(*args, **kwargs)
+                if not interrupted and threading.current_thread() is threading.main_thread():
+                    interrupted.append(True)
+                    signal.raise_signal(signal.SIGINT)
+                return taken
+
+            monkeypatch.setattr(lock, "_lock", SimpleNamespace(acquire=acquire, release=real.release))
+            return interrupted
+
+        return interrupt
+
+    @pytest.mark.usefixtures("cmd2_handler")
+    @pytest.mark.parametrize("ask", ["prompt", "select"])
+    def test_the_rows_are_taken_again_whole_as_a_prompt_begins(self, terminal_harness, interrupted_lock, ask) -> None:
+        harness, terminal = terminal_harness
+        app = harness.app
+        with app._reserved_toolbar_context():
+            region = terminal.screen.margins
+            interrupted = interrupted_lock(app.reserved_toolbar.lock)
+            if ask == "prompt":
+                read_prompt(harness, terminal)
+            else:
+                harness.pipe.send_text("1\r")
+                assert app.select(["one"], "TEST> ") == "one"
+            assert interrupted
+            assert terminal.screen.margins == region
+            assert free_for_another_thread(app.reserved_toolbar.lock)
+
+    @pytest.mark.usefixtures("cmd2_handler")
+    def test_the_rows_are_given_back_as_the_loop_ends(self, terminal_harness, monkeypatch) -> None:
+        harness, terminal = terminal_harness
+        app = harness.app
+        with app._reserved_toolbar_context():
+            reserved = app.reserved_toolbar
+            close = reserved._job_control_stack.close
+
+            def interrupted_close() -> None:
+                signal.raise_signal(signal.SIGINT)
+                close()
+
+            monkeypatch.setattr(reserved._job_control_stack, "close", interrupted_close)
+        assert terminal.screen.margins is None
+        assert app.main_session.app.output is harness.backend
+        assert app.reserved_toolbar is None
+
     @pytest.mark.usefixtures("cmd2_handler")
     def test_a_redirected_command_adds_no_blank_line(self, terminal_harness, monkeypatch, tmp_path) -> None:
         """The terminal shows no ^C while the toolbar is displayed, so there is no line to end."""
@@ -1792,3 +1909,86 @@ class TestCtrlC:
             row = terminal.screen.cursor.y
             app.onecmd_plus_hooks(f"interrupted > {su.quote(str(tmp_path / 'output.txt'))}")
             assert terminal.screen.cursor.y == row
+
+
+class TestSavedCursor:
+    """A terminal has one place for a saved cursor, which a command and the toolbar would both use."""
+
+    @pytest.fixture
+    def saving_harness(self, terminal_harness):
+        """An application whose terminal keeps the cursor saved last, as a real one does, and pyte does not."""
+
+        class OnePlace(list):
+            def append(self, saved: Any) -> None:
+                self[:] = [saved]
+
+            def pop(self, _index: int = -1) -> Any:
+                return copy.deepcopy(self[-1])
+
+        harness, terminal = terminal_harness
+        terminal.screen.savepoints = OnePlace()
+        contents = iter(range(1000))
+        harness.app.main_session.bottom_toolbar = lambda: f"STATUS {next(contents)}"
+        return harness, terminal
+
+    @staticmethod
+    def refresh(app) -> None:
+        app._command_toolbar._call_in_ui(app.reserved_toolbar.refresh)
+
+    @pytest.mark.parametrize(("save", "restore"), [("\x1b7", "\x1b8"), ("\x1b[s", "\x1b[u")])
+    def test_a_command_goes_back_to_where_it_was(self, saving_harness, save, restore) -> None:
+        """As a shell script does which saves the cursor once, and goes back to it for each step it shows."""
+        harness, terminal = saving_harness
+        app = harness.app
+        terminal.write = lambda data: EmulatedTerminal.write(
+            terminal, data.replace("\x1b[s", "\x1b7").replace("\x1b[u", "\x1b8")
+        )  # pyte knows only the first two
+        with app._reserved_toolbar_context():
+            with app._command_toolbar_context():
+                app.stdout.write(f"A{save}")
+                self.refresh(app)
+                for step in (10, 20, 30):
+                    app.stdout.write(f"{restore}{step}%")
+                    self.refresh(app)
+                assert terminal.screen.display[0].rstrip() == "A30%"
+            shown = terminal.screen.display[-1]
+            read_prompt(harness, terminal)
+            # Only the command had to do without
+            assert terminal.screen.display[-1] != shown
+            with app._command_toolbar_context():
+                shown = terminal.screen.display[-1]
+                self.refresh(app)
+                assert terminal.screen.display[-1] != shown
+
+    @pytest.mark.parametrize("taken_again", ["another program", "a resize", "a pager"])
+    def test_it_is_lost_once_the_rows_are_taken_again(self, saving_harness, taken_again) -> None:
+        """That saves the cursor as well, so the command has nothing left which the toolbar could take from it."""
+        harness, terminal = saving_harness
+        app = harness.app
+        with app._reserved_toolbar_context(), app._command_toolbar_context():
+            app.stdout.write("A\x1b7")
+            if taken_again == "a pager":
+                assert run_pager(harness, terminal)
+            elif taken_again == "a resize":
+                resize(harness, terminal, 30, 80)
+                app.stdout.write("B\n")
+            else:
+                with app.suspend_bottom_toolbar():
+                    pass
+            self.refresh(app)
+            shown = terminal.screen.display[-1]
+            assert shown.startswith("STATUS")
+            self.refresh(app)
+            assert terminal.screen.display[-1] != shown
+
+
+def test_no_mode_is_left_on_for_another_program(terminal_harness) -> None:
+    """A shell without support for it would show what brackets a paste, and so would one which cmd2 exits to."""
+    harness, terminal = terminal_harness
+    bracketed_paste = 2004 << 5  # as pyte keeps a private mode
+    with harness.app._reserved_toolbar_context():
+        with harness.app._command_toolbar_context():
+            for _ in range(3):
+                with harness.app.suspend_bottom_toolbar():
+                    assert bracketed_paste not in terminal.screen.mode
+        assert bracketed_paste not in terminal.screen.mode

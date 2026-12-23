@@ -330,7 +330,7 @@ class Harness:
             display=self.display,
             lock=TerminalLock(),
             style=style or DummyStyle(),
-            color_depth=ColorDepth.DEPTH_8_BIT,
+            color_depth=lambda: ColorDepth.DEPTH_8_BIT,
         )
         self.clear()
 
@@ -677,7 +677,7 @@ class TestBackpressure:
             display=display,
             lock=lock,
             style=DummyStyle(),
-            color_depth=ColorDepth.DEPTH_8_BIT,
+            color_depth=lambda: ColorDepth.DEPTH_8_BIT,
         )
         order: list[str] = []
         # Arm only now: the reservation's own margin write happens during setup, and blocking
@@ -768,7 +768,7 @@ class TestPartialPaint:
             display=display,
             lock=TerminalLock(),
             style=DummyStyle(),
-            color_depth=ColorDepth.DEPTH_8_BIT,
+            color_depth=lambda: ColorDepth.DEPTH_8_BIT,
         )
         return painter, stream, display
 

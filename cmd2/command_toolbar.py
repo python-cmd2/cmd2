@@ -639,6 +639,8 @@ class CommandToolbar:
         # Set once the display has stopped after an error. It is reported once and not
         # restarted, so a callback which keeps failing cannot repeat that at every pause.
         self._failed = False
+        # What handled a resize of the terminal before this display did, while it does. Used only on the main thread.
+        self._previous_resize_handler: Any = None
 
         session = cmd.main_session
         self.app = session.app
@@ -790,6 +792,7 @@ class CommandToolbar:
                     setattr(obj, name, cast(TextIO, wrapper))
                     stack.callback(self._restore_stream, obj, name, wrapper)
             self._context = contextvars.copy_context()
+            stack.callback(self._stop_watching_for_resizes)
             self._resume()
         except BaseException:
             # A cleanup that cannot finish is reported by the state it leaves behind -- the
@@ -807,7 +810,7 @@ class CommandToolbar:
             if getattr(obj, name) is stream:
                 setattr(obj, name, stream.original)
 
-    def _watch_for_resizes(self, stack: contextlib.ExitStack) -> None:
+    def _watch_for_resizes(self) -> None:
         """Have the display hear of a resize at once, for as long as it holds a reservation.
 
         A terminal sets its scroll region back to the whole screen when it is resized. From
@@ -816,32 +819,42 @@ class CommandToolbar:
         prompt-toolkit only looks at the size of the terminal twice a second from a thread
         other than the main one, which is where the display runs. The signal comes to the
         main thread, where the command is, and is passed on from there.
-
-        :param stack: what is undone when the display stops
         """
         sigwinch = getattr(signal, "SIGWINCH", None)
         if sigwinch is None or threading.current_thread() is not threading.main_thread():
             return
         previous = signal.getsignal(sigwinch)
-        if previous is None:
-            # Installed by something other than Python, which could not be put back.
-            return
+        # One which is None was installed by something other than Python, and could not be put back.
+        # This display's own is still there if another thread paused it.
+        if previous is not None and previous != self._resized:
+            self._previous_resize_handler = previous
+            signal.signal(sigwinch, self._resized)
 
-        def resized(signum: int, frame: Any) -> None:
-            # Rendering is where the bridge looks at the size, and asking for it is safe from
-            # a signal handler. This runs in the middle of whatever the command is doing, so
-            # a loop which has just closed must not become the command's exception.
-            with contextlib.suppress(RuntimeError):
-                self.app.invalidate()
-            if callable(previous):
-                previous(signum, frame)
+    def _resized(self, signum: int, frame: Any) -> None:
+        """Pass on that the terminal has been resized, to the display and to whatever listened before."""
+        # Rendering is where the bridge looks at the size, and asking for it is safe from a
+        # signal handler. This runs in the middle of whatever the command is doing, so a loop
+        # which has just closed must not become the command's exception.
+        with contextlib.suppress(RuntimeError):
+            self.app.invalidate()
+        if callable(self._previous_resize_handler):
+            self._previous_resize_handler(signum, frame)
 
-        def restore() -> None:
-            if threading.current_thread() is threading.main_thread() and signal.getsignal(sigwinch) is resized:
-                signal.signal(sigwinch, previous)
+    def _stop_watching_for_resizes(self) -> None:
+        """Put back what handled a resize before, if this is the thread which can.
 
-        signal.signal(sigwinch, resized)
-        stack.callback(restore)
+        Another thread can pause the display and have it go on, and cannot change a handler. It
+        leaves this one, which the thread that started the display puts back at the latest as it
+        stops it.
+        """
+        sigwinch = getattr(signal, "SIGWINCH", None)
+        if (
+            sigwinch is not None
+            and threading.current_thread() is threading.main_thread()
+            and signal.getsignal(sigwinch) == self._resized
+        ):
+            signal.signal(sigwinch, self._previous_resize_handler)
+            self._previous_resize_handler = None
 
     def _resume(self) -> None:
         if self._failed:
@@ -894,7 +907,8 @@ class CommandToolbar:
             # question -- the display is up either way -- so it hangs on the attempt instead.
             bridge.set_render_attempted_handler(self._display_started_without_app)
             stack.callback(bridge.set_render_attempted_handler, None)
-            self._watch_for_resizes(stack)
+            stack.callback(self._stop_watching_for_resizes)
+            self._watch_for_resizes()
         context = contextvars.copy_context()
 
         def run() -> None:

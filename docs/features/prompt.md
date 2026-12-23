@@ -189,6 +189,11 @@ See the
 example for a demonstration of this technique. Run its `work 5` command to see the clock update
 while the command prints output.
 
+A terminal remembers only one saved cursor position. In reserved rendering, a command which saves
+it, with `ESC 7` or `ESC [ s`, can go back to it as often as it likes: the toolbar is not redrawn
+until the next prompt, unless another program or the pager has the terminal before, or it is
+resized.
+
 During command execution, `get_bottom_toolbar()` runs in a background UI thread. Keep the callback
 fast and use a lock when reading state that a command or another thread modifies.
 

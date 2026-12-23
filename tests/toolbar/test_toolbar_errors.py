@@ -5,6 +5,7 @@ import sys
 import threading
 
 import pytest
+from prompt_toolkit.renderer import CPR_Support, Renderer
 
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar
 from cmd2.toolbar.toolbar_painter import ToolbarPainter
@@ -14,6 +15,7 @@ from .test_reserved_lines import COUNTS, Rows
 
 NOT_UPDATED = "Bottom toolbar was not updated after an error: ValueError('no weather')"
 LOST_ROWS = "Bottom toolbar lost its reserved rows after an error: OSError('no terminal')"
+NO_REPORTS = "the terminal does not report its cursor"
 
 
 class Weather:
@@ -183,6 +185,34 @@ class TestPromptFails:
                 assert rows.app.main_session.prompt() == "next"
             assert handled == ["no prompt"]
             assert "TEST> next" in rows.shown
+
+
+def test_a_terminal_which_never_reports_its_cursor(make_rows, monkeypatch) -> None:
+    """prompt-toolkit says so above the prompt, which has to be drawn again after that without knowing where it is.
+
+    The rows are given up for it. prompt-toolkit shows no toolbar of its own on such a terminal.
+    """
+    monkeypatch.setattr(Renderer, "CPR_TIMEOUT", 0.02)
+    rows = make_rows(2)
+    rows.terminal.screen.write_process_input = lambda _reply: None
+    answered = []
+
+    def answer(app) -> None:
+        if not answered and app.renderer.cpr_support is CPR_Support.NOT_SUPPORTED and "TEST>" in rows.shown:
+            answered.append(True)
+            rows.harness.pipe.send_text("next\n")
+
+    rows.app.main_session.app.after_render += answer
+    with rows.app._reserved_toolbar_context():
+        for _ in range(2):
+            answered.clear()
+            with bounded(rows.harness.pipe.close):
+                assert rows.app._read_raw_input("TEST> ", rows.app.main_session) == "next"
+        assert not rows.app.reserved_toolbar.is_active
+        assert rows.terminal.screen.margins is None
+    assert [row for row in rows.shown if row.startswith(("TEST>", "BAR"))] == ["TEST> next"] * 2
+    assert len(told(rows)) == 1
+    assert NO_REPORTS in told(rows)[0]
 
 
 @pytest.fixture

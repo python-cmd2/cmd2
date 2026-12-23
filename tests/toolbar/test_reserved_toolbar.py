@@ -144,6 +144,22 @@ class TestBinding:
         finally:
             harness.close()
 
+    def test_stopping_writes_to_the_terminal_with_its_lock_held(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Output of another thread would go between two of the sequences which give the rows back."""
+        harness = Harness()
+        harness.toolbar.start()
+        flush = harness.backend.flush
+        held = []
+
+        def recorded_flush() -> None:
+            held.append(harness.toolbar.lock.active)
+            flush()
+
+        monkeypatch.setattr(harness.backend, "flush", recorded_flush)
+        harness.toolbar.stop()
+        assert held
+        assert all(held)
+
     def test_stopping_twice_does_nothing_the_second_time(self) -> None:
         """Teardown runs from more than one place; it has to be safe to repeat."""
         harness = Harness()
