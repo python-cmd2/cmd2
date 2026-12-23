@@ -42,8 +42,9 @@ does in a shell.
 
 Completion results are literal names too. `cmd2` does not escape them, because most commands use a
 path directly in Python, where the literal name is exactly what is wanted. The only thing `cmd2`
-adds is quotes around a match which contains a space, so it stays a single argument. See
-[Quotes Added by Completion](#quotes-added-by-completion) for how that works.
+adds is quotes around a match which it would split otherwise, such as one with a space or a `>` in
+it, so it stays a single argument. See [Quotes Added by Completion](#quotes-added-by-completion) for
+how that works.
 
 ### Paths Passed to a Shell
 
@@ -75,17 +76,21 @@ There are limits to this:
   the matches is then still interpreted by a shell.
 - A `%` in a match is still interpreted by `cmd.exe` on Windows.
 - A [macro](./shortcuts_aliases_macros.md#macros) which runs a shell command is not covered. Its
-  arguments are completed as paths, but they are only quoted for a space. An alias for the `shell`
-  command is covered.
+  arguments are completed as paths, but they are only quoted to stay a single argument. An alias for
+  the `shell` command is covered.
 - Your own commands are not covered, even if they pass their arguments to a shell. Quote or escape
   those arguments in the command.
 
 ## Quotes Added by Completion
 
-A match which contains a space needs quotes to stay a single argument. So does a match with a
-special character in one of the places where it is [passed to a shell](#paths-passed-to-a-shell). If
-you have not typed a quote yourself, `cmd2` adds one for you. This applies to everything `cmd2`
-completes, not only to paths.
+A match needs quotes to stay a single argument if it contains a space, a
+[redirection character](./redirection.md) (`>` or `|`) or a command terminator (`;` by default), or
+if it begins with a quote. So does a match with a special character in one of the places where it is
+[passed to a shell](#paths-passed-to-a-shell). If you have not typed a quote yourself, `cmd2` adds
+one for you. This applies to everything `cmd2` completes, not only to paths.
+
+The arguments of a [multiline command](./multiline_commands.md) can contain redirection characters,
+so completion does not quote a match for one there.
 
 The opening quote goes in front of the text you typed, and completion carries on in the same press
 of Tab. With a file named `my file.txt` in the current directory, pressing Tab once after `edit my`
