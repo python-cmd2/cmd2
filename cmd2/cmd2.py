@@ -315,8 +315,13 @@ class CommandParsers:
         It is the method's own, if that exists. If not, it is one which the method will not use, since a factory may
         depend on what other commands do before the method is first used. That one is only built once, even if it fails.
 
-        :raises Exception: whatever the factory raised
+        :raises Exception: whatever the factory raised, or a RuntimeError if it called sys.exit(). That ends the
+                           application when the command is used, but to describe the command must not.
         """
+        # Its name cannot say so: every command which one function makes has the same, with a parser or without.
+        if getattr(command_method, constants.ARGPARSE_COMMAND_ATTR_SPEC, None) is None:
+            return None
+
         full_method_name = self._fully_qualified_name(command_method)
         if full_method_name in self._parsers:
             return self._parsers[full_method_name]
@@ -326,6 +331,10 @@ class CommandParsers:
                 self._to_describe[full_method_name] = self._build(command_method)
             except Exception as ex:  # noqa: BLE001 - a factory may raise anything, and it is raised again below
                 self._to_describe[full_method_name] = ex
+            except SystemExit as ex:
+                if isinstance(ex.code, int) and ex.code > 128:
+                    raise  # from termination_signal_handler(), so it only happened to come while the factory ran
+                self._to_describe[full_method_name] = RuntimeError(f"its parser factory exited: {ex}")
 
         built = self._to_describe[full_method_name]
         if isinstance(built, Exception):

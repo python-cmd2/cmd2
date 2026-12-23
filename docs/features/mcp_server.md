@@ -117,9 +117,9 @@ completing its arguments. Discovery does not change that. When the server starts
 of its own to describe each command which has none yet, by calling the function given to
 [cmd2.with_argparser][] if it was given one. Once the command has built its parser, the description
 comes from that one. So if such a function reads something which another command sets, clients see
-what it was at startup until the command is first used. If the function raises an exception, the
-description says so, and it is not called again until then. For values which change, use a
-`choices_provider`.
+what it was at startup until the command is first used. If the function raises an exception or calls
+`sys.exit()`, the description says so, and it is not called again until then. For values which
+change, use a `choices_provider`.
 
 Hidden, disabled, and explicitly excluded commands are omitted from command discovery, and so are
 shortcuts to them. The listener binds to IPv4 loopback and has no authentication. Other users and

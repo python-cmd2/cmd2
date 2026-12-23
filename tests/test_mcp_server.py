@@ -21,7 +21,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -995,6 +995,31 @@ def test_help_for_a_subcommand_says_why_its_command_could_not_be_described() -> 
     assert snapshot_api.answer_help(snapshot, "server add") == why  # not that there is no such subcommand
 
 
+def _with_a_broken_subcommand() -> cmd2.Cmd2ArgumentParser:
+    parser = cmd2.Cmd2ArgumentParser()
+    subparsers = parser.add_subparsers()
+    subparsers.add_parser("good", help="It works.")
+    broken = subparsers.add_parser("broken", help="It does not.")
+    broken.add_argument("--off").help = "use 50% off"  # set here, since some versions of Python refuse it above
+    broken.add_subparsers().add_parser("under")
+    return parser
+
+
+class BrokenSubcommandApp(cmd2.Cmd):
+    @cmd2.with_argparser(_with_a_broken_subcommand)
+    def do_server(self, _: argparse.Namespace) -> None:
+        """Manage the servers."""
+
+
+def test_a_subcommand_which_cannot_be_described_leaves_the_rest_of_its_command_described() -> None:
+    snapshot = snapshot_api.build_snapshot(BrokenSubcommandApp(), 1)
+    assert "Subcommands: good, broken." in snapshot_api.answer_help(snapshot, "server")
+    assert snapshot_api.answer_help(snapshot, "server good").startswith("Usage: server good")
+    why = snapshot_api.answer_help(snapshot, "server broken")
+    assert why.startswith("This command could not be described: TypeError")
+    assert snapshot_api.answer_help(snapshot, "server broken under") == why
+
+
 def test_a_default_which_changes_in_place_is_shown_as_it_is_now() -> None:
     class Level:
         """A default whose repr() says nothing about its value."""
@@ -1069,6 +1094,60 @@ def test_a_parser_which_cannot_be_built_is_not_tried_again_until_its_command_is_
     app.onecmd_plus_hooks("account")
     assert app.attempts == 2
     assert "Show the account." in snapshot_api.answer_help(app._mcp.mcp_snapshot, "account")
+
+
+class ExitsApp(cmd2.Cmd):
+    """Has a command whose parser factory calls what ends the application."""
+
+    def __init__(self, end: Callable[[cmd2.Cmd], None]) -> None:
+        super().__init__(allow_cli_args=False, stdin=io.StringIO("quit\n"))
+        _snapshot_only(self)
+        type(self).end = lambda: end(self)
+
+    @classmethod
+    def _exits(cls) -> cmd2.Cmd2ArgumentParser:
+        cls.end()
+        raise AssertionError("it did not exit")
+
+    @cmd2.with_argparser(_exits)
+    def do_report(self, _: argparse.Namespace) -> None:
+        pass
+
+
+def test_a_parser_factory_which_exits_does_not_end_the_application_before_its_command_is_used() -> None:
+    app = ExitsApp(lambda _: sys.exit("no config file"))
+    assert app.cmdloop() == 0
+    why = "This command could not be described: RuntimeError: its parser factory exited: no config file"
+    assert snapshot_api.answer_help(app._mcp.mcp_snapshot, "report") == why
+
+
+def test_a_signal_to_terminate_while_a_parser_is_built_ends_the_application() -> None:
+    app = ExitsApp(lambda app: app.termination_signal_handler(signal.SIGTERM, None))
+    with pytest.raises(SystemExit) as ended:
+        app.cmdloop()
+    assert ended.value.code == 128 + signal.SIGTERM
+
+
+def _command_from_one_function(option: str | None) -> Callable[..., None]:
+    """Return a command function with an option, or with no parser. Each has the same qualified name."""
+
+    def do_generated(self: cmd2.Cmd, _: Any) -> None:
+        """Take what is typed as text."""
+
+    if option is None:
+        return do_generated
+    parser = cmd2.Cmd2ArgumentParser(description="Take an option.")
+    parser.add_argument(option)
+    return cmd2.with_argparser(parser)(do_generated)
+
+
+@pytest.mark.parametrize(("first", "second"), [(None, "--size"), ("--size", None)])
+def test_a_command_with_no_parser_is_not_taken_for_another_which_the_same_function_made(first, second) -> None:
+    commands = {"do_first": _command_from_one_function(first), "do_second": _command_from_one_function(second)}
+    snapshot = snapshot_api.build_snapshot(type("GeneratedApp", (cmd2.Cmd,), commands)(), 1)
+    for name, option in (("first", first), ("second", second)):
+        answer = snapshot_api.answer_help(snapshot, name)
+        assert ("[--size SIZE]" in answer, "Take what is typed as text." in answer) == (option is not None, option is None)
 
 
 def test_a_command_which_is_removed_leaves_no_parser_behind_to_describe_it_by() -> None:
@@ -1876,7 +1955,18 @@ def test_a_command_which_cannot_be_described_is_reported_once(capsys) -> None:
     for _ in range(3):
         app.onecmd_plus_hooks("help")
     assert capsys.readouterr().err.count("boom") == 1
-    assert "1 of them could not be described: broken" in app.mcp_status()
+    assert "1 could not be described: broken" in app.mcp_status()
+
+
+def test_a_subcommand_which_cannot_be_described_is_reported_once(capsys) -> None:
+    app = BrokenSubcommandApp()
+    _snapshot_only(app)
+    app.mcp_start()
+    app.onecmd_plus_hooks("shortcuts")
+    err = capsys.readouterr().err
+    assert err.count("could not be described") == 1
+    assert 'MCP: "server broken": This command could not be described: TypeError' in err
+    assert "1 could not be described: server broken" in app.mcp_status()
 
 
 def test_the_server_leaves_out_the_commands_it_is_told_to() -> None:
@@ -2754,6 +2844,24 @@ def test_a_request_from_another_origin_is_refused(serving) -> None:
     with pytest.raises(urllib.error.HTTPError) as refused:
         urllib.request.urlopen(request, timeout=10)
     assert 400 <= refused.value.code < 500
+
+
+def test_the_server_leaves_the_event_loop_of_the_application_alone(sdk, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before version 0.36, uvicorn makes uvloop the event loop of the whole process where it chooses the loop itself."""
+    import uvicorn
+
+    chosen = []
+    configure = uvicorn.Config.__init__
+
+    def recording(self: Any, *args: Any, **kwargs: Any) -> None:
+        configure(self, *args, **kwargs)
+        chosen.append(self.loop)
+
+    monkeypatch.setattr(uvicorn.Config, "__init__", recording)
+    app = RebuildApp(mcp_port=0)
+    app.mcp_start()
+    app.mcp_stop()
+    assert chosen == ["asyncio"]
 
 
 def test_stopping_ends_the_worker_frees_the_port_and_writes_nothing(sdk, capfd) -> None:

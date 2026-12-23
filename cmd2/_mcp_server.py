@@ -389,7 +389,10 @@ class McpServer:
             run.port = run.sock.getsockname()[1]  # the one the system chose, when 0 was asked for
             run.url = f"http://{HOST}:{run.port}/mcp"
         # Neither log_level nor access_log=False: each changes loggers which are not the server's to change.
-        config = uvicorn.Config(self._mcp_asgi_app(), log_config=None, timeout_graceful_shutdown=self.MCP_SHUTDOWN_TIMEOUT)
+        # Nor loop="auto": where uvloop is installed, uvicorn before 0.36 then makes it the event loop of the whole process.
+        config = uvicorn.Config(
+            self._mcp_asgi_app(), loop="asyncio", log_config=None, timeout_graceful_shutdown=self.MCP_SHUTDOWN_TIMEOUT
+        )
         run.server = uvicorn.Server(config)
         worker = threading.Thread(target=self._mcp_serve, args=(run,), name=f"mcp-server-{run.number}", daemon=True)
         with _sigint_deferred():
@@ -525,9 +528,9 @@ class McpServer:
         built = datetime.fromisoformat(snapshot.built_at).strftime("%H:%M:%S")
         count = f"{len(snapshot.commands)} commands in {len(snapshot.categories)} categories"
         lines.append(f"Description {snapshot.generation}, built {built}: {count}")
-        failed = [command.name for command in snapshot.commands if command.error is not None]
+        failed = [each.path for each in snapshot.descriptions.values() if each.error is not None]
         if failed:
-            lines.append(f"{len(failed)} of them could not be described: {', '.join(failed)}")
+            lines.append(f"{len(failed)} could not be described: {', '.join(failed)}")
         if self.mcp_build_error is not None:
             lines.append(f"The description is out of date: the last rebuild failed: {self.mcp_build_error}")
         records = _shared_logging.records()[-RECORDS_SHOWN:]
@@ -609,13 +612,13 @@ class McpServer:
                     warnings.append(f"MCP: the description could not be built: {message}")
                 self.mcp_build_error = message
             else:
-                reported = {(command.name, command.error) for command in self.mcp_snapshot.commands}
+                reported = {(each.path, each.error) for each in self.mcp_snapshot.descriptions.values()}
                 self.mcp_snapshot = snapshot
                 self.mcp_build_error = None
                 warnings.extend(
-                    f'MCP: "{command.name}": {command.error}'
-                    for command in snapshot.commands
-                    if command.error is not None and (command.name, command.error) not in reported
+                    f'MCP: "{each.path}": {each.error}'
+                    for each in snapshot.descriptions.values()
+                    if each.error is not None and (each.path, each.error) not in reported
                 )
             for warning in warnings:
                 # A warning which cannot be written has nowhere else to go, and a rebuild never raises.

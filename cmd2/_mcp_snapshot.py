@@ -421,9 +421,12 @@ def describe_parser(
         named_after_parent = child.prog.startswith(f"{parser.prog} ")
         child_prog = prog + child.prog.removeprefix(parser.prog) if named_after_parent else child.prog
         note = (f'"{path}" has required options, which go before "{name}": {needed}',) if needed else ()
-        result.update(
-            describe_parser(child, f"{path} {name}", subcommand.summary, previous, prog=child_prog, above=above + note)
-        )
+        child_path = f"{path} {name}"
+        try:
+            found = describe_parser(child, child_path, subcommand.summary, previous, prog=child_prog, above=above + note)
+        except Exception as exc:  # noqa: BLE001 - one subcommand's failure is its own
+            found = {child_path: _unparsed_description(child_path, subcommand.summary, "", _why_not(exc))}
+        result.update(found)
     return result
 
 
@@ -559,6 +562,11 @@ def _describe_command(app: "Cmd", name: str, previous: Mapping[str, Description]
     return command, descriptions
 
 
+def _why_not(exc: Exception) -> str:
+    """Return the error of a command or a subcommand which could not be described."""
+    return plain_text(f"This command could not be described: {type(exc).__name__}: {exc}")
+
+
 def _failed_command(app: "Cmd", name: str, exc: Exception) -> tuple[Command, dict[str, Description]]:
     """Return a command which could not be described, still listed, with the reason."""
     try:
@@ -566,7 +574,7 @@ def _failed_command(app: "Cmd", name: str, exc: Exception) -> tuple[Command, dic
         category = plain_text(app.get_command_category(func)) if func is not None else ""
     except Exception:  # noqa: BLE001
         category = ""
-    error = plain_text(f"This command could not be described: {type(exc).__name__}: {exc}")
+    error = _why_not(exc)
     command = Command(name=plain_text(name), category=category, summary="", has_parser=False, subcommands=(), error=error)
     return command, {name: _unparsed_description(name, "", "", error)}
 
