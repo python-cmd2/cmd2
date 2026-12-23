@@ -1309,7 +1309,9 @@ class TestPager:
             sizes = []
 
             def before_render(app):
-                if display._paging:
+                # A thread which is about to page registers in _paging first, and a frame of the
+                # command display's own can be drawn between that and the pager's opening
+                if display._open_pagers:
                     sizes.append(app.output.get_size())
 
             display.app.before_render += before_render
@@ -1339,19 +1341,24 @@ class TestPager:
         assert terminal.getvalue()[written:].startswith("\r\n")
         assert not bridge.has_unfinished_command_output
 
+    @pytest.mark.parametrize("cursor_reported", [True, False])
     @pytest.mark.parametrize("end", ["", "\n"])
-    def test_text_of_the_usable_height_does_not_open_a_pager(self, terminal_harness, end) -> None:
+    def test_text_of_the_usable_height_does_not_open_a_pager(self, terminal_harness, end, cursor_reported) -> None:
         """The toolbar's row is not among the usable ones, and is not taken off them once more.
 
         Of the 23 above it, one is kept for the text's first line, which may continue an unfinished
-        one, and one for the cursor if the text ends in a newline.
+        one, and one for the cursor if the text ends in a newline. That does not depend on whether the
+        terminal has reported where its cursor is, which it may not have done as a command starts.
         """
         harness, terminal = terminal_harness
         fits = 22 - len(end)
         with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
             display = harness.app._command_toolbar
             lines = [f"line {i:02d}" for i in range(fits + 1)]
-            with mock.patch.object(command_toolbar, "Pager", side_effect=ValueError("a pager opens")):
+            with (
+                mock.patch.object(command_toolbar, "Pager", side_effect=ValueError("a pager opens")),
+                mock.patch.object(type(display.app.renderer), "height_is_known", cursor_reported),
+            ):
                 assert display.page("\n".join(lines[:fits]) + end, chop=False) is True
                 shown = terminal.screen.display[:fits]
                 with pytest.raises(ValueError, match="a pager opens"):

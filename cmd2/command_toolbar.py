@@ -1481,6 +1481,10 @@ class CommandToolbar:
         """Write the text if it fits on the screen, and show it in a pager until that is closed if not."""
 
         def measure_toolbar() -> int:
+            reserved = self.cmd.reserved_toolbar
+            if reserved is not None and reserved.is_active:
+                # The size already leaves out the rows which are reserved for the toolbar.
+                return 0
             if not self.app.renderer.height_is_known:
                 # prompt-toolkit leaves the toolbar out until the terminal has reported where its cursor is,
                 # and it measures no rows until then. It is about to take the rows it took when it was last
