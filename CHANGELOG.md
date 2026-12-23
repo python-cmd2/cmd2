@@ -1,5 +1,12 @@
 ## 4.6.0 (TBD)
 
+- Enhancements
+    - Added an optional [MCP server](docs/features/mcp_server.md) to `Cmd`. Install `cmd2[mcp]` and
+      set `mcp_port` to let local clients read the running application's help: its commands,
+      arguments, shortcuts, aliases, and macros. The server offers one tool, `help`, which answers
+      in plain text. It is read-only and disabled by default. The
+      [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
+
 - Bug Fixes
     - Commands which are made by the same function, such as a factory which returns a `do_*`
       function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
