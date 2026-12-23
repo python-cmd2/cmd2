@@ -253,7 +253,7 @@ class McpServer:
     mcp_name: str
     mcp_leave_out: frozenset[str]  # commands which are never described
     mcp_build_error: str | None  # why the latest build failed as a whole; None once one has succeeded
-    _mcp_depth: int  # calls of onecmd_plus_hooks() in progress on the command thread
+    _mcp_depth: int  # calls of onecmd_plus_hooks() in progress on the command thread, inside the innermost cmdloop()
     _mcp_loops: int  # calls of cmdloop() in progress
     _mcp_starting: bool  # from the start of the outermost cmdloop() until preloop() has returned: nothing is built
     _mcp_run: _Run | None  # the latest run of the server; it stays after it is stopped, to say what became of it
@@ -285,11 +285,15 @@ class McpServer:
 
     @contextlib.contextmanager
     def command_loop(self) -> Generator[None]:
-        """Manage the listener for an outermost command loop, respecting manual ownership."""
+        """Manage the listener for an outermost command loop, respecting manual ownership.
+
+        A command may call cmdloop(). Such a loop publishes at its prompts and after its commands, as any other does.
+        """
         depth, command_thread = self._mcp_depth, self._command_thread
-        outermost = self._mcp_loops == 0 and depth == 0
+        outermost = self._mcp_loops == 0
         owns_server = outermost and not self.active
         self._mcp_loops += 1
+        self._mcp_depth = 0
         self._command_thread = threading.get_ident()
         try:
             if outermost:
@@ -303,7 +307,7 @@ class McpServer:
         finally:
             self._mcp_loops -= 1
             self._command_thread = command_thread  # a server which that thread started outlives the loop
-            self._mcp_depth = depth  # a Ctrl-C which ends the loop can come before the end of a command puts it back
+            self._mcp_depth = depth  # of the commands which this loop is inside
             if outermost:
                 self._mcp_starting = False
             if owns_server:

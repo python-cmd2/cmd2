@@ -463,6 +463,18 @@ def test_a_subcommand_notes_the_options_its_parents_require() -> None:
     assert _descriptions(ParserApp(), "server")["server tag add"].notes == ()  # nothing is required
 
 
+def test_a_subcommand_notes_a_choice_between_an_option_and_a_positional_of_its_parent() -> None:
+    parser = cmd2.Cmd2ArgumentParser()
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("file", nargs="?")
+    source.add_argument("--stdin", action="store_true")
+    only = parser.add_mutually_exclusive_group(required=True)
+    only.add_argument("place", nargs="?")  # the usage of the subcommand shows it, and no option can take its place
+    parser.add_subparsers().add_parser("show")
+    found = snapshot_api.describe_parser(parser, "read", "")
+    assert found["read show"].notes == ('"read" has required options, which go before "show": one of file | --stdin',)
+
+
 def _pack_parser(**kwargs: Any) -> cmd2.Cmd2ArgumentParser:
     parser = cmd2.Cmd2ArgumentParser(**kwargs)
     kind = parser.add_mutually_exclusive_group(required=True)
@@ -2051,12 +2063,37 @@ def test_only_the_outermost_cmdloop_starts_and_stops() -> None:
     app = LoopApp(stdin=io.StringIO("inner\nload\nquit\nquit\n"))
     app.cmdloop()
     assert (app.starts, app.stops) == (1, 1)
-    loops, listed_then = app.seen["inner loop returned"]
+    loops, _ = app.seen["inner loop returned"]
     assert loops == 1  # the outer loop's, which is still running
-    assert "extra" not in listed_then  # nothing is published while inner is in progress
-    line, _, names = app.at_ends[0]
-    assert line == "inner"
-    assert "extra" in names
+    # Each command of the inner loop publishes as it ends, though inner is in progress.
+    assert [line for line, _, _ in app.at_ends] == ["load", "quit", "inner", "quit"]
+    assert all("extra" in names for _, _, names in app.at_ends)
+
+
+@needs_a_pipe_prompt
+def test_a_prompt_inside_a_command_publishes_what_can_be_typed_there() -> None:
+    class OpensLoop(PromptApp):
+        def do_open(self, _: cmd2.Statement) -> None:
+            self.enable_command("gated")
+            self.cmdloop()
+            self.disable_command("gated", "not now")
+
+    app = OpensLoop()
+    app.disable_command("gated", "not now")
+    with piped(app) as pipe_input:
+        type_lines(pipe_input, "open", "quit", "quit")
+        app.cmdloop()
+    assert [(depth, "gated" in names) for depth, _, names in app.at_prompts] == [(0, False), (0, True), (0, False)]
+
+
+def test_a_loop_which_a_command_opens_starts_the_server() -> None:
+    app = LoopApp(stdin=io.StringIO("load\nquit\n"))
+    app.onecmd_plus_hooks("inner")  # no other loop is running
+    assert (app.starts, app.stops) == (1, 1)
+    loops, listed_then = app.seen["inner loop returned"]
+    assert loops == 0
+    assert "extra" in listed_then
+    assert (app._mcp.active, app._mcp._mcp_depth) == (False, 0)
 
 
 def test_cmdloop_twice_starts_and_stops_twice() -> None:
@@ -2070,11 +2107,9 @@ def test_cmdloop_in_an_embedded_command_preserves_the_manually_started_server() 
     app = LoopApp(stdin=io.StringIO("load\nquit\n"))
     app.mcp_start()
     try:
-        previous = app._mcp.mcp_snapshot
         app.onecmd_plus_hooks("inner")
-        assert app.seen["inner loop returned"] == (0, frozenset(_names(previous)))
+        assert app.seen["inner loop returned"] == (0, frozenset(_listed(app)))
         assert (app.starts, app.stops) == (1, 0)
-        assert app._mcp.mcp_snapshot.generation == previous.generation + 1
         assert "extra" in _listed(app)
     finally:
         app.mcp_stop()

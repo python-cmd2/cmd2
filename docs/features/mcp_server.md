@@ -40,9 +40,10 @@ run the same application without the extra. `mcp_name` identifies the server to 
 `mcp_leave_out` excludes named top-level commands and their subcommands from discovery.
 
 The outermost [cmd2.Cmd.cmdloop][] starts the listener before the preloop hooks and stops it when
-the loop exits. If startup fails, the application reports the reason and the prompt remains usable.
-[cmd2.Cmd.mcp_url][] gives the URL while the server is listening. [cmd2.Cmd.mcp_status][] returns
-lines suitable for display, including startup problems and the state of the command description.
+the loop exits, even if a command called that loop. If startup fails, the application reports the
+reason and the prompt remains usable. [cmd2.Cmd.mcp_url][] gives the URL while the server is
+listening. [cmd2.Cmd.mcp_status][] returns lines suitable for display, including startup problems
+and the state of the command description.
 
 While any `cmd2` MCP server is running, records on the process-wide `mcp` and `uvicorn` loggers stop
 propagating to the root logger so they do not interrupt the prompt. `mcp_status()` includes recent
@@ -99,11 +100,12 @@ Help text is rendered at a fixed width of 100 columns, whatever the size of the 
 arguments and subcommands, whose help is `argparse.SUPPRESS`, are left out.
 
 Each answer is read from a snapshot built on the application's command thread. The first snapshot
-includes changes made in `preloop()`. It refreshes after the application's top-level `pre_prompt()`
-returns and after the outermost [cmd2.Cmd.onecmd_plus_hooks][] finishes, including when input comes
-from a file or pipe. When a script loads a command set, clients see its commands once the whole
-script finishes. If a refresh fails, clients can still use the last successful snapshot. Each answer
-then begins with a line which says that the description is out of date, and why.
+includes changes made in `preloop()`. It refreshes before each prompt for a command, once the
+application's `pre_prompt()` has returned, and after each command, including when input comes from a
+file or pipe. This is also true of a loop which a command opens. A command which another command
+runs does not refresh it by itself: when a script loads a command set, clients see its commands once
+the whole script finishes. If a refresh fails, clients can still use the last successful snapshot.
+Each answer then begins with a line which says that the description is out of date, and why.
 
 A refresh renders the help of a command again only if its parser has changed since the last one. Any
 change to the parser's arguments, groups, subcommands, usage, description, or epilog counts. If your

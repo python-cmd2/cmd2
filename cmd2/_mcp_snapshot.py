@@ -316,12 +316,15 @@ def _built_usage(display: Cmd2ArgumentParser) -> str:
 
 
 def _required_options(parser: Cmd2ArgumentParser) -> str:
-    """Name the options which must always be given, or "" where there are none. A hidden one is not named."""
+    """Name the options which must always be given, or "" where there are none. A hidden one is not named.
+
+    A positional is named only where it can be given instead of an option.
+    """
     options = [action for action in parser._actions if action.option_strings and _is_described(action)]
     needed = [_shown_name(action) for action in options if action.required]
     for group in parser._mutually_exclusive_groups:
-        names = [_shown_name(action) for action in group._group_actions if action in options]
-        if group.required and names:
+        names = [_shown_name(action) for action in group._group_actions if _is_described(action)]
+        if group.required and any(action in options for action in group._group_actions):
             needed.append(names[0] if len(names) == 1 else f"one of {' | '.join(names)}")
     return "; ".join(needed)
 
