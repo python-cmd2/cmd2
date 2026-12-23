@@ -18,7 +18,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 
 from cmd2.command_toolbar import SigintHold, ToolbarStream
-from cmd2.toolbar.managed_output import SerializedTerminalWriter
+from cmd2.toolbar.managed_output import OutputHold, SerializedTerminalWriter
 from cmd2.toolbar.terminal_transaction import TerminalLock, current_transaction
 
 from .support import ContendedLock
@@ -449,3 +449,73 @@ class TestRoutingIsDecidedOnce:
         stream.write("after")
         assert original.transactions[0] is None
         assert original.transactions[-1] is not None
+
+
+class RecordingWriter:
+    """A stand-in for a writer, which records what is written with it."""
+
+    def __init__(self, written: list[tuple[str, str]], name: str) -> None:
+        self._written = written
+        self._name = name
+
+    def write(self, data: str) -> int:
+        self._written.append((self._name, data))
+        return len(data)
+
+
+class TestOutputHold:
+    def test_nothing_is_kept_until_it_is_started(self) -> None:
+        hold = OutputHold(TerminalLock())
+        assert hold.keep(RecordingWriter([], "out"), "text") is False
+
+    def test_what_is_kept_is_written_in_order_once_released(self) -> None:
+        written: list[tuple[str, str]] = []
+        out, err = RecordingWriter(written, "out"), RecordingWriter(written, "err")
+        hold = OutputHold(TerminalLock())
+        hold.start()
+        for writer, data in [(out, "a"), (out, "b"), (err, "c"), (out, "d")]:
+            assert hold.keep(writer, data) is True
+        hold.release()
+        assert written == [("out", "ab"), ("err", "c"), ("out", "d")]
+        assert hold.keep(out, "e") is False
+
+    def test_only_the_newest_output_is_kept_past_the_limit(self) -> None:
+        """A thread which goes on writing while a pager is left open does not grow what is held without end."""
+        written: list[tuple[str, str]] = []
+        out = RecordingWriter(written, "out")
+        hold = OutputHold(TerminalLock(), limit=10)
+        hold.start()
+        for data in ["1111\n", "2222\n", "3333\n", "4444\n"]:
+            hold.keep(out, data)
+        hold.release()
+        assert written == [
+            ("out", "[10 characters of output were dropped while the pager was open]\n"),
+            ("out", "3333\n4444\n"),
+        ]
+
+    def test_the_newest_write_is_kept_however_long(self) -> None:
+        written: list[tuple[str, str]] = []
+        out = RecordingWriter(written, "out")
+        hold = OutputHold(TerminalLock(), limit=3)
+        hold.start()
+        hold.keep(out, "ab")
+        hold.keep(out, "a long line\n")
+        hold.release()
+        assert written == [
+            ("out", "[2 characters of output were dropped while the pager was open]\n"),
+            ("out", "a long line\n"),
+        ]
+
+    def test_what_was_dropped_is_not_told_of_again(self) -> None:
+        written: list[tuple[str, str]] = []
+        out = RecordingWriter(written, "out")
+        hold = OutputHold(TerminalLock(), limit=3)
+        hold.start()
+        hold.keep(out, "abcd")
+        hold.keep(out, "efgh")
+        hold.release()
+        written.clear()
+        hold.start()
+        hold.keep(out, "ij")
+        hold.release()
+        assert written == [("out", "ij")]

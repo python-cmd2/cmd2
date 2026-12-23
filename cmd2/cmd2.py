@@ -188,7 +188,7 @@ from .styles import Cmd2Style
 from .theme import get_pt_theme
 from .toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
 from .toolbar.selection import select_toolbar_mode
-from .toolbar_mode import ToolbarMode, _validate_toolbar_mode
+from .toolbar_mode import ToolbarMode, _validate_reserved_lines, _validate_toolbar_mode
 from .types import (
     BoundCommandFunc,
     BoundCompleter,
@@ -558,6 +558,7 @@ class Cmd:
         auto_load_commands: bool = False,
         auto_suggest: bool = True,
         bottom_toolbar_mode: ToolbarMode = ToolbarMode.OFF,
+        bottom_toolbar_reserved_lines: int = 1,
         complete_in_thread: bool = True,
         command_sets: Iterable[CommandSet[Any]] | None = None,
         enable_rprompt: bool = False,
@@ -616,6 +617,13 @@ class Cmd:
                                     rendering only on qualified terminals and falls back
                                     silently. Reserved rendering is experimental and not yet a
                                     supported configuration.
+        :param bottom_toolbar_reserved_lines: how many terminal rows reserved rendering keeps for the
+                                              toolbar, from 0 to 3. Each line of the toolbar's
+                                              content goes on a row of its own. The number does not
+                                              change with the content, and does not apply to legacy
+                                              rendering, which takes as many rows as the content
+                                              needs. ``0`` disables the toolbar, as
+                                              ``ToolbarMode.OFF`` does.
         :param enable_rprompt: if ``True``, enables a right prompt while at the main prompt.
                                Override ``get_rprompt()`` to define its content.
         :param include_ipy: should the "ipy" command be included for an embedded IPython shell
@@ -751,6 +759,10 @@ class Cmd:
         # How the bottom toolbar is rendered. Validated here rather than at the first prompt
         # so that a typo fails where it was written.
         self._bottom_toolbar_mode = _validate_toolbar_mode(bottom_toolbar_mode)
+        self._bottom_toolbar_reserved_lines = _validate_reserved_lines(bottom_toolbar_reserved_lines)
+        if not self._bottom_toolbar_reserved_lines:
+            # A toolbar with no lines is no toolbar. The mode alone says so from here on.
+            self._bottom_toolbar_mode = ToolbarMode.OFF
         self._reserved_toolbar: ReservedToolbar | None = None
         # A command display whose thread did not stop when it was asked to. It still owns the
         # terminal, so nothing may be handed the terminal until it lets go.
@@ -1825,9 +1837,21 @@ class Cmd:
         the command loop, so changing this while one is running would leave the terminal and
         the setting describing different things.
 
-        :return: the mode this application was constructed with
+        :return: the mode this application was constructed with, or ``ToolbarMode.OFF`` if it was
+            constructed with no lines for the toolbar
         """
         return self._bottom_toolbar_mode
+
+    @property
+    def bottom_toolbar_reserved_lines(self) -> int:
+        """How many terminal rows reserved rendering keeps for the bottom toolbar.
+
+        Read-only after construction, for the reason :attr:`bottom_toolbar_mode` is.
+
+        :return: the number this application was constructed with, whether or not its toolbar is
+            enabled and has them reserved
+        """
+        return self._bottom_toolbar_reserved_lines
 
     @property
     def allow_style(self) -> ru.AllowStyle:
@@ -2592,9 +2616,10 @@ class Cmd:
         your application. This could be information like the application name, current state,
         or even a real-time clock.
 
-        Reserved rendering uses one row and clips each logical line without wrapping. An
-        ellipsis in the rightmost column indicates omitted text or lines after a newline.
-        Widths are measured in terminal columns; wide characters are never split.
+        Reserved rendering uses as many rows as ``bottom_toolbar_reserved_lines`` says, whatever
+        this returns. Each line of the content goes on a row of its own, and is clipped without
+        wrapping. An ellipsis in the rightmost column indicates omitted text, or on the last row
+        omitted lines. Widths are measured in terminal columns; wide characters are never split.
 
         During command execution this callback runs in a background UI thread. Protect shared
         state with a lock when necessary, but never hold that lock in a command while it prompts
@@ -2609,7 +2634,8 @@ class Cmd:
         in that time is lost.
 
         If this callback raises an exception during a command, the error is reported once and the
-        command carries on without the toolbar.
+        command carries on without the toolbar. With reserved rendering the toolbar keeps its last
+        content instead, at the prompt too, until this callback works again.
 
         :return: Content to populate the bottom toolbar.
         """
@@ -2627,7 +2653,7 @@ class Cmd:
         returned, a subprocess that finally exited -- and once it has, the terminal is ours
         again and this stops refusing.
 
-        :raises RuntimeError: while the surviving display still holds the terminal
+        :raises _DisplayStillRunningError: while the surviving display still holds the terminal
         """
         display = self._display_holding_terminal
         if display is None:
@@ -2638,7 +2664,7 @@ class Cmd:
             # application still dressed as the command display.
             self._display_holding_terminal = None
             return
-        raise RuntimeError("the bottom toolbar's display has not released the terminal")
+        raise command_toolbar._DisplayStillRunningError("the bottom toolbar's display has not released the terminal")
 
     def _await_terminal_ownership(self) -> bool:
         """Wait for a display that would not stop to release the terminal before the main prompt.
@@ -2740,6 +2766,17 @@ class Cmd:
         """The reserved-row toolbar owning the terminal, or ``None`` in legacy mode."""
         return self._reserved_toolbar
 
+    def _show_toolbar_message(self, message: str) -> None:
+        """Show what is to be known about the reserved toolbar, where it does not go into the middle of a prompt.
+
+        :param message: an error which the application carries on after
+        """
+        if self._command_toolbar is not None and self._command_toolbar.is_active:
+            self.perror(message)
+        else:
+            # Above the main prompt, or the next one
+            self.add_alert(msg=Text(message, style=Cmd2Style.ERROR))
+
     @contextlib.contextmanager
     def _reserved_toolbar_context(self) -> Generator[None]:
         """Own the reserved-row toolbar for the lifetime of one command loop.
@@ -2748,9 +2785,9 @@ class Cmd:
         session in use *now*: a caller may have replaced ``main_session`` since, and the
         terminal it renders to is what decides whether a reservation is possible.
 
-        A refused reservation is not a refused loop. Below the two-row floor there is nothing
-        to reserve and the toolbar renders natively, which is why the object is kept even when
-        it is inactive -- the terminal can grow back.
+        A refused reservation is not a refused loop. A terminal which would be left with fewer
+        than two rows for everything else has none reserved, and the toolbar renders natively,
+        which is why the object is kept even when it is inactive -- the terminal can grow back.
         """
         mode, _reason = select_toolbar_mode(
             self._bottom_toolbar_mode,
@@ -2763,19 +2800,38 @@ class Cmd:
             yield
             return
 
-        toolbar = ReservedToolbar(self.main_session, lambda: self.main_session.bottom_toolbar)
-        try:
+        toolbar = ReservedToolbar(
+            self.main_session,
+            lambda: self.main_session.bottom_toolbar,
+            reserved_rows=self._bottom_toolbar_reserved_lines,
+        )
+        toolbar.message_handler = self._show_toolbar_message
+
+        def stop() -> None:
+            try:
+                toolbar.stop()
+            finally:
+                self._reserved_toolbar = None
+
+        # Stopped under protection. A Ctrl-C which cut that short could leave the shell with a scroll region.
+        finish = self._display_protection.finishing(stop)
+        with finish, finish:
             # Another thread can have a pager open in a display of its own, which has borrowed the application
             # that the reservation is bound to. No other can start once there is a reservation.
             with self._suspend_pager_display():
                 self._reserved_toolbar = toolbar
                 toolbar.start()
             yield
-        finally:
-            try:
-                toolbar.stop()
-            finally:
-                self._reserved_toolbar = None
+
+    def _begin_prompt_above_reserved_rows(self, reserved: ReservedToolbar) -> bool:
+        """Have the terminal ready for a prompt, and tell whether it is drawn above reserved rows.
+
+        A Ctrl-C which cut this short could leave the terminal's lock held, which the thread of the next
+        command's display waits for, or the rows not reserved. This calls nothing of the application's which could
+        take long, so none is needed.
+        """
+        with self._display_protection:
+            return reserved.begin_prompt()
 
     @contextlib.contextmanager
     def _suspend_pager_display(self, *, close: bool = True) -> Generator[None]:
@@ -4091,9 +4147,22 @@ class Cmd:
         if threading.current_thread() is threading.main_thread():
             # The command loop runs here, and a prompt is what comes next. Nothing else is to have the terminal by then.
             # The prompt uses the reserved rows as well, so they are not given back.
-            with self._quiesce_bottom_toolbar():
-                self._restore_terminal_settings()
-                return self._call_cmdfinalization_hooks(stop, statement)
+            known = self._display_holding_terminal is not None
+            quiet = False
+            try:
+                with self._quiesce_bottom_toolbar():
+                    quiet = True
+                    self._restore_terminal_settings()
+                    return self._call_cmdfinalization_hooks(stop, statement)
+            except command_toolbar._DisplayStillRunningError as exc:
+                if quiet:
+                    # An error of a hook's, or of the display which was to go on after them
+                    raise
+                # The display keeps the terminal, whose settings are left as they are. The hooks may have a file or a
+                # connection to close, and need no terminal for it.
+                if not known:
+                    self.perror(f"Disabling the bottom toolbar during commands: {exc}")
+            return self._call_cmdfinalization_hooks(stop, statement)
 
         # The terminal is not this thread's to take. A toolbar which another thread's command shows stays, and so does a
         # pager which someone is reading. A display sets the terminal back as it stops, and none starts while the
@@ -4760,8 +4829,7 @@ class Cmd:
         reserved = self._reserved_toolbar
         owns_the_reservation = session is self.main_session or (reserved is not None and reserved.can_manage(session))
         with self._quiesce_bottom_toolbar() if owns_the_reservation else self.suspend_bottom_toolbar():
-            if owns_the_reservation and reserved is not None and reserved.bridge is not None:
-                reserved.bridge.finish_command_output()
+            if owns_the_reservation and reserved is not None and self._begin_prompt_above_reserved_rows(reserved):
                 with reserved.prompt_session(session):
                     return self._read_raw_input_now(prompt, session, **prompt_kwargs)
             return self._read_raw_input_now(prompt, session, **prompt_kwargs)
@@ -5984,9 +6052,11 @@ class Cmd:
                         self._select_app_session = app_session
                         try:
                             reserved = self._reserved_toolbar
-                            if reserved is not None and reserved.can_manage(self.main_session):
-                                if reserved.bridge is not None:
-                                    reserved.bridge.finish_command_output()
+                            if (
+                                reserved is not None
+                                and reserved.can_manage(self.main_session)
+                                and self._begin_prompt_above_reserved_rows(reserved)
+                            ):
                                 # ChoiceInput.prompt() constructs and runs in one step. Binding
                                 # its application first gives the initial frame reserved geometry.
                                 selection = ChoiceInput(

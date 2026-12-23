@@ -121,7 +121,7 @@ def serialize_pipe_input(pipe: Any) -> None:
 class ApplicationHarness:
     """A cmd2 application whose main session renders to a terminal the test can read."""
 
-    def __init__(self, mode: str = "reserved", rows: int = 24, toolbar: Any = "STATUS") -> None:
+    def __init__(self, mode: str = "reserved", rows: int = 24, toolbar: Any = "STATUS", lines: int = 1) -> None:
         self.stream = TtyStringIO()
         self.size = Size(rows=rows, columns=80)
         self.backend = Vt100_Output(self.stream, lambda: self.size)
@@ -135,7 +135,7 @@ class ApplicationHarness:
         # means asking for a console the CI runner does not have.
         self._session_context = create_app_session(input=self.pipe, output=self.backend)
         self._session_context.__enter__()
-        self.app = cmd2.Cmd(allow_cli_args=False, bottom_toolbar_mode=mode)
+        self.app = cmd2.Cmd(allow_cli_args=False, bottom_toolbar_mode=mode, bottom_toolbar_reserved_lines=lines)
         # The command's output and the toolbar's paints share one terminal, as they do in
         # life: the stream cmd2 writes to is the stream the backend renders to.
         self.app.stdout = self.stream

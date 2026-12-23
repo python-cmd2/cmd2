@@ -553,7 +553,8 @@ class TestPromptSuspension:
                 harness.app._read_raw_input("> ", harness.app.main_session)
 
                 assert seen == [True]
-                assert "\x1b[r" not in harness.written()
+                # They are given back with what is in them erased
+                assert "\x1b[J\x1b[r" not in harness.written()
         finally:
             harness.close()
 

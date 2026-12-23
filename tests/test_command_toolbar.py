@@ -1273,7 +1273,7 @@ class LegacyConsoleOutput(CursorOutput):
         self.size = Size(rows=24, columns=79)
 
     def get_win32_screen_buffer_info(self) -> SimpleNamespace:
-        return SimpleNamespace(dwSize=SimpleNamespace(X=80, Y=24))
+        return SimpleNamespace(dwSize=SimpleNamespace(X=80, Y=24), dwCursorPosition=SimpleNamespace(X=0, Y=0))
 
 
 class WindowsConsoleOutput(LegacyConsoleOutput):
@@ -2209,7 +2209,9 @@ class EscapeBlindOutput(RecordingOutput):
     """prompt-toolkit's Win32Output, as far as it can be told apart: a Windows console output with no vt100 output."""
 
     def get_win32_screen_buffer_info(self) -> SimpleNamespace:
-        return SimpleNamespace(dwSize=SimpleNamespace(X=self.size.columns + 1, Y=self.size.rows))
+        return SimpleNamespace(
+            dwSize=SimpleNamespace(X=self.size.columns + 1, Y=self.size.rows), dwCursorPosition=SimpleNamespace(X=0, Y=0)
+        )
 
 
 class EscapeAwareOutput(EscapeBlindOutput):
@@ -2539,6 +2541,110 @@ def test_long_output_leaves_the_line_it_continues_on_the_screen(monkeypatch, too
     # The pager opens and closes on the display's screen, which is left only as the display stops.
     written = terminal.getvalue()
     assert written.count("\x1b[?1049h") == written.count("\x1b[?1049l") == 1
+
+
+@contextlib.contextmanager
+def toolbar_on_an_emulated_terminal(size: Size) -> Iterator[tuple[Cmd, EmulatedTerminal]]:
+    """An application with a bottom toolbar on a terminal which keeps a screen, below a line which is there already."""
+    with create_pipe_input() as pipe:
+        terminal = EmulatedTerminal(pipe, size)
+        output = Vt100_Output(terminal, lambda: size)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = terminal
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar="STATUS")
+            terminal.write("before\n")
+            yield app, terminal
+
+
+@pytest.mark.parametrize("drawn", [True, False], ids=["toolbar drawn again", "command ends at once"])
+@pytest.mark.parametrize(
+    ("written", "shown", "next_row"),
+    [
+        pytest.param("Password:", ["Password:"], 2, id="unfinished"),
+        pytest.param("x" * 30, ["x" * 30], 2, id="as wide as the terminal"),
+        pytest.param("one\ntwo\nthree\nfour\nfive\nsix\nseven", ["six", "seven"], 7, id="unfinished on the last row"),
+        pytest.param("done\n", ["done"], 2, id="finished"),
+        pytest.param("", ["before"], 1, id="nothing"),
+    ],
+)
+def test_line_which_another_program_leaves_unfinished_is_kept(written, shown, next_row, drawn) -> None:
+    """The toolbar is drawn from the first column of the cursor's row, and erased from there as the command ends.
+
+    That took with it what a program had written on that row, such as the output of ``!printf foo``. What follows, which
+    is the next prompt here, goes on a row of its own, as it does after such output of cmd2's own.
+    """
+    with toolbar_on_an_emulated_terminal(Size(rows=8, columns=30)) as (app, terminal):
+        with app._command_toolbar_context():
+            with app.suspend_bottom_toolbar():
+                terminal.write(written)
+            if drawn:
+                draw_where_the_cursor_is_known(app._command_toolbar)
+                assert terminal.screen.display[-1].startswith("STATUS")
+        cursor = terminal.screen.cursor
+        rows = [row.rstrip() for row in terminal.screen.display]
+    assert (cursor.y, cursor.x) == (next_row, 0)
+    assert rows[next_row - len(shown) : next_row] == shown
+    assert not any(rows[next_row:])
+
+
+def test_output_which_follows_a_line_another_program_leaves_unfinished_is_written_below_it() -> None:
+    with toolbar_on_an_emulated_terminal(Size(rows=8, columns=30)) as (app, terminal), app._command_toolbar_context():
+        for name in ("one", "two"):
+            with app.suspend_bottom_toolbar():
+                terminal.write(name)
+            app.poutput(f"after {name}")
+    assert [row.rstrip() for row in terminal.screen.display[:6]] == ["before", "one", "after one", "two", "after two", ""]
+
+
+@pytest.mark.parametrize("drawn", [True, False], ids=["toolbar drawn first", "opens at once"])
+def test_line_which_another_program_leaves_unfinished_is_kept_by_a_pager(monkeypatch, drawn) -> None:
+    """The pager can open before the terminal has said where the program left the cursor."""
+    with toolbar_on_an_emulated_terminal(Size(rows=8, columns=30)) as (app, terminal):
+
+        def quit_pager(ui) -> None:
+            if ui.full_screen:
+                send_keys(app, app.main_session.input, "q")
+
+        app.main_session.app.after_render += quit_pager
+        with app._command_toolbar_context():
+            display = app._command_toolbar
+            with app.suspend_bottom_toolbar():
+                terminal.write("Password:")
+            if drawn:
+                draw_where_the_cursor_is_known(display)
+            assert display.page("line\n" * 50, chop=False)
+            draw_where_the_cursor_is_known(display)
+        assert "\x1b[?1049h" in terminal.getvalue()
+    assert [row.rstrip() for row in terminal.screen.display[:3]] == ["before", "Password:", ""]
+
+
+@pytest.mark.parametrize(("column", "written"), [(3, ["\r\n"]), (0, [])])
+def test_line_which_another_program_leaves_unfinished_on_a_windows_console_is_ended(column, written) -> None:
+    """A Windows console is asked where its cursor is, and answers at once."""
+    position = 0
+    raw = []
+
+    class Console(WindowsConsoleOutput):
+        def get_win32_screen_buffer_info(self) -> SimpleNamespace:
+            info = super().get_win32_screen_buffer_info()
+            info.dwCursorPosition.X = position
+            return info
+
+        def write_raw(self, data: str) -> None:
+            raw.append(data)
+
+    stream = Terminal()
+    with create_pipe_input() as pipe:
+        output = Console(stream)
+        with create_app_session(input=pipe, output=output):
+            app = Cmd(allow_cli_args=False)
+            app.stdout = stream
+            app.main_session = PromptSession(input=pipe, output=output, bottom_toolbar="STATUS")
+            with app._command_toolbar_context(), app.suspend_bottom_toolbar():
+                assert raw == []
+                position = column
+    assert raw == written
 
 
 @pytest.mark.parametrize(
@@ -5801,6 +5907,50 @@ def test_command_toolbar_suspension_does_not_hand_over_a_terminal_it_still_owns(
         blocked.set()
 
 
+def test_finalization_hooks_run_though_the_display_does_not_stop(toolbar_app, monkeypatch, capsys) -> None:
+    """Such as one which closes a file or a connection. They need no terminal, and later commands have theirs as well."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    restored = mock.Mock()
+    monkeypatch.setattr(app, "_restore_terminal_settings", restored)
+    finalized = []
+
+    def hook(data: cmd2.plugin.CommandFinalizationData) -> cmd2.plugin.CommandFinalizationData:
+        finalized.append(data.statement.command)
+        return data
+
+    app.register_cmdfinalization_hook(hook)
+    try:
+        with app._command_toolbar_context():
+            _block_the_display(app, blocked)
+            assert app.onecmd_plus_hooks("set") is False
+            assert "did not stop" in capsys.readouterr().err
+            assert app.onecmd_plus_hooks("quit") is True
+            assert capsys.readouterr().err == ""
+        assert finalized == ["set", "quit"]
+        # The display still reads keys from the terminal
+        restored.assert_not_called()
+    finally:
+        blocked.set()
+
+
+def test_a_finalization_hook_which_finds_the_display_does_not_stop_runs_once(toolbar_app, monkeypatch, capsys) -> None:
+    """An error of its own is reported as any other of a hook's is."""
+    app, _, _ = toolbar_app
+    finalized = []
+
+    def hook(data: cmd2.plugin.CommandFinalizationData) -> cmd2.plugin.CommandFinalizationData:
+        finalized.append(data.statement.command)
+        raise command_toolbar._DisplayStillRunningError("the hook's own")
+
+    app.register_cmdfinalization_hook(hook)
+    with app._command_toolbar_context():
+        app.onecmd_plus_hooks("set")
+    assert finalized == ["set"]
+    assert "the hook's own" in capsys.readouterr().err
+
+
 def test_command_toolbar_that_would_not_stop_is_not_used_again(toolbar_app, monkeypatch) -> None:
     """The surviving thread outlives this display object, so the refusal has to as well."""
     app, _, _ = toolbar_app
@@ -6128,3 +6278,66 @@ def test_restoring_the_legacy_display_on_a_stopped_display_changes_nothing(toolb
     display._restore_legacy_display()
     assert display._proxy is None
     assert app.main_session.app.layout is layout
+
+
+class TestWaitingToKnowOfAnUnfinishedLine:
+    """A pager waits for the terminal to say where the cursor is, and is woken as soon as it has."""
+
+    @staticmethod
+    def waiting(toolbar) -> None:
+        toolbar._line_may_be_unfinished = True
+        toolbar._line_is_known.clear()
+
+    def test_the_answer_ends_the_wait_at_once(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with mock.patch.object(toolbar, "_reserved_bridge", return_value=object()):
+                self.waiting(toolbar)
+                answer = threading.Timer(0.05, toolbar._line_is_known.set)
+                answer.start()
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                answer.join()
+                assert time.monotonic() - started < command_toolbar._CURSOR_REPORT_TIMEOUT
+
+    def test_a_terminal_which_does_not_answer_is_given_up_on(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with (
+                mock.patch.object(toolbar, "_reserved_bridge", return_value=object()),
+                mock.patch.object(command_toolbar, "_CURSOR_REPORT_TIMEOUT", 0.25),
+                mock.patch.object(toolbar, "_check_running") as check_running,
+            ):
+                self.waiting(toolbar)
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                assert time.monotonic() - started >= 0.25
+                # Looked at now and then, and not every few milliseconds
+                assert 1 <= check_running.call_count <= 4
+            toolbar._line_is_known.set()
+
+    def test_a_display_which_has_stopped_ends_the_wait(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with (
+                mock.patch.object(toolbar, "_reserved_bridge", return_value=object()),
+                mock.patch.object(toolbar, "_check_running", side_effect=EOFError),
+            ):
+                self.waiting(toolbar)
+                with pytest.raises(EOFError):
+                    toolbar._wait_to_know_of_an_unfinished_line()
+            toolbar._line_is_known.set()
+
+    def test_there_is_nothing_to_wait_for_without_reserved_rows(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with mock.patch.object(toolbar, "_reserved_bridge", return_value=None):
+                self.waiting(toolbar)
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                assert time.monotonic() - started < 0.1
+            toolbar._line_is_known.set()

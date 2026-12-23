@@ -24,13 +24,16 @@ bookkeeping. It is a narrow initialization contract tied to a qualified prompt-t
 and :mod:`tests.test_prompt_toolkit_bridge` holds it to that version by name.
 """
 
+import asyncio
 import re
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+from prompt_toolkit.renderer import CPR_Support
 
 from .output_recorder import OperationBatch, PreflightFacts, RecordingOutput
 from .terminal_transaction import TerminalLock, assert_no_terminal_transaction
@@ -44,9 +47,10 @@ if TYPE_CHECKING:  # pragma: no cover
     from .terminal_display import TerminalDisplay
 
 
-#: How many frames in a row may fail to prepare and still be retried at once. A layout
-#: callback which raises once is given another chance; one which always raises is not.
-_MAX_PREPARATION_RETRIES = 2
+#: How many times the frame a prompt ends with is attempted. Each attempt is lost to something
+#: which happened to the terminal while it was made, such as one more step of a window which is
+#: being dragged, so there is nothing to be gained by many.
+_LAST_FRAME_ATTEMPTS = 5
 
 #: Control that moves nothing the user can see: carriage returns, CSI sequences such as an SGR
 #: reset, and OSC sequences such as a window title. Removed before deciding whether output ended
@@ -55,6 +59,12 @@ _MAX_PREPARATION_RETRIES = 2
 #: at a time. A pattern for a whole run of them at the end of the text would be tried again from
 #: each sequence of every run, which takes a time that goes up with the square of its length.
 _INVISIBLE_CONTROL = re.compile(r"\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+#: What saves the cursor: DECSC, and the form of it which SCO's console had
+_CURSOR_SAVE = re.compile(r"\x1b7|\x1b\[s")
+
+#: The start of one of those which a write can end with, for the next write to finish
+_CURSOR_SAVE_START = re.compile(r"\x1b\[?\Z")
 
 
 class ReservedModeFailureError(RuntimeError):
@@ -148,10 +158,8 @@ class PromptToolkitBridge:
         self._reserved_emission_stopped = False
         self._redraw_pending = False
         self._redraw_scheduler: Callable[[], None] | None = None
-        # Frames in a row whose preparation raised. A layout which raises every time is
-        # retried only so often; see _retry_frame().
-        self._failed_preparations = 0
-        self._pending_error: BaseException | None = None
+        # The run of the application which last had a frame drawn, by the future it waits for
+        self._drawn_run: asyncio.Future[Any] | None = None
         self._prompt_anchor: int | None = None
         self._resynchronization_reason: str | None = None
         # One entry per outstanding request, in the order they went out. An entry is ``None``
@@ -167,7 +175,7 @@ class PromptToolkitBridge:
         # What this bridge put in their place, so teardown can tell its own replacements from
         # something another caller installed afterwards.
         self._installed: dict[str, Any] = {}
-        self._emission_stopped_handler: Callable[[], None] | None = None
+        self._emission_stopped_handler: Callable[[BaseException], None] | None = None
         self._frame_committed_handler: Callable[[], object] | None = None
         self._render_attempted_handler: Callable[[], object] | None = None
         # Whether the last thing this bridge tried to emit actually reached the terminal, or
@@ -182,6 +190,9 @@ class PromptToolkitBridge:
         # leaves it at the start of a row holding none of that output. Not the opposite of the
         # flag above: after a guest program neither is known. An erase clears only the flag above.
         self._command_output_ended_a_line = False
+        self._command_saved_the_cursor = False
+        # The start of a sequence which saves the cursor, if the last write ended with one
+        self._cursor_save_start = ""
 
     # -- what is known ---------------------------------------------------------------------
 
@@ -246,14 +257,6 @@ class PromptToolkitBridge:
             terminal=self._terminal_generation,
         )
 
-    def take_pending_error(self) -> BaseException | None:
-        """Take the failure waiting to be reported, if there is one.
-
-        :return: the error to report once, or ``None``
-        """
-        error, self._pending_error = self._pending_error, None
-        return error
-
     # -- invalidation ----------------------------------------------------------------------
 
     def set_redraw_scheduler(self, scheduler: "Callable[[], None]") -> None:
@@ -297,6 +300,12 @@ class PromptToolkitBridge:
             if visible:
                 self._unfinished_command_output = not visible.endswith("\n")
                 self._command_output_ended_a_line = visible.endswith("\n")
+            # A sequence can be split between two writes, as by a program which writes a byte at a time
+            joined = self._cursor_save_start + data
+            if _CURSOR_SAVE.search(joined):
+                self._command_saved_the_cursor = True
+            start = _CURSOR_SAVE_START.search(joined)
+            self._cursor_save_start = start.group() if start else ""
         self._prompt_anchor = prompt_anchor
         # Only the frame in flight goes; it was prepared against the cursor and content this
         # write moved, so committing it would emit a stale frame. The renderer's baseline is
@@ -316,24 +325,64 @@ class PromptToolkitBridge:
         """Whether the last visible command output stopped part-way through a line."""
         return self._unfinished_command_output
 
+    @property
+    def command_saved_the_cursor(self) -> bool:
+        """Whether the command which runs may still go back to where it saved the cursor.
+
+        A terminal keeps one saved cursor, and painting the toolbar takes the place of it. How often
+        the command goes back to it cannot be known, so this holds until a prompt or another
+        program has the terminal, or it is resized. Going back once does not end it: a script saves the cursor once,
+        and goes back for each step of the progress which it shows.
+        """
+        return self._command_saved_the_cursor
+
     def forget_unfinished_command_output(self) -> None:
         """Drop the verdict about a line in progress: the cursor is no longer where it left it.
 
         A guest program that took the terminal, or an erase that cleared the screen, has moved
         the cursor since. The line the verdict described may well be finished by now, and
         adding a newline for it would push the next prompt down by a blank line. Output the
-        guest itself left unfinished is not seen here -- it bypasses the serializer -- and is
-        the guest's to finish, as it was before the reservation existed.
+        guest itself left unfinished is not seen here -- it bypasses the serializer. Where the
+        cursor is once the guest is done tells of it: see ``note_line_left_unfinished``.
         """
         self._unfinished_command_output = False
         self._command_output_ended_a_line = False
+        self._command_saved_the_cursor = False
+        self._cursor_save_start = ""
+
+    def note_line_left_unfinished(self) -> None:
+        """Record that a guest gave the terminal back partway along a line.
+
+        Output which follows continues that line, and the next prompt or pager starts below it,
+        as with a line which the command itself left unfinished.
+
+        Called with the terminal's reply still to be reported, or on a console which needs no
+        asking. Output does not wait for a reply. If any has ended a line since the guest was
+        done, that line is finished, whatever the reply says of where the cursor was. A reply
+        which an erase has made untrue says nothing at all.
+        """
+        with self._lock.transaction("line left unfinished"):
+            erased = bool(self._pending_cpr) and self._pending_cpr[0] is None
+            if not erased and not self._command_output_ended_a_line:
+                self._unfinished_command_output = True
 
     def before_managed_write(self) -> None:
-        """Remove retained pager-startup cells before output can scroll them into history.
+        """Have the rows of the toolbar out of the way of output which is about to be written.
 
         Called inside the writer's transaction, before emitting any command text.
+
+        Retained pager-startup cells are removed before output can scroll them into history.
+
+        The region is installed again if the terminal has been resized, which sets it back to the
+        whole screen: a line written on the last row above the toolbar would move on to the
+        toolbar's, and the next be written over it. Something else notices a resize too, but
+        later, and on Windows as much as half a second later. Output which the terminal has
+        taken but not yet shown when it is resized is beyond any help from here.
         """
         self._display.clear_deferred_band()
+        # What cannot be done now is done by the next frame. It is not the command's to fail for.
+        with suppress(Exception):
+            self.reconfigure_if_resized()
 
     def finish_command_output(self) -> None:
         """Start the next prompt on a fresh line if command output left one unfinished.
@@ -342,6 +391,8 @@ class PromptToolkitBridge:
         prompt's first render preserves that line, including at the scrolling margin.
         """
         with self._lock.transaction("finish command output"):
+            self._command_saved_the_cursor = False
+            self._cursor_save_start = ""
             if self._unfinished_command_output:
                 self._display.output.write_raw("\r\n")
                 self._display.output.flush()
@@ -417,28 +468,28 @@ class PromptToolkitBridge:
         """
         self._render_suppressed = suppressed
 
-    def set_emission_stopped_handler(self, handler: "Callable[[], None]") -> None:
+    def set_emission_stopped_handler(self, handler: "Callable[[BaseException], None]") -> None:
         """Install what to call when reserved rendering has to be abandoned.
 
         The owner of the reservation is what runs here: rendering cannot resume until the rows
         have been given back and this bridge unbound, and only the owner can do either.
 
-        :param handler: called once, when emission is abandoned
+        :param handler: called once, when emission is abandoned, with the error it was abandoned
+            for. The terminal's lock can be held then.
         """
         self._emission_stopped_handler = handler
 
     def stop_reserved_emission(self, error: BaseException) -> None:
         """Abandon reserved rendering after a failure that could not be cleaned up.
 
-        :param error: what went wrong, to be reported once
+        :param error: what went wrong, for the owner to report
         """
         if self._reserved_emission_stopped:
             return
         self._reserved_emission_stopped = True
-        self._pending_error = error
         self._retire()
         if self._emission_stopped_handler is not None:
-            self._emission_stopped_handler()
+            self._emission_stopped_handler(error)
 
     def set_prompt_anchor(self, physical_row: int) -> None:
         """Record the physical row the prompt starts on.
@@ -468,12 +519,7 @@ class PromptToolkitBridge:
         ran this frame, so a retry coalesced into it would never be scheduled at all: a
         frame of the built-in pager's which could not be prepared would not be followed by
         another until a key or a refresh timer caused one.
-
-        A frame whose preparation keeps raising is retried only a few times. Its layout is
-        broken until something changes, and whatever changes it causes a frame of its own.
         """
-        if self._failed_preparations > _MAX_PREPARATION_RETRIES:
-            return
         self._redraw_pending = True
         if self._redraw_scheduler is not None:
             self._redraw_scheduler()
@@ -591,7 +637,13 @@ class PromptToolkitBridge:
             # on the renderer and nothing routes through here at all.
             return
 
-        self._reconfigure_if_resized()
+        if is_done and not self._render_suppressed:
+            self._last_emission_committed = self._draw_last_frame(app, layout)
+            if self._last_emission_committed and self._frame_committed_handler is not None:
+                self._frame_committed_handler()
+            return
+
+        self.reconfigure_if_resized()
 
         if self._needs_resynchronization:
             try:
@@ -622,18 +674,58 @@ class PromptToolkitBridge:
                 self._frame_committed_handler()
             return
 
-        prepared = self.prepare(app, layout, is_done=is_done)
-        if prepared is None:
+        try:
+            prepared = self.prepare(app, layout, is_done=is_done)
+        except Exception as error:
+            if app.is_running and app.future is not self._drawn_run:
+                # Without a bridge, the first frame is drawn before the application waits for
+                # anything, and its error goes to whoever runs the application. Here it can have
+                # had to wait for the terminal to say where the cursor is. Raised from there, it
+                # would go to prompt-toolkit, which asks for Enter and draws the frame again: a
+                # prompt which can never be drawn would never end.
+                app.exit(exception=error)
+                return
+            raise
+        if prepared is None or not self.commit(prepared):
             self._retry_frame()
             return
-        if not self.commit(prepared):
-            self._retry_frame()
-            return
+        self._drawn_run = app.future
         self._last_emission_committed = True
         if self._frame_committed_handler is not None:
             self._frame_committed_handler()
 
-    def _reconfigure_if_resized(self) -> None:
+    def _draw_last_frame(self, app: "Application[Any]", layout: Any) -> bool:
+        """Draw the frame a prompt ends with, which leaves the line that was typed on the screen.
+
+        Any other frame which cannot be drawn is followed by one which can. This one is not: the
+        application is over. Were it to wait for the terminal to say where the prompt starts,
+        nothing would be left to draw it by the time the reply came, and the output of the command
+        would go on the prompt's row in place of what was typed.
+
+        It does not need to be told. The renderer begins this frame by moving from where it left
+        the cursor to the start of the prompt and erasing what is there, and neither a resize nor
+        an erase moves the cursor away from the text it is in.
+
+        :param app: the application being rendered
+        :param layout: the layout to render
+        :return: whether the frame was emitted
+        """
+        if self._renderer.full_screen:
+            # It would be gone with the alternate screen, which the renderer leaves right after it
+            return False
+        for _ in range(_LAST_FRAME_ATTEMPTS):
+            self.reconfigure_if_resized()
+            if self._needs_resynchronization:
+                policy = self._desired_policy()
+                with self._lock.transaction("resynchronize the last frame"):
+                    if not self._reserved_emission_stopped:
+                        self._establish(policy, self._usable_prompt_anchor(), draw_from_cursor=True)
+            prepared = self.prepare(app, layout, is_done=True)
+            if prepared is not None and self.commit(prepared):
+                return True
+        return False
+
+    def reconfigure_if_resized(self) -> None:
         """Remeasure the physical terminal and re-establish the region if it changed size.
 
         The command display runs on its own thread, where the window-change signal cannot be
@@ -667,6 +759,8 @@ class PromptToolkitBridge:
                 # the old band's: the terminal dropped the scroll region when it was resized.
                 self._display.reconfigure(cursor_row_is_fresh=self._render_suppressed and self._command_output_ended_a_line)
         self.forget_prompt_anchor()
+        # Installing the region has just taken the place of it, and the band is blank until it is painted
+        self._command_saved_the_cursor = False
         # A prompt owes recovery: its origin has to be re-established from the terminal, and
         # its frame repainted. A command does not -- it owns the cursor and is still writing
         # to it, so a homing recovery would move the cursor off the line in progress. The
@@ -735,7 +829,7 @@ class PromptToolkitBridge:
         # make this bounded erase run against the whole screen, deleting lines and scrolling
         # the old toolbar row up into the output. Reinstalling the region for the new size
         # first -- which also clears the old band -- keeps the erase bounded.
-        self._reconfigure_if_resized()
+        self.reconfigure_if_resized()
         if self._render_suppressed:
             # The command display owns the terminal and draws nothing of its own, so this
             # erase would only clear command output -- including a line left in progress. The
@@ -803,6 +897,7 @@ class PromptToolkitBridge:
         :param layout: the layout to render; the application's own by default
         :param is_done: whether this is the final frame of a prompt
         :return: the prepared frame, or ``None`` if one cannot be prepared right now
+        :raises Exception: what the application's layout, or a callback of it, raised
         """
         assert_no_terminal_transaction("preparing a renderer frame")
         if self._reserved_emission_stopped or self._needs_resynchronization or self._preparing or self._in_flight is not None:
@@ -830,19 +925,16 @@ class PromptToolkitBridge:
         in_alternate_screen = self._renderer._in_alternate_screen
         # What the terminal was last sent, and where that left the cursor. The renderer takes
         # the frame it is about to prepare as both, whether or not the frame is emitted.
-        baseline = (self._renderer._last_screen, self._renderer._cursor_pos)
+        last_screen, cursor = self._renderer._last_screen, self._renderer._cursor_pos
         try:
             render(app, app.layout if layout is None else layout, is_done)
-        except Exception as error:  # noqa: BLE001 - a layout callback must not end a command
-            self._pending_error = error
-            self._failed_preparations += 1
+        except Exception:
             self._forget_screen_switch(in_alternate_screen)
             self.require_resynchronization("preparing the frame raised")
-            return None
+            raise
         finally:
             self._renderer.output = original
             self._preparing = False
-        self._failed_preparations = 0
 
         with self._lock.transaction("publish"):
             # Checking and publishing are one step. Apart, they are two, and a writer that
@@ -855,6 +947,7 @@ class PromptToolkitBridge:
                 # reservation outright. Either way the operations are recorded against a
                 # terminal that has moved on.
                 self._retire()
+                self._renderer._cursor_pos = cursor
                 self._forget_screen_switch(in_alternate_screen)
                 return None
 
@@ -870,7 +963,7 @@ class PromptToolkitBridge:
                 # the next one would find nothing to draw where the two agree, and what is on
                 # the terminal would stay as it was.
                 self._in_flight = None
-                self._renderer._last_screen, self._renderer._cursor_pos = baseline
+                self._renderer._last_screen, self._renderer._cursor_pos = last_screen, cursor
                 self._forget_screen_switch(in_alternate_screen)
                 return None
 
@@ -878,7 +971,7 @@ class PromptToolkitBridge:
                 batch=recorder.batch(),
                 generations=generations,
                 in_alternate_screen=in_alternate_screen,
-                cursor_before=baseline[1],
+                cursor_before=cursor,
             )
             self._in_flight = prepared
             return prepared
@@ -892,6 +985,8 @@ class PromptToolkitBridge:
         assert_no_terminal_transaction("committing a prepared frame")
         with self._lock.transaction("commit", generation=prepared.generations.geometry):
             if not self._still_current(prepared):
+                # It has moved nothing, and the renderer has taken its cursor for the terminal's
+                self._renderer._cursor_pos = prepared.cursor_before
                 self._forget_screen_switch(prepared.in_alternate_screen)
                 return False
             replaying = False
@@ -902,8 +997,12 @@ class PromptToolkitBridge:
                 replaying = True
                 prepared.batch.replay(self._display.output)
                 self._display.output.flush()
-            except Exception as error:  # noqa: BLE001 - the terminal's state is now unknown
-                self._pending_error = error
+            except Exception:  # noqa: BLE001 - the terminal's state is now unknown
+                # Not reported: the frame is drawn again once the terminal is in a known state.
+                # A terminal which cannot be put into one has the reservation given up, and what
+                # kept it from being is what is reported then. As far as can be told, the
+                # cursor is where it was: a write which fails has most often sent nothing.
+                self._renderer._cursor_pos = prepared.cursor_before
                 if not replaying:
                     # None of the frame was sent, so the screen is the one it was before, and
                     # the renderer is told so. Left believing the frame's switch to the
@@ -1059,7 +1158,11 @@ class PromptToolkitBridge:
                     # terminal unchanged can start from it instead of asking again.
                     self._prompt_anchor = origin
             if origin is None:
-                can_report = self._display.output.responds_to_cpr
+                # An output says that it answers for every terminal but a few. prompt-toolkit finds
+                # out about the others: its first request has gone unanswered then.
+                can_report = (
+                    self._display.output.responds_to_cpr and self._renderer.cpr_support is not CPR_Support.NOT_SUPPORTED
+                )
             else:
                 self._establish(policy, origin)
                 return
@@ -1070,7 +1173,7 @@ class PromptToolkitBridge:
         # would repaint the prompt over committed output.
         self.request_cursor_position()
 
-    def _establish(self, policy: TerminalModePolicy, origin: int | None) -> None:
+    def _establish(self, policy: TerminalModePolicy, origin: int | None, *, draw_from_cursor: bool = False) -> None:
         """Put the terminal into the known state, from inside the transaction.
 
         Recovery is marked complete here rather than after the lock is given back: whoever
@@ -1078,7 +1181,9 @@ class PromptToolkitBridge:
         already been done.
 
         :param policy: the mode policy to establish
-        :param origin: the prompt's physical row, or ``None`` to preserve the command cursor
+        :param origin: the prompt's physical row, or ``None`` to leave the cursor where it is
+        :param draw_from_cursor: whether a frame is to be drawn even if ``origin`` is ``None``,
+            from where the renderer has the cursor
         """
         output = self._display.output
         if origin is not None:
@@ -1100,8 +1205,14 @@ class PromptToolkitBridge:
         self._needs_resynchronization = False
         self._resynchronization_reason = None
         self._in_flight = None
-        if origin is not None:
-            self._initialize_renderer(policy, origin)
+        # What the terminal was just told, which the renderer never looks at again. It turns off as
+        # it stops only what it knows to be on, and whatever has the terminal next would find the
+        # rest still on. That goes for the command display too, which draws nothing.
+        self._renderer._bracketed_paste_enabled = True
+        self._renderer._mouse_support_enabled = policy.mouse_support
+        self._renderer._cursor_key_mode_reset = True
+        if origin is not None or draw_from_cursor:
+            self._initialize_renderer(origin)
 
     def _usable_rows(self) -> int:
         """How many rows the application may use right now.
@@ -1141,6 +1252,9 @@ class PromptToolkitBridge:
         and get a different answer, as it can wait for another reply, so here it is refused
         outright and the owner falls back to compatibility rendering.
 
+        A prompt of several lines starts above the row its cursor is on, by as many rows as the
+        renderer put the cursor below it.
+
         :return: the one-based physical row, or ``None`` if the backend cannot report it
         :raises ReservedModeFailureError: if the reported row is outside the usable region
         """
@@ -1150,7 +1264,7 @@ class PromptToolkitBridge:
         usable = self._usable_rows()
         if not 1 <= row <= usable:
             raise ReservedModeFailureError(f"the terminal reports the cursor on row {row}, outside the usable rows 1-{usable}")
-        return row
+        return max(1, row - self._renderer._cursor_pos.y)
 
     def _desired_policy(self) -> TerminalModePolicy:
         """Evaluate the current owner's mode policy, off the terminal lock.
@@ -1159,30 +1273,29 @@ class PromptToolkitBridge:
         """
         return TerminalModePolicy(mouse_support=bool(self._renderer.mouse_support()))
 
-    def _initialize_renderer(self, policy: TerminalModePolicy, origin: int) -> None:
+    def _initialize_renderer(self, origin: int | None) -> None:
         """Tell the renderer what the terminal now is.
 
         This is the version-specific half of recovery. Each assignment answers a field that
         upstream advances during rendering and never re-checks: the diff baseline and its size
-        and style, the latched mode flags, the believed cursor position that a full repaint
-        moves *from*, the mouse handlers a discarded frame published, and the available-height
-        bookkeeping that a visible toolbar says nothing about.
+        and style, the believed cursor position that a full repaint moves *from*, the mouse
+        handlers a discarded frame published, and the available-height bookkeeping that a visible
+        toolbar says nothing about.
 
-        :param policy: the policy just established physically
-        :param origin: the physical row the cursor was just placed on
+        :param origin: the physical row the cursor was just placed on, or ``None`` if it was left
+            where the renderer has it
         """
         renderer = self._renderer
-        renderer._bracketed_paste_enabled = True
-        renderer._mouse_support_enabled = policy.mouse_support
-        renderer._cursor_key_mode_reset = True
         # Cleared rather than set: the shape was reset physically, and clearing the cache is
         # what makes the next frame establish the application's own shape again.
         renderer._last_cursor_shape = None
-        renderer._cursor_pos = Point(x=0, y=0)
         renderer._last_screen = None
         renderer._last_size = None
         renderer._last_style = None
         renderer.mouse_handlers = MouseHandlers()
+        if origin is None:
+            return
+        renderer._cursor_pos = Point(x=0, y=0)
         # Not zero. The cursor was just placed on a known row inside the usable region, so the
         # height below it is known by the same arithmetic a cursor-position reply would give:
         # zeroing it would leave the prompt's height unknown while input was allowed to
@@ -1222,6 +1335,11 @@ class PromptToolkitBridge:
             output.ask_for_cpr()
             output.flush()
             self._pending_cpr.append(generations)
+            # As the renderer does for a request of its own, so that an application which ends
+            # goes on reading until the reply is in. Unread, it would be echoed over the output
+            # of the command, or be taken for something typed. Without a loop nothing waits.
+            with suppress(RuntimeError):
+                self._renderer._waiting_for_cpr_futures.append(asyncio.get_running_loop().create_future())
         return True
 
     def report_cursor_row(self, row: int) -> bool:

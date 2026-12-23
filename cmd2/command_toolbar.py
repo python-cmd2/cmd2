@@ -24,6 +24,7 @@ from prompt_toolkit.filters import Condition, to_filter
 from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer
 from prompt_toolkit.output import Output
@@ -33,7 +34,7 @@ from prompt_toolkit.renderer import Renderer
 from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 
 from .pager import Pager, output_fits, text_columns, writable
-from .toolbar.managed_output import SerializedTerminalWriter
+from .toolbar.managed_output import OutputHold, SerializedTerminalWriter
 from .toolbar.reserved_output import ReservedOutput
 
 if TYPE_CHECKING:
@@ -47,6 +48,9 @@ _STARTUP_TIMEOUT = 10.0
 #: How long to wait for the display's thread to finish. Bounded for the same reason: a render
 #: callback blocked inside it would otherwise hold whoever is tearing the display down.
 _SHUTDOWN_TIMEOUT = 10.0
+
+#: How long a pager waits for the terminal to say where its cursor is, which is as long as prompt-toolkit does
+_CURSOR_REPORT_TIMEOUT = 1.0
 
 # Control sequences, operating system commands, and two-character escapes: text which takes
 # no room on the screen.
@@ -611,6 +615,8 @@ class CommandToolbar:
         # thread has ended.
         self._open_pagers: list[tuple[Layout, KeyBindings]] = []
         self._under_pagers = contextlib.ExitStack()
+        # What other threads write while a pager is open, when rows are reserved for the toolbar
+        self._output_hold: OutputHold | None = None
         self._pausers = 0
         # Held while the display is paused, resumed or stopped, which more than one thread can ask for. The suspensions
         # which are in force are counted, and whether the first of them paused the display for the last to resume.
@@ -637,6 +643,8 @@ class CommandToolbar:
         # Set once the display has stopped after an error. It is reported once and not
         # restarted, so a callback which keeps failing cannot repeat that at every pause.
         self._failed = False
+        # What handled a resize of the terminal before this display did, while it does. Used only on the main thread.
+        self._previous_resize_handler: Any = None
 
         session = cmd.main_session
         self.app = session.app
@@ -679,6 +687,11 @@ class CommandToolbar:
         else:
             self._layout = self._legacy_layout()
         self._display_stack: contextlib.ExitStack | None = None
+        # Whether the terminal has yet to say if whatever had it before the display left the cursor partway along a line.
+        self._line_may_be_unfinished = False
+        # Set while that is not waited for, so that a pager can wait for the answer without looking again and again
+        self._line_is_known = threading.Event()
+        self._line_is_known.set()
         bindings = KeyBindings()
 
         @bindings.add("<any>")
@@ -715,6 +728,25 @@ class CommandToolbar:
             # redraws the toolbar after the process resumes.
             event.app.suspend_to_background()
 
+        @bindings.add(Keys.CPRResponse, save_before=lambda _: False)
+        def cursor_reported(event: KeyPressEvent) -> None:
+            # The display asks for this as it starts. It waits for the answer before it draws the toolbar, writes output
+            # above it or stops, so nothing has moved the cursor yet. With reserved rows only stopping waits for it, and
+            # the bridge knows whether there has been output since.
+            row, column = map(int, event.data[2:-1].split(";"))
+            if self._line_may_be_unfinished:
+                if column > 1:
+                    bridge = self._reserved_bridge()
+                    if bridge is not None:
+                        bridge.note_line_left_unfinished()
+                    else:
+                        self._end_line()
+                        row = min(row + 1, self.app.output.get_size().rows)
+                # Last, for a pager which waits for it
+                self._line_may_be_unfinished = False
+                self._line_is_known.set()
+            event.app.renderer.report_absolute_cursor_row(row)
+
         self._bindings = bindings
         self._suspend_binding = suspend
 
@@ -722,6 +754,30 @@ class CommandToolbar:
     def _suspend_to_background(suspend_group: bool = True) -> None:
         """Suspend like upstream's ``Application.suspend_to_background()``, from any thread."""
         run_in_terminal(functools.partial(suspend_process_group, suspend_group))
+
+    def _end_line(self) -> None:
+        """Give the display rows of its own, below a line which something else left unfinished.
+
+        A renderer takes the cursor to be in the first column when it begins. It draws the toolbar from the start of that
+        row, and erases it from there, which would take with it what a program such as ``printf foo`` wrote on the row.
+        """
+        output = self.app.output
+        output.write_raw("\r\n")
+        output.flush()
+
+    def _wait_to_know_of_an_unfinished_line(self) -> None:
+        """Wait until the terminal has said whether the display began partway along a line, if rows are reserved.
+
+        A pager's first erase deletes that line unless it is known of. Without reserved rows it erases from the cursor on.
+        A terminal which does not answer is given as long as prompt-toolkit gives it.
+        """
+        deadline = time.monotonic() + _CURSOR_REPORT_TIMEOUT
+        while self._reserved_bridge() is not None:
+            remaining = deadline - time.monotonic()
+            # Woken as soon as the answer comes, and now and then to see that the display is still there to take it
+            if remaining <= 0 or self._line_is_known.wait(min(remaining, 0.1)):
+                return
+            self._check_running()
 
     def _display_started(self, app: Application[str]) -> None:  # noqa: ARG002
         """Report that the display is up and has finished its first frame."""
@@ -788,6 +844,7 @@ class CommandToolbar:
                     setattr(obj, name, cast(TextIO, wrapper))
                     stack.callback(self._restore_stream, obj, name, wrapper)
             self._context = contextvars.copy_context()
+            stack.callback(self._stop_watching_for_resizes)
             self._resume()
         except BaseException:
             # A cleanup that cannot finish is reported by the state it leaves behind -- the
@@ -805,7 +862,7 @@ class CommandToolbar:
             if getattr(obj, name) is stream:
                 setattr(obj, name, stream.original)
 
-    def _watch_for_resizes(self, stack: contextlib.ExitStack) -> None:
+    def _watch_for_resizes(self) -> None:
         """Have the display hear of a resize at once, for as long as it holds a reservation.
 
         A terminal sets its scroll region back to the whole screen when it is resized. From
@@ -814,32 +871,42 @@ class CommandToolbar:
         prompt-toolkit only looks at the size of the terminal twice a second from a thread
         other than the main one, which is where the display runs. The signal comes to the
         main thread, where the command is, and is passed on from there.
-
-        :param stack: what is undone when the display stops
         """
         sigwinch = getattr(signal, "SIGWINCH", None)
         if sigwinch is None or threading.current_thread() is not threading.main_thread():
             return
         previous = signal.getsignal(sigwinch)
-        if previous is None:
-            # Installed by something other than Python, which could not be put back.
-            return
+        # One which is None was installed by something other than Python, and could not be put back.
+        # This display's own is still there if another thread paused it.
+        if previous is not None and previous != self._resized:
+            self._previous_resize_handler = previous
+            signal.signal(sigwinch, self._resized)
 
-        def resized(signum: int, frame: Any) -> None:
-            # Rendering is where the bridge looks at the size, and asking for it is safe from
-            # a signal handler. This runs in the middle of whatever the command is doing, so
-            # a loop which has just closed must not become the command's exception.
-            with contextlib.suppress(RuntimeError):
-                self.app.invalidate()
-            if callable(previous):
-                previous(signum, frame)
+    def _resized(self, signum: int, frame: Any) -> None:
+        """Pass on that the terminal has been resized, to the display and to whatever listened before."""
+        # Rendering is where the bridge looks at the size, and asking for it is safe from a
+        # signal handler. This runs in the middle of whatever the command is doing, so a loop
+        # which has just closed must not become the command's exception.
+        with contextlib.suppress(RuntimeError):
+            self.app.invalidate()
+        if callable(self._previous_resize_handler):
+            self._previous_resize_handler(signum, frame)
 
-        def restore() -> None:
-            if threading.current_thread() is threading.main_thread() and signal.getsignal(sigwinch) is resized:
-                signal.signal(sigwinch, previous)
+    def _stop_watching_for_resizes(self) -> None:
+        """Put back what handled a resize before, if this is the thread which can.
 
-        signal.signal(sigwinch, resized)
-        stack.callback(restore)
+        Another thread can pause the display and have it go on, and cannot change a handler. It
+        leaves this one, which the thread that started the display puts back at the latest as it
+        stops it.
+        """
+        sigwinch = getattr(signal, "SIGWINCH", None)
+        if (
+            sigwinch is not None
+            and threading.current_thread() is threading.main_thread()
+            and signal.getsignal(sigwinch) == self._resized
+        ):
+            signal.signal(sigwinch, self._previous_resize_handler)
+            self._previous_resize_handler = None
 
     def _resume(self) -> None:
         if self._failed:
@@ -879,6 +946,22 @@ class CommandToolbar:
             renderer.full_screen = True
             stack.enter_context(erasing_from_the_second_column(renderer))
             stack.enter_context(moving_down_without_line_breaks(renderer))
+        self._line_may_be_unfinished = False
+        self._line_is_known.set()
+        if not own_screen:
+            reserved = self.cmd.reserved_toolbar
+            # The application's own output is not the console's while rows are reserved.
+            output = self.app.output if reserved is None or bridge is None else reserved.display.terminal.output
+            screen_buffer_info = getattr(output, "get_win32_screen_buffer_info", None)
+            if screen_buffer_info is None:
+                self._line_is_known.clear()
+                self._line_may_be_unfinished = True
+            elif screen_buffer_info().dwCursorPosition.X:
+                # A Windows console answers at once, and the toolbar is in the first frame there.
+                if bridge is not None:
+                    bridge.note_line_left_unfinished()
+                else:
+                    self._end_line()
         self.app.after_render += self._display_started
         stack.callback(self.app.after_render.remove_handler, self._display_started)
         # This is for the proxy, which a display that starts with reserved rows can fall back to.
@@ -892,7 +975,8 @@ class CommandToolbar:
             # question -- the display is up either way -- so it hangs on the attempt instead.
             bridge.set_render_attempted_handler(self._display_started_without_app)
             stack.callback(bridge.set_render_attempted_handler, None)
-            self._watch_for_resizes(stack)
+            stack.callback(self._stop_watching_for_resizes)
+            self._watch_for_resizes()
         context = contextvars.copy_context()
 
         def run() -> None:
@@ -1029,11 +1113,16 @@ class CommandToolbar:
         reserved = self.cmd.reserved_toolbar
         if reserved is None or reserved.bridge is None:
             return False
+        self._output_hold = OutputHold(reserved.lock)
         with self._lock:
             self._serialized = True
             for stream in self._streams:
                 stream.serializer = SerializedTerminalWriter(
-                    stream.original, reserved.lock, reserved.bridge, output=reserved.display.terminal.output
+                    stream.original,
+                    reserved.lock,
+                    reserved.bridge,
+                    output=reserved.display.terminal.output,
+                    hold=self._output_hold,
                 )
         # While the command display owns the terminal it has nothing of its own to draw, so its
         # renderer frames are suppressed: emitting one would reserve the usable height and
@@ -1117,6 +1206,11 @@ class CommandToolbar:
             # A deliberate pause restores the streams itself, in the right order.
             return
 
+        if self._output_hold is not None:
+            # A pager was open, and its screen is gone with the display. What other threads wrote meanwhile
+            # comes before what they write from now on. A terminal which does not take it has gone away too.
+            with contextlib.suppress(Exception):
+                self._output_hold.release()
         self._set_render_suppressed(False)
         with self._lock:
             # Leave self._proxy set so that the next _pause() still drains and closes
@@ -1597,6 +1691,7 @@ class CommandToolbar:
         input_ended = False
 
         try:
+            self._wait_to_know_of_an_unfinished_line()
             self._call_in_ui(enter)
             try:
                 while not still_open.acquire(timeout=0.1):
@@ -1649,6 +1744,11 @@ class CommandToolbar:
         """Set the application up for pagers, and the terminal for the first of them, until the last has closed."""
         renderer = self.app.renderer
         lent = self._under_pagers
+        if self._output_hold is not None:
+            # First, so that it is given up last: once the terminal is back on the screen the pager was
+            # opened from, with the toolbar's rows reserved there, and before the command goes on.
+            lent.callback(self._output_hold.release)
+            self._output_hold.start()
         bridge = self._reserved_bridge()
         if bridge is not None:
             # The erase below deletes whole lines from the cursor's row, before the pager

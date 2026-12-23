@@ -16,9 +16,11 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
+from prompt_toolkit.styles import Style
 
 from cmd2.toolbar.reserved_output import ReservedOutput
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_container
+from cmd2.toolbar.terminal_transaction import TerminalTransactionViolationError
 from cmd2.toolbar.toolbar_painter import ToolbarPainter
 
 from .support import TtyStringIO
@@ -35,6 +37,8 @@ class Harness:
         self.pipe = self._pipe.__enter__()
         self.session: PromptSession[str] = PromptSession(input=self.pipe, output=self.backend, bottom_toolbar="STATUS")
         self.toolbar = ReservedToolbar(self.session, lambda: self.session.bottom_toolbar)
+        self.messages: list[str] = []
+        self.toolbar.message_handler = self.messages.append
         self.clear()
 
     def close(self) -> None:
@@ -79,7 +83,7 @@ def test_failed_reacquisition_releases_bindings_without_masking_the_guest(monkey
             assert harness.toolbar.bridge is None
             assert harness.app.output is harness.backend
             assert display.lease_depth == 0
-            assert isinstance(harness.toolbar.take_pending_error(), OSError)
+            assert [("resume failed" in message) for message in harness.messages] == ([True] if guest_fails else [])
     finally:
         harness.close()
 
@@ -140,6 +144,22 @@ class TestBinding:
             assert "\x1b[r" in harness.written()
         finally:
             harness.close()
+
+    def test_stopping_writes_to_the_terminal_with_its_lock_held(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Output of another thread would go between two of the sequences which give the rows back."""
+        harness = Harness()
+        harness.toolbar.start()
+        flush = harness.backend.flush
+        held = []
+
+        def recorded_flush() -> None:
+            held.append(harness.toolbar.lock.active)
+            flush()
+
+        monkeypatch.setattr(harness.backend, "flush", recorded_flush)
+        harness.toolbar.stop()
+        assert held
+        assert all(held)
 
     def test_stopping_twice_does_nothing_the_second_time(self) -> None:
         """Teardown runs from more than one place; it has to be safe to repeat."""
@@ -411,6 +431,24 @@ class TestFirstPaint:
         finally:
             harness.close()
 
+    def test_a_style_of_the_session_is_used(self) -> None:
+        """An application can give its session a style of its own, which prompt-toolkit reads each time it draws."""
+        harness = Harness()
+        harness.session.style = Style.from_dict({"bottom-toolbar": "noreverse bg:#112233", "bottom-toolbar.text": "bold"})
+        try:
+            harness.toolbar.start()
+            painter = harness.toolbar.painter
+            prepared = painter.prepare(lambda: "STATUS")
+            text, padding = (prepared.attrs[prepared.frame.rows[0][column].style] for column in (0, 79))
+            assert (text.bgcolor, text.reverse, text.bold) == ("112233", False, True)
+            assert (padding.bgcolor, padding.reverse) == ("112233", False)
+
+            harness.session.style = Style.from_dict({"bottom-toolbar": "bg:#445566"})
+            prepared = painter.prepare(lambda: "STATUS")
+            assert prepared.attrs[prepared.frame.rows[0][0].style].bgcolor == "445566"
+        finally:
+            harness.close()
+
     def test_refreshing_repaints_changed_content(self) -> None:
         harness = Harness()
         try:
@@ -654,18 +692,6 @@ class TestRefreshFailure:
         finally:
             harness.close()
 
-    def test_the_failure_is_reported_once(self) -> None:
-        harness = self.make()
-        try:
-            harness.toolbar.start()
-            harness.stream.fail_next()
-            harness.session.bottom_toolbar = "CHANGED"
-            harness.toolbar.refresh()
-            assert isinstance(harness.toolbar.take_pending_error(), OSError)
-            assert harness.toolbar.take_pending_error() is None
-        finally:
-            harness.close()
-
     def test_a_terminal_that_keeps_failing_gives_the_rows_back(self) -> None:
         """A terminal that fails twice is not coming back; legacy rendering is the fallback."""
         harness = Harness()
@@ -685,6 +711,7 @@ class TestRefreshFailure:
             assert harness.toolbar.is_active is False
             # The native toolbar renders again, which is what "fall back" means here.
             assert container.filter() is True
+            assert harness.messages == ["Bottom toolbar lost its reserved rows after an error: OSError('terminal went away')"]
         finally:
             harness.close()
 
@@ -696,7 +723,6 @@ class TestRefreshFailure:
             harness.session.bottom_toolbar = "ONE"
             harness.stream.fail_next()
             assert harness.toolbar.refresh() is False
-            harness.toolbar.take_pending_error()
 
             harness.session.bottom_toolbar = "TWO"
             assert harness.toolbar.refresh() is True
@@ -706,45 +732,27 @@ class TestRefreshFailure:
             assert harness.toolbar.refresh() is False
             # The success in between reset the count, so this is failure one again.
             assert harness.toolbar.is_active is True
+            assert harness.messages == []
         finally:
             harness.close()
 
-    def test_nothing_is_pending_when_nothing_failed(self) -> None:
-        harness = Harness()
-        try:
-            harness.toolbar.start()
-            assert harness.toolbar.take_pending_error() is None
-        finally:
-            harness.close()
-
-    def test_an_unreported_content_error_survives_teardown(self) -> None:
-        """The painter is dropped on stop; an error it still held would go with it."""
+    def test_a_failing_content_callback_is_reported_once(self) -> None:
+        """The painter keeps the last frame and the rows, and the callback is tried again each time."""
+        calls: list[int] = []
 
         def boom() -> str:
+            calls.append(1)
             raise RuntimeError("callback failed")
 
         harness = Harness()
         try:
             harness.toolbar.start()
             harness.toolbar.content = boom
-            harness.toolbar.refresh()
-            harness.toolbar.stop()
-            assert isinstance(harness.toolbar.take_pending_error(), RuntimeError)
-        finally:
-            harness.close()
-
-    def test_a_failing_content_callback_is_reported_too(self) -> None:
-        """The painter keeps the last frame; the error still has to reach the user once."""
-
-        def boom() -> str:
-            raise RuntimeError("callback failed")
-
-        harness = Harness()
-        try:
-            harness.toolbar.start()
-            harness.toolbar.content = boom
-            assert harness.toolbar.refresh() is False
-            assert isinstance(harness.toolbar.take_pending_error(), RuntimeError)
+            for _ in range(3):
+                assert harness.toolbar.refresh() is False
+            assert len(calls) == 3
+            assert harness.toolbar.is_active is True
+            assert harness.messages == ["Bottom toolbar was not updated after an error: RuntimeError('callback failed')"]
         finally:
             harness.close()
 
@@ -829,7 +837,7 @@ class TestAbandonedEmission:
             bridge = harness.toolbar.bridge
             assert bridge is not None
             bridge.stop_reserved_emission(OSError("terminal went away"))
-            assert isinstance(harness.toolbar.take_pending_error(), OSError)
+            assert len(harness.messages) == 1
         finally:
             harness.close()
 
@@ -945,5 +953,27 @@ class TestJobControl:
             assert calls == []
             assert harness.written() == ""
             assert harness.toolbar.is_active is True
+        finally:
+            harness.close()
+
+
+class TestReportingWhereNoLoopRuns:
+    """Where no event loop runs, the user is told at once, which is safe only outside the terminal's lock."""
+
+    def test_the_message_is_given_at_once(self) -> None:
+        harness = Harness()
+        try:
+            harness.toolbar._report("something happened")
+            assert harness.messages == ["something happened"]
+        finally:
+            harness.close()
+
+    def test_it_is_refused_inside_a_terminal_transaction(self) -> None:
+        """The streams take a lock of their own, which is not to be taken inside the terminal's."""
+        harness = Harness()
+        try:
+            with harness.toolbar.lock.transaction("test"), pytest.raises(TerminalTransactionViolationError):
+                harness.toolbar._report("something happened")
+            assert harness.messages == []
         finally:
             harness.close()

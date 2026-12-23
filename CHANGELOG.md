@@ -13,6 +13,9 @@
       as in 4.5.0, which `LEGACY` always does. `RESERVED` raises a `ValueError` where rows cannot be
       reserved. Reserved rendering is experimental. See the
       [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
+    - Added a `bottom_toolbar_reserved_lines` parameter to `Cmd`, for reserved rendering of a
+      toolbar with up to three lines. The default is `1`, and `0` disables the toolbar. See
+      [Number of Toolbar Lines](docs/features/prompt.md#number-of-toolbar-lines).
     - With reserved rendering, `Cmd.select()` keeps the toolbar visible while it waits, as
       `Cmd.read_input()` and `Cmd.read_secret()` do.
     - With reserved rendering, Ctrl-Z gives the reserved rows back to the shell before the process
@@ -23,6 +26,9 @@
     - Commands which are made by the same function, such as a factory which returns a `do_*`
       function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
       of whichever of them was used first.
+    - With the bottom toolbar enabled, the last line of output from a shell command, a pipeline, or
+      another program which was given the terminal is no longer erased if it does not end with a
+      newline, as in `!printf foo`. What follows, such as the next prompt, starts on a new line.
     - The built-in pager (used by `Cmd.ppaged()`) now appears at once in reserved toolbar mode. Its
       first page had waited for the next toolbar refresh, and without a `refresh_interval` did not
       appear until a key was pressed.
@@ -46,13 +52,11 @@
     - The reserved bottom toolbar is drawn as a reverse-video bar, as the toolbar is in legacy mode.
       It was drawn as plain text. Theme rules for `bottom-toolbar` and `bottom-toolbar.text` now
       apply to its text as well as to the rest of the row.
-    - Resizing the terminal while a command is printing damages its output far less often in
-      reserved toolbar mode. In iTerm2, a line was printed over the old toolbar and the rest of the
-      toolbar left in the output, and growing the window erased a line of output. A resize during a
-      command is now acted on at once where there is a window-change signal, instead of within half
-      a second, and the old toolbar is cleared from wherever the terminal has moved it. A line can
-      still be printed over the old toolbar when a command is printing hundreds of lines a second as
-      the window is resized.
+    - Resizing the terminal while a command is printing no longer leaves parts of the toolbar in the
+      command's output in reserved toolbar mode, or has lines of output written over each other. The
+      size of the terminal is now looked at before each write, and the old toolbar is cleared from
+      wherever the terminal has moved it. Output which is still on its way to the terminal at the
+      moment of the resize can be affected.
     - Background output printed above an active reserved prompt through `run_in_terminal()` or
       `patch_stdout()` is preserved when the prompt redraws.
     - Reserved rendering preserves unfinished command output when the main prompt returns by
@@ -69,9 +73,9 @@
     - A reserved toolbar started in a terminal below the minimum height now activates when the
       terminal grows, including during a quiet command.
     - Reserved bottom toolbars now indicate clipped content with a right-edge ellipsis (`…`). Long
-      lines are truncated without wrapping, and newlines beyond the reserved row are indicated
-      instead of silently hiding content, including when the first line is empty. Trailing
-      whitespace and a trailing newline are not marked, since nothing visible is lost.
+      lines are truncated without wrapping, and lines beyond the reserved rows are indicated instead
+      of silently hiding content, including when the first line is empty. Trailing whitespace and a
+      trailing newline are not marked, since nothing visible is lost.
     - Reserved bottom toolbars display control characters in caret notation, as legacy rendering
       does, instead of sending them to the terminal.
     - Resizing the terminal while a reserved toolbar is active now reinstalls the reserved rows for

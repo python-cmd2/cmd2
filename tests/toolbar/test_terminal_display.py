@@ -6,6 +6,7 @@ defect it is named for is worse than no test, because it reports coverage that i
 """
 
 import io
+import re
 
 import pytest
 from prompt_toolkit.data_structures import Size
@@ -223,57 +224,101 @@ class TestAcquisition:
             TerminalDisplay(output, reserved_rows=0)
 
 
+@pytest.mark.parametrize("reserved", [1, 2, 3])
+class TestRenewal:
+    def test_the_region_is_installed_again(self, reserved: int) -> None:
+        output, stream, _screen = make_resizable_output(rows=24, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
+        display.acquire()
+        geometry = display.geometry
+        stream.truncate(0), stream.seek(0)
+        display.renew_region()
+        written = stream.getvalue()
+        assert written.index("\x1b[r") < written.index("\x1bD") < written.index(f"\x1b[1;{24 - reserved}r")
+        assert "\x1b[J" not in written, "what the toolbar shows is to stay until it is drawn again"
+        assert display.geometry is geometry
+
+    def test_a_region_which_is_not_installed_is_not(self, reserved: int) -> None:
+        output, stream, _screen = make_resizable_output(rows=24, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
+        display.renew_region()
+        display.acquire()
+        display.release_region_for_handoff()
+        stream.truncate(0), stream.seek(0)
+        display.renew_region()
+        assert stream.getvalue() == ""
+
+
+@pytest.mark.parametrize("reserved", [1, 2, 3])
 class TestTwoRowFloor:
     """The named regression ``test_one_usable_row_releases_reservation``."""
 
-    def test_one_usable_row_never_installs_a_degenerate_region(self) -> None:
+    def test_one_usable_row_never_installs_a_degenerate_region(self, reserved: int) -> None:
         """A terminal ignores ``1;1r`` and then scrolls straight through the reserved row.
 
         The failure is total, not degraded, so the only correct response is to release. This
         must catch a mutation that clamps the region to one row instead of refusing it.
         """
-        output, stream = make_output(rows=2)
-        display = TerminalDisplay(output)
+        output, stream = make_output(rows=reserved + 1)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         assert not display.acquire()
         assert not display.is_reserved
         assert "\x1b[1;1r" not in stream.getvalue()
         assert stream.getvalue() == ""
 
-    def test_full_geometry_and_the_plain_backend_are_used_while_released(self) -> None:
-        output, _ = make_output(rows=2)
-        display = TerminalDisplay(output)
+    def test_full_geometry_and_the_plain_backend_are_used_while_released(self, reserved: int) -> None:
+        output, _ = make_output(rows=reserved + 1)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         display.acquire()
         assert display.geometry is None
-        assert display.output.get_size() == Size(rows=2, columns=80)
+        assert display.output.get_size() == Size(rows=reserved + 1, columns=80)
         assert not isinstance(display.output, ReservedOutput)
 
-    def test_shrinking_below_the_floor_releases_an_installed_region(self) -> None:
+    def test_shrinking_below_the_floor_releases_an_installed_region(self, reserved: int) -> None:
         output, stream, screen = make_resizable_output(rows=24, columns=80)
-        display = TerminalDisplay(output)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         display.acquire()
         assert display.is_reserved
 
-        screen.rows = 2
+        screen.rows = reserved + 1
         stream.truncate(0), stream.seek(0)
         assert not display.reconfigure()
         assert not display.is_reserved
-        assert stream.getvalue() == "\x1b7\x1b[r\x1b8", "margins must be restored, not narrowed"
+        written = stream.getvalue()
+        assert written.startswith("\x1b7\x1b[r\x1b8"), "margins must be restored first, and not narrowed"
+        assert not re.search(r"\x1b\[[0-9;]+r", written)
 
-    def test_growing_back_above_the_floor_reacquires(self) -> None:
-        output, _stream, screen = make_resizable_output(rows=2, columns=80)
-        display = TerminalDisplay(output)
+    def test_a_region_which_could_not_be_released_is_released_later(self, reserved: int, monkeypatch) -> None:
+        """Forgotten, it would confine what a terminal which keeps its margins shows from then on."""
+        output, stream, screen = make_resizable_output(rows=24, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
+        display.acquire()
+
+        screen.rows = reserved + 1
+        stream.truncate(0), stream.seek(0)
+        with monkeypatch.context() as patched:
+            patched.setattr(display.terminal, "release_region", lambda: 1 / 0)
+            with pytest.raises(ZeroDivisionError):
+                display.reconfigure()
+        assert "\x1b[r" not in stream.getvalue()
+        assert not display.reconfigure()
+        assert "\x1b[r" in stream.getvalue()
+
+    def test_growing_back_above_the_floor_reacquires(self, reserved: int) -> None:
+        output, _stream, screen = make_resizable_output(rows=reserved + 1, columns=80)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         display.acquire()
         assert not display.is_reserved
 
-        screen.rows = 24
+        screen.rows = reserved + 2
         assert display.reconfigure()
         assert display.is_reserved
         assert display.geometry is not None
-        assert display.geometry.usable_rows == 23
+        assert display.geometry.usable_rows == 2
 
-    def test_reconfigure_does_nothing_without_a_lease(self) -> None:
+    def test_reconfigure_does_nothing_without_a_lease(self, reserved: int) -> None:
         output, stream = make_output(rows=24)
-        display = TerminalDisplay(output)
+        display = TerminalDisplay(output, reserved_rows=reserved)
         assert not display.reconfigure()
         assert stream.getvalue() == ""
 

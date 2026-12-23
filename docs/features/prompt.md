@@ -100,6 +100,35 @@ back to `LEGACY` rendering elsewhere, including in dumb terminals (`TERM=dumb`, 
 shell), where prompt-toolkit itself shows no toolbar. Select `LEGACY` to always redraw the toolbar
 with the prompt, or `RESERVED` to require reserved rows and raise an error if unavailable.
 
+### Number of Toolbar Lines
+
+Reserved rendering keeps one terminal row for the toolbar. Set `bottom_toolbar_reserved_lines` to
+keep two or three, and return a line of content for each of them, separated by newlines:
+
+```py
+class App(cmd2.Cmd):
+    def __init__(self):
+        super().__init__(
+            bottom_toolbar_mode=cmd2.ToolbarMode.AUTO,
+            bottom_toolbar_reserved_lines=2,
+        )
+
+    def get_bottom_toolbar(self):
+        return "Connected to example.com\nF1 Help   F2 Refresh"
+```
+
+The number is fixed when the application is constructed, and does not follow the content. A toolbar
+with fewer lines leaves the other rows blank, and one with more has them cut off as described below.
+This keeps command output from moving up and down as the content changes.
+
+At least two rows are left for everything else, so three reserved rows need a terminal which is five
+rows tall. On a shorter one no rows are reserved and the toolbar is drawn with the prompt, as in
+`LEGACY` rendering, until the terminal is tall enough again.
+
+A value of `0` disables the toolbar, as `cmd2.ToolbarMode.OFF` does, and `bottom_toolbar_mode` is
+then `OFF`. `LEGACY` rendering does not use the number otherwise: it takes as many rows as the
+content needs.
+
 ### Customizing Toolbar Content
 
 You can customize the content of the toolbar by overriding the [cmd2.Cmd.get_bottom_toolbar][]
@@ -119,24 +148,25 @@ def get_bottom_toolbar(self) -> AnyFormattedText:
 
 ### Reserved Toolbar Overflow
 
-Reserved rendering currently reserves one terminal row. Each logical line is clipped to the terminal
-width; long lines do not wrap. A newline starts another logical line, which is omitted when there is
-no reserved row available. A leading newline therefore leaves an empty first line.
+In reserved rendering, each line of the content goes on a reserved row of its own and is clipped to
+the terminal width; long lines do not wrap. Only a newline starts another line, which is omitted
+when there is no reserved row left for it. A leading newline therefore leaves an empty first row.
 
 Whenever visible content is omitted, an ellipsis (`…`) appears in the rightmost column of the
 affected row. Omitted lines are indicated on the last reserved row. The indicator uses the toolbar's
-default style. For example, at a width of eight columns, `abcdefgh` fits unchanged, `abcdefghi`
-becomes `abcdefg…`, and `Ready\nDetails` becomes `Ready  …`. A leading newline displays spaces
-followed by `…`, rather than a completely blank toolbar. Overflow that nobody could have seen is not
-marked: trailing spaces, a trailing tab, and a trailing newline are dropped silently, so text padded
-to the terminal width or ending in a newline shows no indicator.
+default style. For example, at a width of eight columns, `abcdefgh` fits unchanged and `abcdefghi`
+becomes `abcdefg…`. With one reserved row, `Ready\nDetails` becomes `Ready  …`, and content which
+starts with a newline displays spaces followed by `…`, rather than a completely blank toolbar.
+Overflow that nobody could have seen is not marked: trailing spaces, a trailing tab, and a trailing
+newline are dropped silently, so text padded to the terminal width or ending in a newline shows no
+indicator.
 
 Widths are measured in terminal display columns, including wide and combining characters. Truncation
 never splits a wide character; it may leave a space before the ellipsis. Tabs expand to eight-column
 tab stops, and carriage returns are ignored. Control characters are displayed in caret notation, as
 `LEGACY` rendering displays them, rather than sent to the terminal: an escape character appears as
 `^[`. These rules apply to `RESERVED` and to `AUTO` when it selects reserved rendering. `LEGACY`
-retains prompt-toolkit's layout. The number of reserved rows is not yet configurable through `Cmd`.
+retains prompt-toolkit's layout.
 
 ### Refreshing the Toolbar
 
@@ -159,6 +189,11 @@ See the
 example for a demonstration of this technique. Run its `work 5` command to see the clock update
 while the command prints output.
 
+A terminal remembers only one saved cursor position. In reserved rendering, a command which saves
+it, with `ESC 7` or `ESC [ s`, can go back to it as often as it likes: the toolbar is not redrawn
+until the next prompt, unless another program or the pager has the terminal before, or it is
+resized.
+
 During command execution, `get_bottom_toolbar()` runs in a background UI thread. Keep the callback
 fast and use a lock when reading state that a command or another thread modifies.
 
@@ -178,7 +213,12 @@ callback read state which commands keep up to date instead.
     Copy what you need while holding the lock, release it, and then prompt or page.
 
 If `get_bottom_toolbar()` raises an exception while a command is running, `cmd2` reports the error
-once and the command carries on without the toolbar.
+once and the command carries on without the toolbar. In reserved rendering, at the prompt as well as
+during a command, the toolbar goes on showing its last content instead, and is updated again as soon
+as the method works. `cmd2` reports such an error once in each run of the command loop.
+
+If the terminal does not accept the reserved toolbar itself, `cmd2` gives the reserved rows back,
+says why, and draws the toolbar as in `LEGACY` rendering from then on.
 
 !!! note
 
@@ -241,7 +281,9 @@ again, only after all suspensions end.
 A command which runs on another thread closes no pager and hides no toolbar unless it suspends the
 toolbar, even if its output is captured through `PyBridge` or redirected to a file. If it calls
 `ppaged()` while the built-in pager is open, short output is there once the pager closes, and longer
-output opens in a second pager on top of the first.
+output opens in a second pager on top of the first. In reserved rendering, whatever else such a
+command prints while the pager is open is shown once it closes. Only the newest million characters
+of it are kept, and a line before them says how many were dropped.
 
 Suspending matters for subprocesses even when they only print. While the toolbar is displayed, the
 terminal is in raw mode, so the kernel generates no signals from keystrokes. cmd2 sends `Ctrl-C` on
@@ -251,7 +293,10 @@ to its own process group, which reaches a subprocess your command started and wa
 Output which stops in the middle of a line, such as `Working...` or a progress line redrawn with
 carriage returns, stays on the screen and is continued by the output which follows it. A line still
 unfinished when the command ends, or when the toolbar is hidden for one of the operations above, is
-ended there, so whatever comes next starts on a new line.
+ended there, so whatever comes next starts on a new line. So is a line which another program, such
+as a shell command, leaves unfinished when it gives the terminal back. In reserved rendering both
+are ended only before the next prompt or the built-in pager, and until then whatever comes next
+continues the line.
 
 The command toolbar is used by the interactive command loop, including startup commands and scripts
 launched from that loop. It is disabled for non-interactive input. Calls to `onecmd_plus_hooks()`

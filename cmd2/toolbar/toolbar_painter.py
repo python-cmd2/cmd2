@@ -326,7 +326,7 @@ class ToolbarPainter:
         display: "TerminalDisplay",
         lock: TerminalLock,
         style: "BaseStyle",
-        color_depth: ColorDepth,
+        color_depth: "Callable[[], ColorDepth]",
         default_style: str = "",
         text_style: str = "",
     ) -> None:
@@ -343,7 +343,7 @@ class ToolbarPainter:
         :param display: the owner of the reservation and its geometry
         :param lock: the terminal transaction lock shared by all cmd2-controlled output
         :param style: the style rules used to resolve fragment styles
-        :param color_depth: the color depth to render attributes at
+        :param color_depth: returns the color depth to render attributes at, which can change
         :param default_style: the style for padding and truncation-indicator cells
         :param text_style: the style under every fragment's own
         """
@@ -354,15 +354,14 @@ class ToolbarPainter:
         self._color_depth = color_depth
         self._default_style = default_style
         self._text_style = text_style
-        self._last_frame: ToolbarFrame | None = None
-        self._last_attrs: Mapping[str, Attrs] | None = None
+        self._last: PreparedFrame | None = None
         self._last_band: tuple[int, int, int, object, int] | None = None
         self._pending_error: BaseException | None = None
 
     @property
     def last_frame(self) -> ToolbarFrame | None:
         """The frame currently believed to be on the screen, or ``None`` after invalidation."""
-        return self._last_frame
+        return self._last.frame if self._last is not None else None
 
     def take_pending_error(self) -> BaseException | None:
         """Take the unreported content-callback error, if there is one.
@@ -381,12 +380,15 @@ class ToolbarPainter:
         Recovery, a geometry change and a handoff all leave the band's contents unknown. A
         diff against a frame that may no longer be displayed would write nothing at all.
         """
-        self._last_frame = None
-        self._last_attrs = None
+        self._last = None
         self._last_band = None
 
     def prepare(self, content: "Callable[[], AnyFormattedText]") -> PreparedFrame | None:
         """Evaluate the toolbar's content once and lay it out, off the terminal lock.
+
+        The content can be a callback itself, as the one an application gives its session is, and
+        its styles are looked up in rules of the application's. Whatever any of it raises is the
+        application's error and not the terminal's, which nothing has been sent to.
 
         :param content: the callback returning the toolbar's formatted text
         :return: the prepared frame, or ``None`` if there is no reservation to paint, or
@@ -399,25 +401,26 @@ class ToolbarPainter:
         if geometry is None:
             return None
         try:
-            text = content()
+            frame = ToolbarFrame.build(
+                content(),
+                width=geometry.columns,
+                height=geometry.reserved_rows,
+                default_style=self._default_style,
+                text_style=self._text_style,
+            )
+            styles = {cell.style for row in frame.rows for cell in row}
+            attrs = {style: self._style.get_attrs_for_style_str(style) for style in styles}
+            color_depth = self._color_depth()
         except Exception as error:  # noqa: BLE001 - a toolbar callback must not end a command
             # The last good frame stays on screen. A toolbar that blanks itself because a
             # callback raised is a worse failure than a stale one, and the command that was
             # running is not this callback's to interrupt.
             self._pending_error = error
             return None
-        frame = ToolbarFrame.build(
-            text,
-            width=geometry.columns,
-            height=geometry.reserved_rows,
-            default_style=self._default_style,
-            text_style=self._text_style,
-        )
-        styles = {cell.style for row in frame.rows for cell in row}
         return PreparedFrame(
             frame=frame,
-            attrs={style: self._style.get_attrs_for_style_str(style) for style in styles},
-            color_depth=self._color_depth,
+            attrs=attrs,
+            color_depth=color_depth,
             generation=geometry.generation,
         )
 
@@ -439,7 +442,6 @@ class ToolbarPainter:
                 self.invalidate()
                 return False
 
-            frame = prepared.frame
             # Identical coordinates do not imply retained cells. A shrink below the
             # reservation floor can erase the band, then growth can reacquire exactly
             # the same dimensions and viewport. The new generation needs a full paint.
@@ -450,12 +452,13 @@ class ToolbarPainter:
                 geometry.buffer_id,
                 geometry.generation,
             )
-            previous = self._last_frame if band == self._last_band else None
-            previous_attrs = self._last_attrs if previous is not None else None
-            runs = _changed_runs(previous, previous_attrs, frame, prepared.attrs)
+            previous = self._last if band == self._last_band else None
+            if previous is not None and previous.color_depth != prepared.color_depth:
+                # The same attributes look different, so every cell has to be written again
+                previous = None
+            runs = _changed_runs(previous, prepared)
             if not runs:
-                self._last_frame = frame
-                self._last_attrs = prepared.attrs
+                self._last = prepared
                 self._last_band = band
                 return False
 
@@ -490,10 +493,21 @@ class ToolbarPainter:
                 self._recover_from_failed_paint(saved_cursor)
                 raise
 
-            self._last_frame = frame
-            self._last_attrs = prepared.attrs
+            self._last = prepared
             self._last_band = band
             return True
+
+    def repaint(self) -> None:
+        """Write the whole band as it was last painted, for a terminal which may no longer show it.
+
+        Where it still does, the same cells are written over themselves and nothing is seen of it.
+        """
+        with self._lock.transaction("repaint"):
+            last = self._last
+            if last is None:
+                return
+            self.invalidate()
+            self.paint(last)
 
     def _recover_from_failed_paint(self, saved_cursor: bool) -> None:
         """Undo what a half-finished paint left on the terminal.
@@ -571,10 +585,8 @@ def _same_cell(
 
 
 def _changed_runs(
-    previous: ToolbarFrame | None,
-    previous_attrs: "Mapping[str, Attrs] | None",
-    frame: ToolbarFrame,
-    attrs: "Mapping[str, Attrs]",
+    previous: PreparedFrame | None,
+    prepared: PreparedFrame,
 ) -> list[tuple[int, int, tuple[Cell, ...]]]:
     """Find the spans of cells that differ from what is believed to be on screen.
 
@@ -582,15 +594,14 @@ def _changed_runs(
     style and change together, so a difference can never start on the right half of one.
 
     :param previous: the frame believed to be displayed, or ``None`` for a full repaint
-    :param previous_attrs: the attributes that frame was painted with
-    :param frame: the frame to display
-    :param attrs: resolved attributes for the frame to display
+    :param prepared: the frame to display
     :return: ``(row index, first column, cells)`` for each run, in order
     """
     runs: list[tuple[int, int, tuple[Cell, ...]]] = []
-    old_attrs: Mapping[str, Attrs] = previous_attrs if previous_attrs is not None else {}
-    for row_index, row in enumerate(frame.rows):
-        previous_row = previous.rows[row_index] if previous is not None else None
+    attrs = prepared.attrs
+    old_attrs: Mapping[str, Attrs] = previous.attrs if previous is not None else {}
+    for row_index, row in enumerate(prepared.frame.rows):
+        previous_row = previous.frame.rows[row_index] if previous is not None else None
         column = 0
         while column < len(row):
             if previous_row is not None and _same_cell(previous_row[column], old_attrs, row[column], attrs):

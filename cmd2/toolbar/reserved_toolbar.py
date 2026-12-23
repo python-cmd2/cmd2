@@ -17,6 +17,7 @@ The toolbar's content is read through a callable rather than captured, so a call
 new ``bottom_toolbar`` to the session still reaches the band.
 """
 
+import asyncio
 import signal
 from contextlib import ExitStack, contextmanager, suppress
 from types import TracebackType
@@ -26,15 +27,13 @@ from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.filters import Condition, Never
 from prompt_toolkit.layout import HSplit, Window
 from prompt_toolkit.layout.containers import ConditionalContainer
-from prompt_toolkit.styles import DynamicStyle, default_ui_style, merge_styles
 from prompt_toolkit.utils import suspend_to_background_supported
 
 from ..command_toolbar import suspend_process_group
-from ..theme import get_pt_theme
 from .prompt_toolkit_bridge import PromptToolkitBridge
 from .reserved_output import ReservedOutput
 from .terminal_display import TerminalDisplay
-from .terminal_transaction import TerminalLock
+from .terminal_transaction import TerminalLock, assert_no_terminal_transaction
 from .toolbar_painter import ToolbarPainter
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -104,13 +103,15 @@ class ReservedToolbar:
         # hand the renderer a terminal it never had.
         self._original_app_output: Any = None
         self._original_renderer_output: Any = None
-        self._pending_error: BaseException | None = None
         self._suspend_depth = 0
         self._consecutive_paint_failures = 0
         self._native_toolbar: ConditionalContainer | None = None
         self._original_filter: Any = None
         self._installed_filter: Any = None
         self.stopped_handler: Callable[[], None] | None = None
+        # Told what the user is to know of, once the terminal is in a state for it to be shown
+        self.message_handler: Callable[[str], None] | None = None
+        self._content_error_reported = False
         self._job_control_stack = ExitStack()
         self._nested_stacks: list[ExitStack] = []
         self._nested_bridges: list[PromptToolkitBridge] = []
@@ -214,20 +215,20 @@ class ReservedToolbar:
             # the rows are still withheld and the renderer is still routed through it. Giving
             # them back is this object's job, and it is what lets compatibility rendering
             # start.
-            self._bridge.set_emission_stopped_handler(self._emission_stopped)
+            self._bridge.set_emission_stopped_handler(self._give_up)
             # The band is repainted after each frame the terminal actually received. That ties
             # it to the refresh cadence the session already has -- its refresh interval, its
             # invalidations, its key presses -- rather than inventing a second timer, and it
             # paints after the prompt rather than into the middle of it.
             self._bridge.set_frame_committed_handler(self.refresh)
-            # Styled as prompt-toolkit styles the toolbar it draws itself. An application's
-            # style is laid over prompt-toolkit's default one, which is what makes that
-            # toolbar a reverse-video bar; its window has one class and its text another.
+            # Styled as prompt-toolkit styles the toolbar it draws itself: by the same rules, which
+            # are the application's laid over prompt-toolkit's default ones. Those are what makes
+            # that toolbar a reverse-video bar. Its window has one class and its text another.
             self._painter = ToolbarPainter(
                 display=display,
                 lock=self._lock,
-                style=merge_styles([default_ui_style(), DynamicStyle(get_pt_theme)]),
-                color_depth=app.color_depth,
+                style=app.renderer.style,
+                color_depth=lambda: app.color_depth,
                 default_style="class:bottom-toolbar",
                 text_style="class:bottom-toolbar class:bottom-toolbar.text",
             )
@@ -248,15 +249,43 @@ class ReservedToolbar:
             raise
         return self.is_active
 
-    def take_pending_error(self) -> BaseException | None:
-        """Take the failure waiting to be reported, if there is one.
+    def _report(self, message: str) -> None:
+        """Have the user told of something, without holding up what it is said about.
 
-        :return: the error to report once, or ``None``
+        On the thread which runs an application this waits for the loop's next turn. The
+        terminal's lock can be held now, and the streams have one of their own which must not be
+        taken inside it. A display which is about to change over to legacy rendering will have
+        done so by then as well, and the message goes above its toolbar like any other output.
+
+        :param message: what to say
         """
-        error, self._pending_error = self._pending_error, None
-        if error is None and self._painter is not None:
-            error = self._painter.take_pending_error()
-        return error
+        handler = self.message_handler
+        if handler is None:
+            return
+
+        def tell() -> None:
+            # A message which cannot be shown is lost, and nothing else with it
+            with suppress(Exception):
+                handler(message)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Told at once, then, which is safe only outside the terminal's lock. Those who call this where no loop
+            # runs -- the end of a handoff, the start of a prompt -- do so after their transactions have ended.
+            assert_no_terminal_transaction("telling the user of the toolbar where no event loop runs")
+            tell()
+        else:
+            loop.call_soon(tell)
+
+    def _give_up(self, error: BaseException) -> None:
+        """Give the rows back for good after an error, and say so once.
+
+        :param error: why
+        """
+        with suppress(Exception):
+            self.stop()
+        self._report(f"Bottom toolbar lost its reserved rows after an error: {error!r}")
 
     @contextmanager
     def _job_control(self, app: Any) -> "Generator[None]":
@@ -288,6 +317,34 @@ class ReservedToolbar:
                     app.suspend_to_background = original
                 else:
                     del app.suspend_to_background
+
+    def begin_prompt(self) -> bool:
+        """Have the terminal ready for a prompt, after whatever the command wrote.
+
+        The rows are taken again and all of the toolbar is drawn again. The terminal can have lost
+        either, and nothing tells of it. A command can clear the screen or reset the terminal, as
+        ``clear`` and ``tput reset`` do. On Windows, a window can be made shorter and put back between
+        two looks at its size. Writing only what changed would leave most of the toolbar missing until
+        the next resize.
+
+        If the terminal has been resized since something last looked at its size, as while a hook ran
+        after the command, the rows are taken where they are now. The toolbar is drawn there with the
+        prompt.
+
+        :return: whether the prompt is drawn above reserved rows, which can have been given up just now
+        """
+        bridge, display, painter = self.bridge, self._display, self._painter
+        if bridge is None or display is None or painter is None:
+            return False
+        try:
+            with self._lock.transaction("renew the reserved rows"):
+                bridge.reconfigure_if_resized()
+                bridge.finish_command_output()
+                display.renew_region()
+                painter.repaint()
+        except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
+            self._paint_failed(error)
+        return self.bridge is not None
 
     def can_manage(self, session: "PromptSession[Any]") -> bool:
         """Whether a temporary prompt uses this terminal and its managed input reader."""
@@ -349,7 +406,7 @@ class ReservedToolbar:
             self._nested_bridges.append(bridge)
             bridge.bind(app)
             bridge.set_frame_committed_handler(self.refresh)
-            bridge.set_emission_stopped_handler(self._emission_stopped)
+            bridge.set_emission_stopped_handler(self._give_up)
             stack.enter_context(self._job_control(app))
             yield
 
@@ -412,12 +469,13 @@ class ReservedToolbar:
                         self._invalidate_ownership("the terminal came back from another program")
                     self.refresh()
                 except Exception as error:
-                    self._pending_error = error
-                    with suppress(Exception):
-                        self.stop()
                     # A failed guest (including Ctrl-C/termination) remains the reason for
-                    # unwinding; cleanup failure is available through take_pending_error().
-                    if not body_failed:
+                    # unwinding, and this is only reported. Raised, it tells of itself.
+                    if body_failed:
+                        self._give_up(error)
+                    else:
+                        with suppress(Exception):
+                            self.stop()
                         raise
 
     def _invalidate_ownership(self, reason: str) -> None:
@@ -439,8 +497,8 @@ class ReservedToolbar:
         """Evaluate the toolbar's content and paint whatever changed.
 
         A failure here never reaches the command that was running. The toolbar is cosmetic and
-        the command is not its to interrupt, so the error is kept for the caller to report and
-        the terminal is put back into a state the next frame can trust.
+        the command is not its to interrupt, so the error is reported and the terminal is put
+        back into a state the next frame can trust.
 
         :return: whether anything was written
         """
@@ -450,34 +508,40 @@ class ReservedToolbar:
             self._paint_failed(error)
             return False
         self._consecutive_paint_failures = 0
+        self._report_content_error()
         return painted
+
+    def _report_content_error(self) -> None:
+        """Say once that the toolbar's callback failed, and have it called again regardless.
+
+        The band goes on showing what it did, and is updated again as soon as the callback works.
+        One message for each command loop is enough: a callback which fails does so at every
+        refresh, or at some of them.
+        """
+        error = self._painter.take_pending_error() if self._painter is not None else None
+        if error is not None and not self._content_error_reported:
+            self._content_error_reported = True
+            self._report(f"Bottom toolbar was not updated after an error: {error!r}")
 
     def _paint_once(self) -> bool:
         """Evaluate the content and paint it, letting any failure out.
 
+        Not while a command has the cursor saved, which painting would lose for it: see
+        :attr:`PromptToolkitBridge.command_saved_the_cursor`.
+
         :return: whether anything was written
         """
-        painter = self._painter
-        if painter is None:
+        bridge, painter = self._bridge, self._painter
+        if bridge is None or painter is None:
             return False
         prepared = painter.prepare(self.content)
         if prepared is None:
             return False
-        return painter.paint(prepared)
-
-    def _emission_stopped(self) -> None:
-        """Release the reservation after the bridge has given up on it.
-
-        The error the bridge is holding is taken here rather than left with it: the bridge is
-        dropped a moment later, and an error the user never sees is the same as none.
-        """
-        if self.bridge is not None and self._pending_error is None:
-            self._pending_error = self.bridge.take_pending_error()
-        with suppress(Exception):
-            self.stop()
+        with self._lock.transaction("paint", generation=prepared.generation):
+            return not bridge.command_saved_the_cursor and painter.paint(prepared)
 
     def _paint_failed(self, error: BaseException) -> None:
-        """Record a failed paint and decide whether the reservation can continue.
+        """Decide after a failed paint whether the reservation can continue.
 
         The backend clears its buffer before writing it, so a failed flush cannot say whether
         the terminal received a prefix of the batch or none of it. Either way the cursor is
@@ -485,19 +549,18 @@ class ReservedToolbar:
         as the painter's: the next frame would be drawn from a believed position that may not
         be where the cursor is. Recovery is therefore owed before anything renders again.
 
-        One failure is a bad moment; two in a row is a terminal that has gone away. The second
+        One failure is a bad moment, which the next paint makes good and nobody has to know of;
+        two in a row is a terminal that has gone away. The second
         gives the rows back and lets the native toolbar render again, because compatibility
         rendering starts only after the reservation has been released -- never alongside it.
 
         :param error: what the paint raised
         """
-        self._pending_error = error
         self._consecutive_paint_failures += 1
         if self.bridge is not None:
             self.bridge.require_resynchronization("a toolbar paint failed; the cursor's position is unknown")
         if self._consecutive_paint_failures >= _MAX_CONSECUTIVE_PAINT_FAILURES:
-            with suppress(Exception):
-                self.stop()
+            self._give_up(error)
 
     def stop(self) -> None:
         """Restore the application's bindings and release the reservation.
@@ -513,10 +576,6 @@ class ReservedToolbar:
         if self._bridge is not None:
             self._bridge.unbind()
         self._bridge = None
-        # The painter is dropped, so anything it was holding to report goes with it unless it
-        # is taken now. An error the user never sees is the same as no error handling at all.
-        if self._painter is not None and self._pending_error is None:
-            self._pending_error = self._painter.take_pending_error()
         self._painter = None
         self._consecutive_paint_failures = 0
         if display is None:
@@ -539,7 +598,9 @@ class ReservedToolbar:
         self._bound_output = None
         self._original_app_output = None
         self._original_renderer_output = None
-        display.release()
+        # Another thread can be writing: the output of its command, or a toolbar which it had prepared
+        with self._lock.transaction("release"):
+            display.release()
         if self.stopped_handler is not None:
             self.stopped_handler()
 

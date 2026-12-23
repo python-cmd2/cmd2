@@ -13,6 +13,9 @@ rendering has been given the behaviour they ruled out.
 
 from enum import StrEnum
 
+#: The most rows which reserved rendering can keep for the toolbar
+_MAX_RESERVED_LINES = 3
+
 
 class ToolbarMode(StrEnum):
     """How the bottom toolbar is rendered.
@@ -51,3 +54,18 @@ def _validate_toolbar_mode(mode: "ToolbarMode | str") -> ToolbarMode:
     except ValueError:
         offered = ", ".join(sorted(member.value for member in ToolbarMode))
         raise ValueError(f"{mode!r} is not a bottom toolbar mode; choose one of {offered}") from None
+
+
+def _validate_reserved_lines(lines: int) -> int:
+    """Check that a number of toolbar lines is one cmd2 offers.
+
+    :param lines: the requested number of lines
+    :return: the same number
+    :raises TypeError: if it is not an integer. A ``bool`` does not count as one.
+    :raises ValueError: if it is out of range
+    """
+    if isinstance(lines, bool) or not isinstance(lines, int):
+        raise TypeError(f"bottom_toolbar_reserved_lines must be an integer, not {lines!r}")
+    if not 0 <= lines <= _MAX_RESERVED_LINES:
+        raise ValueError(f"bottom_toolbar_reserved_lines must be from 0 to {_MAX_RESERVED_LINES}, not {lines}")
+    return lines
