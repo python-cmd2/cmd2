@@ -346,6 +346,45 @@ class TestHeights:
 
 
 @pytest.mark.parametrize("lines", COUNTS)
+class TestResizedBetweenWrites:
+    """Output which comes after a resize that nothing has told cmd2 about.
+
+    The terminal has set its scroll region back to the whole screen. On Windows no signal says so,
+    and the size is only looked at twice a second.
+    """
+
+    @pytest.mark.parametrize(("height", "width"), [(16, 80), (32, 80), (24, 60), (24, 110)])
+    @pytest.mark.parametrize("partial", ["", "in progress "])
+    def test_it_keeps_off_the_toolbar(self, make_rows, monkeypatch, lines, height, width, partial) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write("".join(f"old {number}\n" for number in range(30)) + partial)
+            display = rows.app._command_toolbar
+            # Neither the signal nor the poll: the next write is the first to find out
+            monkeypatch.setattr(display.app, "invalidate", lambda: None)
+            resize(rows.harness, rows.terminal, height, width)
+            rows.write("new 0\n")
+            assert rows.terminal.screen.margins == pyte.screens.Margins(0, height - lines - 1)
+            rows.write("".join(f"new {number}\n" for number in range(1, 40)))
+            monkeypatch.undo()
+            display._call_in_ui(rows.app.reserved_toolbar.refresh)
+            assert rows.is_reserved(height)
+            expected = [f"old {number}" for number in range(30)] + [f"{partial}new 0"]
+            expected += [f"new {number}" for number in range(1, 40)]
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == expected
+
+    def test_it_is_written_even_if_the_terminal_cannot_be_measured(self, make_rows, monkeypatch, lines) -> None:
+        """A resize is the toolbar's to deal with, and is no reason for a command to lose its output."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            terminal = rows.app.reserved_toolbar.display.terminal
+            with monkeypatch.context() as patched:
+                patched.setattr(terminal, "physical_size", mock.Mock(side_effect=OSError("no size")))
+                rows.write("still here\n")
+            assert "still here" in rows.shown
+
+
+@pytest.mark.parametrize("lines", COUNTS)
 class TestContent:
     """How many rows there are is the setting's to say. What the toolbar shows changes only what is on them."""
 

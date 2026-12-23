@@ -336,11 +336,22 @@ class PromptToolkitBridge:
         self._command_output_ended_a_line = False
 
     def before_managed_write(self) -> None:
-        """Remove retained pager-startup cells before output can scroll them into history.
+        """Have the rows of the toolbar out of the way of output which is about to be written.
 
         Called inside the writer's transaction, before emitting any command text.
+
+        Retained pager-startup cells are removed before output can scroll them into history.
+
+        The region is installed again if the terminal has been resized, which sets it back to the
+        whole screen: a line written on the last row above the toolbar would move on to the
+        toolbar's, and the next be written over it. Something else notices a resize too, but
+        later, and on Windows as much as half a second later. Output which the terminal has
+        taken but not yet shown when it is resized is beyond any help from here.
         """
         self._display.clear_deferred_band()
+        # What cannot be done now is done by the next frame. It is not the command's to fail for.
+        with suppress(Exception):
+            self._reconfigure_if_resized()
 
     def finish_command_output(self) -> None:
         """Start the next prompt on a fresh line if command output left one unfinished.
