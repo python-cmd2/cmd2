@@ -935,13 +935,34 @@ def test_a_description_which_is_a_table_is_rendered_as_help_renders_it() -> None
 
 @pytest.mark.parametrize("description", [Panel("In a panel."), "-----------\nIn a panel.", "\n\nIn a panel."])
 def test_a_summary_is_the_first_line_with_a_word(description: Any) -> None:
-    summary = snapshot_api._parser_summary(cmd2.Cmd2ArgumentParser(description=description))
+    summary = snapshot_api._parser_summary(cmd2.Cmd2ArgumentParser(description=description), "name")
     assert summary.strip("│ ") == "In a panel."
 
 
 @pytest.mark.parametrize("description", [None, "", "\n", "---"])
 def test_a_description_with_no_word_gives_no_summary(description: str | None) -> None:
-    assert snapshot_api._parser_summary(cmd2.Cmd2ArgumentParser(description=description)) == ""
+    assert snapshot_api._parser_summary(cmd2.Cmd2ArgumentParser(description=description), "name") == ""
+
+
+def test_a_summary_has_the_name_of_the_command_where_its_description_has_a_placeholder() -> None:
+    class PlaceholderApp(cmd2.Cmd):
+        @cmd2.with_argparser(cmd2.Cmd2ArgumentParser(description="%(prog)s is 100%% good"))
+        def do_good(self, _: argparse.Namespace) -> None:
+            pass
+
+        do_better = do_good  # its parser says that it is for good, and help for it in an answer says better
+
+        @cmd2.with_argparser(cmd2.Cmd2ArgumentParser(description="Give 100% of it, or 50%%"))
+        def do_give(self, _: argparse.Namespace) -> None:
+            pass
+
+    snapshot = snapshot_api.build_snapshot(PlaceholderApp(), 1)
+    summaries = {name: snapshot.descriptions[name].summary for name in ("good", "better", "give")}
+    # argparse expands no description but one with the placeholder in it.
+    assert summaries == {"good": "good is 100% good", "better": "better is 100% good", "give": "Give 100% of it, or 50%%"}
+    for name, summary in summaries.items():
+        assert re.search(rf"^  {name} +{re.escape(summary)}$", snapshot_api.answer_help(snapshot), re.MULTILINE)
+        assert f"\n\n{summary}\n" in snapshot_api.answer_help(snapshot, name)
 
 
 def test_help_says_that_a_blank_line_ends_a_multiline_command() -> None:
@@ -1533,6 +1554,17 @@ def test_commands_refresh_the_description_on_the_thread_of_the_loop() -> None:
     with ThreadPoolExecutor(max_workers=1) as executor:
         app = executor.submit(RebuildApp, stdin=io.StringIO("load\n")).result(timeout=10)
     app.cmdloop()
+    assert "extra" in _listed(app)
+
+
+@pytest.mark.usefixtures("signal_handlers_restored")
+def test_a_loop_gives_the_description_back_to_the_thread_which_started_the_server() -> None:
+    app = RebuildApp(stdin=io.StringIO("quit\n"))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(app.mcp_start).result(timeout=10)
+        app.cmdloop()  # on this thread, and it leaves the server running
+        assert (app.starts, app.stops) == (1, 0)
+        executor.submit(app.onecmd_plus_hooks, "load").result(timeout=10)
     assert "extra" in _listed(app)
 
 

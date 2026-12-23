@@ -235,11 +235,15 @@ def _formatted(parser: Cmd2ArgumentParser, text: Any) -> str:
     return formatter.format_help()
 
 
-def _parser_summary(parser: Cmd2ArgumentParser) -> str:
-    """Return the first line of the description as text. Only the parser's formatter can render all which is not a string."""
+def _parser_summary(parser: Cmd2ArgumentParser, prog: str) -> str:
+    """Return the first line of the description as text, with prog where it has a placeholder for the name of the command."""
     description = parser.description
-    plain = description is None or isinstance(description, str)
-    return _first_line(description if plain else _formatted(parser, description))
+    if description is None:
+        return ""
+    if not isinstance(description, str):
+        return _first_line(_formatted(parser, description))  # only the parser's formatter can render all of these
+    # argparse expands no other description, so a "%" elsewhere is only that.
+    return _first_line(description % {"prog": prog} if "%(prog)" in description else description)
 
 
 def _is_described(action: argparse.Action) -> bool:
@@ -359,7 +363,7 @@ def _render_description(
         required = bool(action.required)
         helps = {pseudo.dest: pseudo.help for pseudo in action._choices_actions}
         for name, *aliases in _shown_subcommands(action):
-            line = _first_line(helps.get(name)) or _parser_summary(action.choices[name])
+            line = _first_line(helps.get(name)) or _parser_summary(action.choices[name], action.choices[name].prog)
             subcommands.append(Subcommand(name=plain_text(name), aliases=tuple(map(plain_text, aliases)), summary=line))
     return Description(
         path=path,
@@ -494,13 +498,13 @@ def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _command_summary(doc: str | None, parser: Cmd2ArgumentParser | None) -> str:
+def _command_summary(name: str, doc: str | None, parser: Cmd2ArgumentParser | None) -> str:
     """Return a command's one-line description: the first block of its docstring, else its parser's description."""
     if doc:
         # What "help -v" shows.
         return plain_text(utils.strip_doc_annotations(doc))
     if parser is not None:
-        return _parser_summary(parser)
+        return _parser_summary(parser, name)
     return ""
 
 
@@ -530,7 +534,7 @@ def _describe_command(app: "Cmd", name: str, previous: Mapping[str, Description]
         raise LookupError("cmd2 has no function for the command")
     category = plain_text(app.get_command_category(func))
     parser = app.command_parsers.get(func)
-    summary = _command_summary(func.__doc__, parser)
+    summary = _command_summary(name, func.__doc__, parser)
     if parser is None:
         text = plain_text(inspect.cleandoc(func.__doc__)) if func.__doc__ else ""
         if hasattr(app, HELP_FUNC_PREFIX + name):

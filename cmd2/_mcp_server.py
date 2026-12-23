@@ -286,7 +286,7 @@ class McpServer:
     @contextlib.contextmanager
     def command_loop(self) -> Generator[None]:
         """Manage the listener for an outermost command loop, respecting manual ownership."""
-        depth = self._mcp_depth
+        depth, command_thread = self._mcp_depth, self._command_thread
         outermost = self._mcp_loops == 0 and depth == 0
         owns_server = outermost and not self.active
         self._mcp_loops += 1
@@ -302,6 +302,7 @@ class McpServer:
             yield
         finally:
             self._mcp_loops -= 1
+            self._command_thread = command_thread  # a server which that thread started outlives the loop
             self._mcp_depth = depth  # a Ctrl-C which ends the loop can come before the end of a command puts it back
             if outermost:
                 self._mcp_starting = False
