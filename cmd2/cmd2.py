@@ -173,6 +173,8 @@ from .parsing import (
     MacroArg,
     Statement,
     StatementParser,
+    _join_tokens,
+    _split_words,
     shlex_split,
 )
 from .rich_utils import (
@@ -4029,9 +4031,10 @@ class Cmd:
             end_index = macro_arg.start_index + len(to_replace)
             resolved = resolved[: macro_arg.start_index] + replacement + resolved[end_index:]
 
-        # Append extra arguments and use statement.arg_list since these arguments need their quotes preserved
-        for stmt_arg in statement.arg_list[macro.minimum_arg_count :]:
-            resolved += " " + stmt_arg
+        # Append extra arguments as they were typed since these arguments need their quotes preserved
+        extra_args = _split_words(statement.args)[macro.minimum_arg_count :]
+        if extra_args:
+            resolved += " " + _join_tokens(extra_args)
 
         # Restore any terminator, suffix, redirection, etc.
         return resolved + statement.post_command
@@ -4876,6 +4879,18 @@ class Cmd:
 
         return alias_create_parser
 
+    @staticmethod
+    def _get_command_tokens(args: argparse.Namespace) -> list[str]:
+        """Get args.command and args.command_args as tokens which _join_tokens() puts together the way they were typed.
+
+        They are taken from the statement, since an argument list does not tell where there was no whitespace between two
+        arguments. They must be the last arguments of the command, and have their quotes preserved.
+
+        :param args: the parsed arguments of the command
+        :return: the command followed by its arguments
+        """
+        return _split_words(args.cmd2_statement.args)[-1 - len(args.command_args) :]
+
     @as_subcommand_to("alias", "create", _build_alias_create_parser, help="create or overwrite an alias")
     def _alias_create(self, args: argparse.Namespace) -> None:
         """Create or overwrite an alias."""
@@ -4897,12 +4912,11 @@ class Cmd:
 
         # Unquote redirection and terminator tokens
         tokens_to_unquote = (*constants.REDIRECTION_TOKENS, *self.statement_parser.terminators)
-        utils.unquote_specific_tokens(args.command_args, tokens_to_unquote)
+        command, *command_args = self._get_command_tokens(args)
+        utils.unquote_specific_tokens(command_args, tokens_to_unquote)
 
         # Build the alias value string
-        value = args.command
-        if args.command_args:
-            value += " " + " ".join(args.command_args)
+        value = _join_tokens([command, *command_args])
 
         # Set the alias
         result = "overwritten" if args.name in self.aliases else "created"
@@ -4993,14 +5007,10 @@ class Cmd:
                 continue
 
             # Quote redirection and terminator tokens for the 'alias create' command
-            tokens = shlex_split(self.aliases[name])
-            command = tokens[0]
-            command_args = tokens[1:]
+            command, *command_args = _split_words(self.aliases[name])
             utils.quote_specific_tokens(command_args, tokens_to_quote)
 
-            val = command
-            if command_args:
-                val += " " + " ".join(command_args)
+            val = _join_tokens([command, *command_args])
 
             self.poutput(f"alias create {name} {val}")
             self.last_result[name] = val
@@ -5142,12 +5152,11 @@ class Cmd:
 
         # Unquote redirection and terminator tokens
         tokens_to_unquote = (*constants.REDIRECTION_TOKENS, *self.statement_parser.terminators)
-        utils.unquote_specific_tokens(args.command_args, tokens_to_unquote)
+        command, *command_args = self._get_command_tokens(args)
+        utils.unquote_specific_tokens(command_args, tokens_to_unquote)
 
         # Build the macro value string
-        value = args.command
-        if args.command_args:
-            value += " " + " ".join(args.command_args)
+        value = _join_tokens([command, *command_args])
 
         # Find all normal arguments
         macro_args = []
@@ -5281,14 +5290,10 @@ class Cmd:
                 continue
 
             # Quote redirection and terminator tokens for the 'macro create' command
-            tokens = shlex_split(self.macros[name].value)
-            command = tokens[0]
-            command_args = tokens[1:]
+            command, *command_args = _split_words(self.macros[name].value)
             utils.quote_specific_tokens(command_args, tokens_to_quote)
 
-            val = command
-            if command_args:
-                val += " " + " ".join(command_args)
+            val = _join_tokens([command, *command_args])
 
             self.poutput(f"macro create {name} {val}")
             self.last_result[name] = val
@@ -5864,11 +5869,11 @@ class Cmd:
     def do_shell(self, args: argparse.Namespace) -> None:
         """Execute a command as if at the OS prompt."""
         # Create a list of arguments to shell
-        tokens = [args.command, *args.command_args]
+        tokens = self._get_command_tokens(args)
 
         # Expand ~ where needed
         utils.expand_user_in_tokens(tokens)
-        self._run_shell_command(" ".join(tokens))
+        self._run_shell_command(_join_tokens(tokens))
 
     @command_toolbar.suspend_toolbar
     def _run_shell_command(self, command: str) -> None:

@@ -1,3 +1,14 @@
+## 4.5.1 (TBD)
+
+- Bug Fixes
+    - cmd2 no longer adds whitespace which was not typed when it puts a command line back together
+      after splitting it. Previously, this changed the meaning of:
+        - Shell commands, aliases and macros with text right after a closing quote. For example,
+          `!rm "my dir"/*.txt` ran `rm "my dir" /*.txt`.
+        - Operators in the arguments of a multiline command. For example, `>=` became `> =`.
+        - Redirection in a shell command which output is piped to. For example, `2>&1` became
+          `2 > &1`.
+
 ## 4.5.0 (2026-12-22)
 
 - Enhancements

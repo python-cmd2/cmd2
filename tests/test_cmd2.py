@@ -461,6 +461,24 @@ def test_shell_manual_call(base_app) -> None:
     base_app.do_shell(cmd)
 
 
+@pytest.mark.parametrize("command", ['ls "my dir"/*.txt', 'ls "my dir" /*.txt', "echo 'it'\\''s'", """echo "a"'b'"""])
+def test_shell_command_as_typed(base_app, monkeypatch, command) -> None:
+    """The shell gets no whitespace after a closing quote unless the user typed some."""
+    shell_mock = mock.MagicMock(name="_run_shell_command")
+    monkeypatch.setattr("cmd2.Cmd._run_shell_command", shell_mock)
+
+    run_cmd(base_app, f"!{command}")
+    shell_mock.assert_called_once_with(command)
+
+
+def test_shell_expands_user_before_adjoining_text(base_app, monkeypatch) -> None:
+    shell_mock = mock.MagicMock(name="_run_shell_command")
+    monkeypatch.setattr("cmd2.Cmd._run_shell_command", shell_mock)
+
+    run_cmd(base_app, '!ls "~/my dir"/*.txt')
+    shell_mock.assert_called_once_with(f'ls "{os.path.expanduser("~/my dir")}"/*.txt')
+
+
 def pipeline_stdout(pipeline) -> tuple[io.TextIOWrapper, int]:
     """Return a stdout that writes to pipeline's consumer, as cmd2 builds one, and the pipe's read end."""
     read_fd, write_fd = os.pipe()
@@ -4535,6 +4553,21 @@ def test_macro_usage_with_extra_args(base_app) -> None:
     # Run the macro
     out, _err = run_cmd(base_app, "fake alias create")
     assert "Usage: alias create" in out[0]
+
+
+@pytest.mark.parametrize("kind", ["alias", "macro"])
+def test_alias_and_macro_as_typed(base_app, monkeypatch, kind) -> None:
+    """Neither the value nor the arguments get whitespace after a closing quote unless the user typed some."""
+    create_command = f'{kind} create fake shell ls "my dir"/*.txt'
+    run_cmd(base_app, create_command)
+
+    out, _err = run_cmd(base_app, f"{kind} list fake")
+    assert out == normalize(create_command)
+
+    shell_mock = mock.MagicMock(name="_run_shell_command")
+    monkeypatch.setattr("cmd2.Cmd._run_shell_command", shell_mock)
+    run_cmd(base_app, 'fake "other dir"/*.txt')
+    shell_mock.assert_called_once_with('ls "my dir"/*.txt "other dir"/*.txt')
 
 
 def test_nested_macro_usage(base_app) -> None:

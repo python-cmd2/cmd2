@@ -546,6 +546,50 @@ def test_parse_redirect_inside_terminator(parser) -> None:
 
 
 @pytest.mark.parametrize(
+    "args",
+    [
+        "where a >= 1",
+        "where a>=1",
+        "where a <> 1||b->'c;d'",
+        ">=1",
+        "'it''s'",
+        '"my dir"/*.txt',
+        '"my dir" /*.txt',
+    ],
+)
+@pytest.mark.parametrize("line", ["multiline {};", "multiline {}\n\n", "multiline {}", "has {};"])
+def test_parse_args_before_terminator_as_typed(parser, line, args) -> None:
+    """No whitespace is added where a token has been split, whether at a redirection character or after a closing quote."""
+    statement = parser.parse(line.format(args))
+    assert statement.args == args
+    assert statement.redirector == ""
+
+
+def test_parse_redirection_character_ends_command(parser) -> None:
+    statement = parser.parse("multiline>=1;>out.txt")
+    assert statement.command == "multiline"
+    assert statement.args == ">=1"
+    assert statement.terminator == ";"
+    assert statement.redirector == ">"
+    assert statement.redirect_to == "out.txt"
+
+
+@pytest.mark.parametrize(
+    "shell_command",
+    [
+        "grep x 2>&1",
+        "cat - file 2>/dev/null | wc",
+        "test -f file||echo no",
+        'cat "my dir"/*.txt',
+    ],
+)
+def test_parse_pipe_shell_command_as_typed(default_parser, shell_command) -> None:
+    statement = default_parser.parse(f"command | {shell_command}")
+    assert statement.redirector == constants.REDIRECTION_PIPE
+    assert statement.redirect_to == shell_command
+
+
+@pytest.mark.parametrize(
     ("line", "terminator"),
     [
         ("multiline with | inside;", ";"),
