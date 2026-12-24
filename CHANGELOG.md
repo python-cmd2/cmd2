@@ -8,6 +8,9 @@
       [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
 
 - Bug Fixes
+    - Fixed tab completion of an argument whose `choices_provider` takes `arg_tokens` once a match
+      was typed in full. That match was left out as if it had already been used, so completing `red`
+      with the choices `red` and `reddish` turned it into `reddish`.
     - Commands which are made by the same function, such as a factory which returns a `do_*`
       function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
       of whichever of them was used first.

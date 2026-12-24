@@ -349,6 +349,20 @@ class ArgparseCompleterTester(cmd2.Cmd):
     def do_arg_tokens(self, args: argparse.Namespace) -> None:
         pass
 
+    def choices_records_arg_tokens(self, arg_tokens: dict[str, list[str]]) -> Choices:
+        """Choices function that keeps the arg_tokens it received"""
+        self.received_arg_tokens = arg_tokens
+        return Choices.from_values(["blue", "red", "reddish"])
+
+    arg_tokens_used_parser = Cmd2ArgumentParser()
+    arg_tokens_used_parser.add_argument("--flag", choices_provider=choices_records_arg_tokens)
+    arg_tokens_used_parser.add_argument("--append", action="append", choices_provider=choices_records_arg_tokens)
+    arg_tokens_used_parser.add_argument("pos", nargs="*", choices_provider=choices_records_arg_tokens)
+
+    @with_argparser(arg_tokens_used_parser)
+    def do_arg_tokens_used(self, args: argparse.Namespace) -> None:
+        pass
+
     ############################################################################################################
     # Begin code related to mutually exclusive groups
     ############################################################################################################
@@ -1031,6 +1045,29 @@ def test_arg_tokens(ac_app, command_and_args, expected) -> None:
     begidx = endidx - len(text)
 
     completions = ac_app.complete(text, line, begidx, endidx)
+    assert completions.to_strings() == Completions.from_values(expected).to_strings()
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_tokens", "expected"),
+    [
+        # The text being completed is in arg_tokens, but it isn't a value which was already used
+        ("--flag red", {"flag": ["red"]}, ["red", "reddish"]),
+        ("--append blue --append red", {"append": ["blue", "red"]}, ["red", "reddish"]),
+        ("blue red", {"pos": ["blue", "red"]}, ["red", "reddish"]),
+        # A value which was already used is left out
+        ("--append red --append red", {"append": ["red", "red"]}, ["reddish"]),
+        ("red red", {"pos": ["red", "red"]}, ["reddish"]),
+    ],
+)
+def test_arg_tokens_used_values(ac_app, args, expected_tokens, expected) -> None:
+    text = "red"
+    line = f"arg_tokens_used {args}"
+    endidx = len(line)
+    begidx = endidx - len(text)
+
+    completions = ac_app.complete(text, line, begidx, endidx)
+    assert ac_app.received_arg_tokens == expected_tokens
     assert completions.to_strings() == Completions.from_values(expected).to_strings()
 
 

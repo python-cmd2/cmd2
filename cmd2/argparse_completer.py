@@ -739,7 +739,10 @@ class ArgparseCompleter:
         to_call_params = inspect.signature(to_call).parameters
         if ARG_TOKENS in to_call_params:
             arg_tokens = {**self._parent_tokens, **consumed_arg_values}
-            arg_tokens.setdefault(arg_state.action.dest, []).append(text)
+
+            # Add the text to a copy of the list. In consumed_arg_values it would count as a value which was already used.
+            dest = arg_state.action.dest
+            arg_tokens[dest] = [*arg_tokens.get(dest, []), text]
             kwargs[ARG_TOKENS] = arg_tokens
 
         return args, kwargs
