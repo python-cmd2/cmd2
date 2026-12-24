@@ -240,6 +240,9 @@ jobs:
       - name: Test the upgrade candidate
         id: candidate-tests
         if: steps.candidate.outputs.version != ''
+        # A test which hangs has to end here. The job's own limit is no error of a step's, and would
+        # fail the run.
+        timeout-minutes: 5
         continue-on-error: true
         env:
           CMD2_PROMPT_TOOLKIT_CANDIDATE: ${{ steps.candidate.outputs.version }}

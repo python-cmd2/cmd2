@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,8 @@ import pytest
 
 from cmd2.toolbar.selection import QUALIFIED_PROMPT_TOOLKIT_VERSIONS
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "prompt_toolkit_lanes.py"
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "prompt_toolkit_lanes.py"
 
 
 def load_script() -> ModuleType:
@@ -160,3 +162,14 @@ class TestCommands:
             [sys.executable, "-I", str(SCRIPT), "newest-qualified"], capture_output=True, text=True, check=True
         )
         assert result.stdout.strip() == lanes.newest_first(lanes.read_qualified_versions())[0]
+
+
+def test_a_candidate_which_hangs_does_not_fail_the_run() -> None:
+    """``continue-on-error`` covers a step which runs out of its own time, and not the job running out of its."""
+    workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  prompt-toolkit-lanes:\n")[1].split("\n  all-tests-passed:\n")[0]
+    step = job.split("- name: Test the upgrade candidate\n")[1].split("- name: ")[0]
+    assert "continue-on-error: true" in step
+    limit = re.compile(r"^ +timeout-minutes: (\d+)$", re.MULTILINE)
+    (of_step,) = limit.findall(step)
+    assert 2 * int(of_step) <= int(limit.findall(job)[0])
