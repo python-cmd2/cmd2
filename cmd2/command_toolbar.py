@@ -735,13 +735,12 @@ class CommandToolbar:
             # the bridge knows whether there has been output since.
             row, column = map(int, event.data[2:-1].split(";"))
             if self._line_may_be_unfinished:
-                if column > 1:
-                    bridge = self._reserved_bridge()
-                    if bridge is not None:
-                        bridge.note_line_left_unfinished()
-                    else:
-                        self._end_line()
-                        row = min(row + 1, self.app.output.get_size().rows)
+                bridge = self._reserved_bridge()
+                if bridge is not None:
+                    bridge.note_cursor_column(column)
+                elif column > 1:
+                    self._end_line()
+                    row = min(row + 1, self.app.output.get_size().rows)
                 # Last, for a pager which waits for it
                 self._line_may_be_unfinished = False
                 self._line_is_known.set()
@@ -952,15 +951,18 @@ class CommandToolbar:
             reserved = self.cmd.reserved_toolbar
             # The application's own output is not the console's while rows are reserved.
             output = self.app.output if reserved is None or bridge is None else reserved.display.terminal.output
+            if bridge is not None:
+                bridge.await_cursor_column()
             screen_buffer_info = getattr(output, "get_win32_screen_buffer_info", None)
             if screen_buffer_info is None:
                 self._line_is_known.clear()
                 self._line_may_be_unfinished = True
-            elif screen_buffer_info().dwCursorPosition.X:
+            else:
                 # A Windows console answers at once, and the toolbar is in the first frame there.
+                column = screen_buffer_info().dwCursorPosition.X + 1
                 if bridge is not None:
-                    bridge.note_line_left_unfinished()
-                else:
+                    bridge.note_cursor_column(column)
+                elif column > 1:
                     self._end_line()
         self.app.after_render += self._display_started
         stack.callback(self.app.after_render.remove_handler, self._display_started)
@@ -1905,4 +1907,10 @@ class CommandToolbar:
             # the command which paused it, nor escape cmdloop() from command
             # finalization. The command carries on without one, and stop() still
             # returns the borrowed application to the main prompt.
+            if self.thread_is_alive:
+                # It took too long to start, and can still do so. Nothing would stop it for the next
+                # program which is given the terminal, so it is stopped now. One which does not stop
+                # either is remembered, and the terminal is given to nothing until it has.
+                with contextlib.suppress(_DisplayStillRunningError):
+                    self._pause()
             self._report_failure(exc)

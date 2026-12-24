@@ -148,7 +148,12 @@ class SerializedTerminalWriter:
 
         :param data: the text to write
         :return: the number of characters written, or kept to be written once the pager is closed
+        :raises TypeError: if it is not text
         """
+        if not isinstance(data, str):
+            # As a text stream does. The backend would put it in its buffer, where it would make
+            # that flush and each one after it fail.
+            raise TypeError(f"write() argument must be str, not {type(data).__name__}")
         with self._lock.transaction("managed write"):
             if self._hold is not None and self._hold.keep(self, data):
                 return len(data)

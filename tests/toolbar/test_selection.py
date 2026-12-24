@@ -6,7 +6,7 @@ rather than merely rendering poorly; ``reserved`` refuses to start rather than s
 the caller the legacy behaviour they asked it not to use.
 """
 
-import io
+import importlib.metadata
 from importlib.metadata import PackageNotFoundError
 
 import pytest
@@ -15,29 +15,43 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 
 from cmd2.toolbar import selection
+from cmd2.toolbar.reserved_output import ReservedOutput
 from cmd2.toolbar.selection import QUALIFIED_PROMPT_TOOLKIT_VERSIONS, dependency_capability, select_toolbar_mode
+from cmd2.toolbar.terminal_display import TerminalDisplay
 from cmd2.toolbar_mode import ToolbarMode
+from tests.conftest import prompt_toolkit_candidate
+
+from .support import TtyStringIO
 
 
 def qualified_output() -> Vt100_Output:
     """Build a backend the reservation is qualified for."""
-    return Vt100_Output(io.StringIO(), lambda: Size(rows=24, columns=80))
+    return Vt100_Output(TtyStringIO(), lambda: Size(rows=24, columns=80))
 
 
 def terminal_output(term: str) -> Vt100_Output:
     """Build a qualified backend for a terminal which declares its own type."""
-    return Vt100_Output(io.StringIO(), lambda: Size(rows=24, columns=80), term=term)
+    return Vt100_Output(TtyStringIO(), lambda: Size(rows=24, columns=80), term=term)
 
 
 class TestDependencyQualification:
     def test_the_installed_prompt_toolkit_is_the_qualified_one(self) -> None:
-        """A dependency upgrade must fail here rather than quietly rendering differently."""
+        """A dependency upgrade must fail here rather than quietly rendering differently.
+
+        The upgrade-candidate lane installs an unqualified version on purpose, and treats it as
+        qualified for its run. There this checks that the candidate is what was installed.
+        """
         supported, reason = dependency_capability()
         assert supported is True, reason
+        candidate = prompt_toolkit_candidate()
+        if candidate is not None:
+            assert importlib.metadata.version("prompt_toolkit") == candidate
 
     def test_only_exactly_qualified_versions_count(self) -> None:
         """The package requirement stays a range; qualification does not follow it."""
-        assert frozenset({"3.0.53"}) == QUALIFIED_PROMPT_TOOLKIT_VERSIONS
+        candidate = prompt_toolkit_candidate()
+        released = QUALIFIED_PROMPT_TOOLKIT_VERSIONS - {candidate}
+        assert frozenset({"3.0.53"}) == released
 
     def test_an_unqualified_version_is_reported_with_its_number(self) -> None:
         supported, reason = dependency_capability("3.0.99")
@@ -78,6 +92,34 @@ class TestAutomaticSelection:
         )
         assert mode is ToolbarMode.LEGACY
         assert "3.0.99" in reason
+
+    def test_a_terminal_which_reports_no_cursor_falls_back(self, monkeypatch) -> None:
+        """Whatever erases the screen, such as Ctrl-L, has to be followed by finding the cursor again."""
+        monkeypatch.setenv("PROMPT_TOOLKIT_NO_CPR", "1")
+        output = terminal_output("xterm-256color")
+        mode, reason = select_toolbar_mode("auto", output, toolbar_enabled=True, interactive=True)
+        assert mode is ToolbarMode.LEGACY
+        assert "does not report" in reason
+        with pytest.raises(ValueError, match="does not report"):
+            select_toolbar_mode("reserved", output, toolbar_enabled=True, interactive=True)
+
+    def test_a_console_which_says_where_its_cursor_is_needs_no_report(self, monkeypatch) -> None:
+        """The Windows output answers no request, since the console API tells at once."""
+        monkeypatch.setenv("PROMPT_TOOLKIT_NO_CPR", "1")
+        output = terminal_output("xterm-256color")
+        monkeypatch.setattr(output, "get_rows_below_cursor_position", lambda: 3)
+        mode, _ = select_toolbar_mode("auto", output, toolbar_enabled=True, interactive=True)
+        assert mode is ToolbarMode.RESERVED
+
+    def test_an_output_whose_rows_are_reserved_already_falls_back(self) -> None:
+        """An application started by another one's command is given the output of that one."""
+        backend = qualified_output()
+        output = ReservedOutput(backend, TerminalDisplay(backend))
+        mode, reason = select_toolbar_mode("auto", output, toolbar_enabled=True, interactive=True)
+        assert mode is ToolbarMode.LEGACY
+        assert "another application" in reason
+        with pytest.raises(ValueError, match="another application"):
+            select_toolbar_mode("reserved", output, toolbar_enabled=True, interactive=True)
 
     def test_a_disabled_toolbar_falls_back(self) -> None:
         """With no toolbar there is nothing to reserve a row for."""

@@ -5,6 +5,7 @@ has been printed and released however the loop ends, so the terminal a user gets
 shell is the one they started with.
 """
 
+import re
 import threading
 
 import pytest
@@ -12,6 +13,7 @@ from prompt_toolkit.application.current import set_app
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.shortcuts import PromptSession
 
+import cmd2
 from cmd2.plugin import CommandFinalizationData
 from cmd2.toolbar.reserved_toolbar import native_toolbar_container
 from cmd2.toolbar.terminal_transaction import current_transaction
@@ -102,7 +104,7 @@ class TestPaintedToolbar:
         harness = ApplicationHarness(mode="reserved")
         try:
             with harness.app._reserved_toolbar_context():
-                assert "\x1b[24;1H" in harness.written()
+                assert "\x1b[9999;1H" in harness.written()
                 assert "STATUS" in harness.written()
         finally:
             harness.close()
@@ -424,6 +426,19 @@ class TestSuspensionWithALiveDisplay:
         finally:
             harness.close()
 
+    @pytest.mark.parametrize("mode", ["reserved", "legacy"])
+    @pytest.mark.parametrize("data", [5, b"bytes"])
+    def test_a_command_which_writes_something_other_than_text_fails_alone(self, mode, data) -> None:
+        harness = ApplicationHarness(mode=mode)
+        try:
+            with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+                with pytest.raises(TypeError):
+                    harness.app.stdout.write(data)
+                harness.app.poutput("the next command")
+            assert "the next command" in harness.written()
+        finally:
+            harness.close()
+
     def test_output_is_serialized_again_after_a_suspension(self) -> None:
         harness = ApplicationHarness(mode="reserved")
         try:
@@ -697,5 +712,74 @@ class TestCommandLoop:
         try:
             self.run_loop(harness)
             assert "\x1b[1;23r" not in harness.written()
+        finally:
+            harness.close()
+
+
+#: Any scroll region a terminal is told to keep, as reserved rendering installs one
+SCROLL_REGION = re.compile(r"\x1b\[\d+;\d+r")
+
+
+class TestLegacyRollback:
+    """``LEGACY`` is the documented way back from reserved rendering, at every count of lines.
+
+    An application which turns reserved rendering off has the toolbar of 4.5.0 again, on the
+    same terminal, where ``AUTO`` would reserve rows. Nothing of the reservation is used: no
+    scroll region, no rows withheld, and output passes through the legacy proxy.
+    """
+
+    def run_loop(self, harness: ApplicationHarness) -> str:
+        """Run one command in a loop and return what reached the terminal."""
+        harness.pipe.send_text("echo rolled back\nquit\n")
+        harness.app.cmdloop()
+        return harness.written()
+
+    def make_app(self, mode: str, lines: int) -> ApplicationHarness:
+        harness = ApplicationHarness(mode=mode, lines=lines)
+
+        def do_echo(_self: cmd2.Cmd, statement: cmd2.Statement) -> None:
+            harness.app.poutput(statement.args)
+
+        harness.app.do_echo = do_echo.__get__(harness.app)  # type: ignore[attr-defined]
+        return harness
+
+    @pytest.mark.parametrize("lines", [1, 2, 3])
+    def test_auto_reserves_where_legacy_reserves_nothing(self, lines: int) -> None:
+        harness = self.make_app("auto", lines)
+        try:
+            written = self.run_loop(harness)
+            assert f"\x1b[1;{24 - lines}r" in written
+            assert written.rindex("\x1b[r") > written.index(f"\x1b[1;{24 - lines}r")
+        finally:
+            harness.close()
+
+        harness = self.make_app("legacy", lines)
+        try:
+            written = self.run_loop(harness)
+            assert SCROLL_REGION.search(written) is None
+            assert "\x1b[r" not in written
+            assert harness.app.reserved_toolbar is None
+            # Whether prompt-toolkit has drawn its own toolbar by then is not asserted: it waits for
+            # the answer to its cursor position request, and the queued input can be read first.
+            assert "rolled back" in written
+        finally:
+            harness.close()
+
+    @pytest.mark.parametrize("lines", [1, 2, 3])
+    def test_legacy_output_goes_through_the_proxy(self, lines: int) -> None:
+        """Legacy rendering redraws the toolbar around each write, as it did before reserved rows."""
+        harness = self.make_app("legacy", lines)
+        routed: list[bool] = []
+
+        def do_probe(_self: cmd2.Cmd, _statement: cmd2.Statement) -> None:
+            display = harness.app._command_toolbar
+            assert display is not None
+            routed.append(display._proxy is not None and all(stream.serializer is None for stream in display._streams))
+
+        harness.app.do_probe = do_probe.__get__(harness.app)  # type: ignore[attr-defined]
+        try:
+            harness.pipe.send_text("probe\nquit\n")
+            harness.app.cmdloop()
+            assert routed == [True]
         finally:
             harness.close()

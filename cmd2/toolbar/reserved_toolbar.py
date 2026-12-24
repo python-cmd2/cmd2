@@ -104,6 +104,10 @@ class ReservedToolbar:
         self._original_app_output: Any = None
         self._original_renderer_output: Any = None
         self._suspend_depth = 0
+        # Whether a suspension gave the rows back, for the last one to end to take them again
+        self._rows_are_lent = False
+        # What a stop could not give the rows back of, because the terminal did not take it
+        self._unreleased_display: TerminalDisplay | None = None
         self._consecutive_paint_failures = 0
         self._native_toolbar: ConditionalContainer | None = None
         self._original_filter: Any = None
@@ -333,14 +337,14 @@ class ReservedToolbar:
 
         :return: whether the prompt is drawn above reserved rows, which can have been given up just now
         """
-        bridge, display, painter = self.bridge, self._display, self._painter
-        if bridge is None or display is None or painter is None:
+        self._finish_release()
+        bridge, painter = self.bridge, self._painter
+        if bridge is None or painter is None:
             return False
         try:
             with self._lock.transaction("renew the reserved rows"):
                 bridge.reconfigure_if_resized()
                 bridge.finish_command_output()
-                display.renew_region()
                 painter.repaint()
         except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
             self._paint_failed(error)
@@ -427,11 +431,11 @@ class ReservedToolbar:
         through this. There is nothing to give back, but the guest may resize the window, and
         the return path is where that is noticed and the rows are taken again.
 
-        Suspensions nest, and only the outermost one changes anything. cmd2 suspends around
-        its own external commands and callers suspend around theirs, so an inner block ending
-        says nothing about whose terminal it is: the guest the outer block handed it to still
-        has it, and reinstalling margins or painting a band over their screen would be the
-        same mistake as never releasing at all.
+        Suspensions nest, and those of several threads overlap. Only the first to begin and the
+        last to end change anything. cmd2 suspends around its own external commands and callers
+        suspend around theirs, so one block ending says nothing about whose terminal it is: the
+        guest another block handed it to still has it, and reinstalling margins or painting a band
+        over their screen would be the same mistake as never releasing at all.
 
         :param defer_band_clear: keep the main-screen bar visible during managed pager
             preparation; external terminal users must retain the default immediate clear.
@@ -441,15 +445,18 @@ class ReservedToolbar:
             yield
             return
 
-        outermost = self._suspend_depth == 0 and not display.handoff_active
-        self._suspend_depth += 1
-        body_failed = False
+        counted = body_failed = False
         try:
-            if not defer_band_clear:
-                with self._lock.transaction("clear retained toolbar"):
+            # Counted in the transaction which gives the rows back, and in the one which takes them
+            # again. Another thread's suspension can begin or end between two of them.
+            with self._lock.transaction("suspend"):
+                first = self._suspend_depth == 0 and not display.handoff_active
+                self._suspend_depth += 1
+                counted = True
+                if not defer_band_clear:
                     display.clear_deferred_band()
-            if outermost:
-                with self._lock.transaction("suspend"):
+                if first:
+                    self._rows_are_lent = True
                     display.release_region_for_handoff(defer_band_clear=defer_band_clear)
                     # Forgotten as the terminal changes hands, not after the guest has
                     # finished with it. From this moment the remembered row describes a screen
@@ -461,22 +468,27 @@ class ReservedToolbar:
             body_failed = True
             raise
         finally:
-            self._suspend_depth -= 1
-            if outermost:
-                try:
-                    with self._lock.transaction("resume"):
+            try:
+                taken_back = False
+                with self._lock.transaction("resume"):
+                    if counted:
+                        self._suspend_depth -= 1
+                    if self._rows_are_lent and self._suspend_depth == 0:
+                        self._rows_are_lent = False
                         display.reacquire_region_after_handoff()
                         self._invalidate_ownership("the terminal came back from another program")
+                        taken_back = True
+                if taken_back:
                     self.refresh()
-                except Exception as error:
-                    # A failed guest (including Ctrl-C/termination) remains the reason for
-                    # unwinding, and this is only reported. Raised, it tells of itself.
-                    if body_failed:
-                        self._give_up(error)
-                    else:
-                        with suppress(Exception):
-                            self.stop()
-                        raise
+            except Exception as error:
+                # A failed guest (including Ctrl-C/termination) remains the reason for
+                # unwinding, and this is only reported. Raised, it tells of itself.
+                if body_failed:
+                    self._give_up(error)
+                else:
+                    with suppress(Exception):
+                        self.stop()
+                    raise
 
     def _invalidate_ownership(self, reason: str) -> None:
         """Discard everything that described the screen before ownership changed.
@@ -486,12 +498,10 @@ class ReservedToolbar:
         if self._painter is not None:
             self._painter.invalidate()
         if self._bridge is not None:
-            self._bridge.forget_prompt_anchor()
             self._bridge.forget_unfinished_command_output()
-            self._bridge.require_resynchronization(reason)
+            self._bridge.note_handoff(reason)
         for bridge in self._nested_bridges:
-            bridge.forget_prompt_anchor()
-            bridge.require_resynchronization(reason)
+            bridge.note_handoff(reason)
 
     def refresh(self) -> bool:
         """Evaluate the toolbar's content and paint whatever changed.
@@ -568,7 +578,11 @@ class ReservedToolbar:
         Safe to call when nothing was started and safe to call twice: teardown reaches this
         from the loop's ``finally`` and from explicit shutdown, and neither knows about the
         other.
+
+        A terminal which does not take the release has it sent again by the next call, or at the
+        next prompt. Whatever was waiting to render without the reservation does not wait for that.
         """
+        self._finish_release()
         display, self._display = self._display, None
         for stack in reversed(tuple(self._nested_stacks)):
             stack.close()
@@ -598,11 +612,23 @@ class ReservedToolbar:
         self._bound_output = None
         self._original_app_output = None
         self._original_renderer_output = None
-        # Another thread can be writing: the output of its command, or a toolbar which it had prepared
-        with self._lock.transaction("release"):
-            display.release()
-        if self.stopped_handler is not None:
-            self.stopped_handler()
+        self._unreleased_display = display
+        try:
+            # Another thread can be writing: the output of its command, or a toolbar which it had prepared
+            with self._lock.transaction("release"):
+                display.release()
+            self._unreleased_display = None
+        finally:
+            if self.stopped_handler is not None:
+                self.stopped_handler()
+
+    def _finish_release(self) -> None:
+        """Give the rows back if an earlier stop could not, and leave it for later if this cannot either."""
+        display = self._unreleased_display
+        if display is not None:
+            with suppress(Exception), self._lock.transaction("release again"):
+                display.finish_release()
+                self._unreleased_display = None
 
     def __enter__(self) -> Self:
         """Start the reservation."""

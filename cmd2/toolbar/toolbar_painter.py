@@ -78,6 +78,9 @@ _CONTROL_STYLE = "class:control-character"
 #: carriage return is dropped, so past the right edge all three are the same: nothing lost.
 _BLANK = " \t\r"
 
+#: A row number which is past the end of any terminal. The cursor stops at its last row.
+_PAST_THE_LAST_ROW = 9999
+
 
 @dataclass(frozen=True)
 class Cell:
@@ -452,7 +455,7 @@ class ToolbarPainter:
                 geometry.buffer_id,
                 geometry.generation,
             )
-            previous = self._last if band == self._last_band else None
+            previous = self._last if band == self._last_band and not self._display.band_may_be_lost else None
             if previous is not None and previous.color_depth != prepared.color_depth:
                 # The same attributes look different, so every cell has to be written again
                 previous = None
@@ -462,7 +465,7 @@ class ToolbarPainter:
                 self._last_band = band
                 return False
 
-            top_row = geometry.physical_rows - geometry.reserved_rows + 1
+            last_index = geometry.reserved_rows - 1
             # Whether *this* paint has saved the cursor yet. The opening flush belongs to
             # whoever wrote before us, and a failure there is not a partial paint.
             saved_cursor = False
@@ -470,13 +473,17 @@ class ToolbarPainter:
                 # Anything another writer left buffered goes out first, so the band is painted
                 # after the output it was meant to follow rather than in the middle of it.
                 self._output.flush()
+                if previous is None:
+                    # The terminal may have been made shorter since the band's rows were taken, and
+                    # hold output on its last ones by the time it reads this. Room is made there first.
+                    self._display.renew_region()
                 # DECSC saves the cursor *and* the current attributes, and DECRC restores
                 # both, so the renderer's next write lands where and how it expects.
                 self._output.write_raw(cursor_save_sequence())
                 saved_cursor = True
                 self._output.disable_autowrap()
                 for row_index, column, cells in runs:
-                    self._output.write_raw(_cursor_position_sequence(top_row + row_index, column + 1))
+                    self._output.write_raw(_cursor_position_sequence(last_index - row_index, column + 1))
                     style: str | None = None
                     for cell in cells:
                         if cell.is_continuation:
@@ -495,12 +502,14 @@ class ToolbarPainter:
 
             self._last = prepared
             self._last_band = band
+            self._display.band_may_be_lost = False
             return True
 
     def repaint(self) -> None:
         """Write the whole band as it was last painted, for a terminal which may no longer show it.
 
-        Where it still does, the same cells are written over themselves and nothing is seen of it.
+        Its rows are taken again too, which the terminal may also have lost. Where it has lost neither,
+        the same cells are written over themselves and nothing is seen of it.
         """
         with self._lock.transaction("repaint"):
             last = self._last
@@ -547,17 +556,21 @@ class ToolbarPainter:
             self._output.flush()
 
 
-def _cursor_position_sequence(row: int, column: int) -> str:
-    """Build a one-based absolute cursor move.
+def _cursor_position_sequence(rows_up: int, column: int) -> str:
+    """Build a cursor move into the band, whose rows are counted from the terminal's last one.
 
     The band is addressed in physical coordinates, which the application's view does not
     contain, so this deliberately does not go through ``cursor_goto``.
 
-    :param row: one-based physical row
+    It does not name the row. A terminal whose window has been made taller by the time it reads
+    this has the band's rows further down than they were, and can have output on the rows they
+    were on. A row number past the end takes the cursor to the last row there is, whichever that is.
+
+    :param rows_up: how many rows above the terminal's last one
     :param column: one-based column
-    :return: the CUP escape sequence
+    :return: the CUP escape sequence, and the CUU one for a row above the last
     """
-    return f"\x1b[{row};{column}H"
+    return f"\x1b[{_PAST_THE_LAST_ROW};{column}H" + (f"\x1b[{rows_up}A" if rows_up else "")
 
 
 def _same_cell(

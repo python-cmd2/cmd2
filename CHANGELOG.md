@@ -11,8 +11,12 @@
       where that is known to work. Command output scrolls above it, so the toolbar is no longer
       erased and drawn again for each write, which could make it flicker. Elsewhere it is rendered
       as in 4.5.0, which `LEGACY` always does. `RESERVED` raises a `ValueError` where rows cannot be
-      reserved. Reserved rendering is experimental. See the
-      [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
+      reserved. Reserved rendering is experimental, and the default is still `OFF`. Rows are
+      reserved only with prompt-toolkit 3.0.53, and only where prompt-toolkit writes with its VT100
+      output, as on Linux and macOS, or its Windows 10 output, as in Windows Terminal and the
+      Windows console host. See
+      [Where Reserved Rendering Is Used](docs/features/prompt.md#where-reserved-rendering-is-used)
+      and the [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
     - Added a `bottom_toolbar_reserved_lines` parameter to `Cmd`, for reserved rendering of a
       toolbar with up to three lines. The default is `1`, and `0` disables the toolbar. See
       [Number of Toolbar Lines](docs/features/prompt.md#number-of-toolbar-lines).

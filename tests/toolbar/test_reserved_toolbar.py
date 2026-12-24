@@ -7,6 +7,7 @@ a backend left wrapped after the loop ends would report a short terminal to what
 """
 
 import signal
+import threading
 from typing import Any
 
 import pytest
@@ -391,7 +392,7 @@ class TestFirstPaint:
         harness = Harness()
         try:
             harness.toolbar.start()
-            assert "\x1b[24;1H" in harness.written()
+            assert "\x1b[9999;1H" in harness.written()
             assert "STATUS" in harness.written()
         finally:
             harness.close()
@@ -463,7 +464,7 @@ class TestFirstPaint:
             assert painter is not None
             assert painter.last_frame is not None
             assert "".join(cell.char for cell in painter.last_frame.rows[0]).startswith("CHANGED")
-            assert "\x1b[24;" in harness.written()
+            assert "\x1b[9999;" in harness.written()
         finally:
             harness.close()
 
@@ -611,20 +612,20 @@ class PartialWriteStream(TtyStringIO):
 
     def __init__(self, *, keep: int = 12) -> None:
         super().__init__()
-        self._armed = False
+        self._armed: str | None = None
         self._keep = keep
 
-    def fail_next(self) -> None:
-        """Fail the next flushed batch, whenever it comes.
+    def fail_next(self, containing: str = "") -> None:
+        """Fail the next flushed batch, or the next one with the given text in it, whenever it comes.
 
         Counting batches is brittle -- cleanup after a failure emits one of its own -- so
         tests that care about *which* paint fails arm it directly instead.
         """
-        self._armed = True
+        self._armed = containing
 
     def write(self, text: str) -> int:
-        if self._armed:
-            self._armed = False
+        if self._armed is not None and self._armed in text:
+            self._armed = None
             super().write(text[: self._keep])
             raise OSError("terminal went away")
         return super().write(text)
@@ -641,7 +642,7 @@ class TestPartialStartupPaint:
             def first_paint():
                 # Arm after acquisition, when the painter evaluates its content. Counting
                 # startup flushes would fail the wrong operation when acquisition changes.
-                harness.stream.fail_next()
+                harness.stream.fail_next(containing="\x1b[?7l")
                 return "TOOLBAR"
 
             harness.session.bottom_toolbar = first_paint
@@ -651,7 +652,7 @@ class TestPartialStartupPaint:
             written = harness.stream.getvalue()
             # Wrap mode and cursor are put back before the margins are released, so the
             # release does not save a cursor that is still inside the band.
-            assert written.index("\x1b[?7h") < written.index("\x1b[r")
+            assert written.index("\x1b[?7l") < written.index("\x1b[?7h") < written.rindex("\x1b[r")
             assert harness.toolbar.is_active is False
             assert harness.app.output is harness.backend
         finally:
@@ -870,6 +871,134 @@ class TestAbandonedEmission:
             with harness.toolbar.suspended():
                 pass
             assert harness.written() == ""
+        finally:
+            harness.close()
+
+
+class TestOverlappingSuspensions:
+    """Threads can each have the terminal lent to them, and give it back in any order."""
+
+    def test_the_rows_come_back_when_the_last_one_ends(self) -> None:
+        """The first to begin can be the first to end, and the other's program still has the terminal."""
+        harness = Harness()
+        try:
+            harness.toolbar.start()
+            first, second = harness.toolbar.suspended(), harness.toolbar.suspended()
+            first.__enter__()
+            second.__enter__()
+            harness.clear()
+            first.__exit__(None, None, None)
+            assert harness.written() == ""
+            assert harness.toolbar.is_active is False
+            second.__exit__(None, None, None)
+            assert harness.toolbar.is_active is True
+            assert "STATUS" in harness.written()
+        finally:
+            harness.close()
+
+    def test_rows_which_a_full_screen_application_has_are_left_to_it(self) -> None:
+        """It took them itself, as it does by entering the alternate screen, and takes them back itself."""
+        harness = Harness()
+        try:
+            harness.toolbar.start()
+            with harness.toolbar.suspended():
+                pass
+            harness.app.output.enter_alternate_screen()
+            with harness.toolbar.suspended():
+                pass
+            assert harness.toolbar.is_active is False
+            harness.app.output.quit_alternate_screen()
+            assert harness.toolbar.is_active is True
+        finally:
+            harness.close()
+
+    def test_one_which_begins_as_the_rows_are_taken_back_has_them_given_up_again(self, monkeypatch) -> None:
+        harness = Harness()
+        begun = threading.Event()
+        end = threading.Event()
+        seen = []
+
+        def lend() -> None:
+            with harness.toolbar.suspended():
+                seen.append(harness.toolbar.is_active)
+                begun.set()
+                end.wait(5)
+                seen.append(harness.toolbar.is_active)
+
+        other = threading.Thread(target=lend)
+        try:
+            harness.toolbar.start()
+            display = harness.toolbar.display
+            take_back = display.reacquire_region_after_handoff
+
+            def begin_another_and_take_back() -> None:
+                monkeypatch.undo()
+                other.start()
+                begun.wait(0.05)
+                take_back()
+
+            monkeypatch.setattr(display, "reacquire_region_after_handoff", begin_another_and_take_back)
+            with harness.toolbar.suspended():
+                pass
+            assert begun.wait(5)
+            end.set()
+            other.join()
+            assert seen == [False, False]
+            assert harness.toolbar.is_active is True
+        finally:
+            end.set()
+            harness.close()
+
+
+class FailingForNowStream(TtyStringIO):
+    """A terminal which takes nothing for now, as one set not to block does while it is behind."""
+
+    failing = True
+
+    def write(self, text: str) -> int:
+        if self.failing:
+            raise BlockingIOError("try again")
+        return super().write(text)
+
+
+class TestReleaseWhichTheTerminalDoesNotTake:
+    def give_up(self, harness: Harness) -> FailingForNowStream:
+        """Have the toolbar give up its rows while the terminal takes nothing."""
+        harness.toolbar.start()
+        stream = harness.backend.stdout = FailingForNowStream()
+        for number in range(2):
+            harness.session.bottom_toolbar = f"STATUS {number}"
+            harness.toolbar.refresh()
+        assert harness.toolbar.bridge is None
+        assert len(harness.messages) == 1
+        return stream
+
+    def test_the_legacy_toolbar_takes_over_all_the_same(self) -> None:
+        harness = Harness()
+        stopped = []
+        try:
+            harness.toolbar.stopped_handler = lambda: stopped.append(harness.toolbar.is_active)
+            self.give_up(harness)
+            assert stopped == [False]
+        finally:
+            harness.close()
+
+    @pytest.mark.parametrize("at", ["the next prompt", "the end of the command loop"])
+    def test_the_scroll_region_is_reset_later(self, at) -> None:
+        """The shell would have it otherwise, long after the terminal takes output again."""
+        harness = Harness()
+        try:
+            stream = self.give_up(harness)
+            again = harness.toolbar.stop if at == "the end of the command loop" else harness.toolbar.begin_prompt
+            # It takes nothing yet
+            again()
+            stream.failing = False
+            again()
+            assert stream.getvalue() == "\x1b7\x1b[24;1H\x1b[0m\x1b[J\x1b[r\x1b8"
+            # Once is enough
+            again()
+            harness.toolbar.stop()
+            assert stream.getvalue().count("\x1b[r") == 1
         finally:
             harness.close()
 

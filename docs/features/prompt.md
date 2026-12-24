@@ -98,7 +98,9 @@ class App(cmd2.Cmd):
 The default is `cmd2.ToolbarMode.OFF`. `AUTO` uses reserved terminal rows where supported and falls
 back to `LEGACY` rendering elsewhere, including in dumb terminals (`TERM=dumb`, as in an Emacs
 shell), where prompt-toolkit itself shows no toolbar. Select `LEGACY` to always redraw the toolbar
-with the prompt, or `RESERVED` to require reserved rows and raise an error if unavailable.
+with the prompt, or `RESERVED` to require reserved rows and raise an error if unavailable. See
+[Where Reserved Rendering Is Used](#where-reserved-rendering-is-used) for the terminals and versions
+of prompt-toolkit it needs, and for going back to legacy rendering.
 
 ### Number of Toolbar Lines
 
@@ -255,9 +257,9 @@ interactive, as `less` and `fzf` are. It restores the toolbar when those operati
 [cmd2.Cmd.read_input][] and [cmd2.Cmd.read_secret][] keep the toolbar visible, and it continues to
 refresh at the same `refresh_interval` as the main prompt, so a clock or status display does not go
 stale while your command waits for input. With reserved rendering all three, including
-[cmd2.Cmd.select][], keep the reserved rows and their toolbar while they wait. With legacy rendering
-`select()` does not show a toolbar, because prompt-toolkit's `choice()` has no way to configure a
-refresh interval and its toolbar would go stale while the selection sits idle.
+[cmd2.Cmd.select][], keep the reserved rows and go on refreshing their toolbar. With legacy
+rendering `select()` does not show a toolbar, because prompt-toolkit's `choice()` has no way to
+configure a refresh interval and its toolbar would go stale while the selection sits idle.
 
 For custom terminal UIs, calls to `input()`, or subprocesses your own command code starts, use
 [cmd2.Cmd.suspend_bottom_toolbar][]:
@@ -308,6 +310,30 @@ draws a plain prompt without the toolbar, since such a terminal cannot move its 
 shows no toolbar while commands run either, and `ppaged()` uses the external pager. This does not
 apply where `self.stdout` is not `sys.stdout`, since `prompt-toolkit` then draws the prompt in full.
 
+### Resizing the Terminal
+
+A terminal forgets its reserved rows when it is resized. In reserved rendering cmd2 reserves them
+again, and clears everything below the cursor's row, where the old toolbar may have been moved to.
+On POSIX systems it learns of the resize from the `SIGWINCH` signal, and installs its own handler
+for that signal while a command runs. The handler calls the one installed before it, and that one is
+put back when the command ends. An application which had set the signal to be ignored gets the
+toolbar redrawn after a resize while a command runs, and has its setting back afterwards.
+
+So a command which draws below the cursor and then moves back up, as a display of several progress
+bars does, must draw that part again after a resize. A child process which writes to the terminal
+itself, rather than through `self.stdout`, should run inside [cmd2.Cmd.suspend_bottom_toolbar][], so
+that it has the whole terminal to itself.
+
+What the terminal has been sent, but has not drawn yet when it is resized, is out of cmd2's reach.
+In reserved rendering, a resize at that moment can damage a few lines of output, which legacy
+rendering does not do:
+
+- Lines which a command prints during the resize can be mixed with the text of the old toolbar. This
+  has been seen in VTE, the engine of GNOME Terminal, and now and then in iTerm2. It takes very fast
+  output, some 200 lines a second, or, rarely, the dragging of the window's edge.
+- The last lines above the prompt can be erased when the window's edge is dragged very quickly. This
+  is rare, and has only been seen in iTerm2.
+
 ### Scrolling Back Through History
 
 The toolbar occupies a row of the visible terminal window. When you scroll up to read earlier
@@ -325,3 +351,60 @@ no scrollback at all and scrolling up does nothing.
 Some terminals offer a status line of their own -- tmux and screen have one, as does iTerm2 -- which
 persists because the terminal owns it rather than the application. Those are configured in the
 terminal, not in `cmd2`.
+
+### Where Reserved Rendering Is Used
+
+Reserved rendering is experimental, and is only used by applications which ask for it: the default
+is still `cmd2.ToolbarMode.OFF`. `AUTO` reserves rows only where all of the following hold, and
+renders as `LEGACY` everywhere else:
+
+- The installed prompt-toolkit is version 3.0.53. cmd2 installs with later versions too, but
+  reserved rendering depends on parts of prompt-toolkit which are not its public API, so a version
+  is added only once it has been tested.
+- prompt-toolkit writes to the terminal with its VT100 output, as it does on Linux, macOS and other
+  POSIX systems, or with its Windows 10 output, as it does in Windows Terminal.
+- Input and output are a terminal, and its `TERM` is not `dumb` or `unknown`.
+- The terminal can be asked where its cursor is. Setting the environment variable
+  `PROMPT_TOOLKIT_NO_CPR` to `1` keeps prompt-toolkit from asking, and it then draws no toolbar at
+  the prompt in `LEGACY` rendering either.
+- The application was not started by a command of another `cmd2` application, in the same process,
+  which has reserved rows itself.
+- A toolbar is configured, and the main session's layout has prompt-toolkit's bottom toolbar in it.
+
+It is meant for terminals which keep a scroll region, such as iTerm2, Terminal.app, xterm, tmux and
+byobu, Windows Terminal, mintty, and the Windows console host, the window which `cmd.exe` and
+PowerShell open in when Windows Terminal is not the default terminal.
+
+With `RESERVED`, the command loop raises a `ValueError` as it starts if one of these does not hold,
+and says which. That includes a loop whose input is piped to it, so `RESERVED` suits an application
+which is only ever run in a terminal. For example:
+
+```text
+ValueError: reserved bottom toolbar mode is not available here: prompt-toolkit 3.0.54 is not
+qualified for reserved rendering (qualified: 3.0.53)
+```
+
+A terminal which is too short to reserve the rows is not an error. The toolbar is drawn with the
+prompt until the terminal is tall enough, as described in
+[Number of Toolbar Lines](#number-of-toolbar-lines).
+
+!!! warning
+
+    In the Windows console host with "Use legacy console" selected in its properties, or on a
+    version of Windows older than Windows 10, cmd2 always uses legacy rendering. The toolbar can
+    flicker there while a command prints.
+
+`LEGACY` is the way back. It renders the toolbar as cmd2 4.5.0 did, on every terminal, and
+`bottom_toolbar_reserved_lines` makes no difference to it except that `0` turns the toolbar off. To
+let your users go back without a new release, take the mode from a setting they control. A mode may
+be given by its lowercase name:
+
+```py
+import os
+
+
+class App(cmd2.Cmd):
+    def __init__(self):
+        # MYAPP_TOOLBAR=legacy goes back to legacy rendering, and MYAPP_TOOLBAR=off has no toolbar
+        super().__init__(bottom_toolbar_mode=os.environ.get("MYAPP_TOOLBAR", "auto"))
+```

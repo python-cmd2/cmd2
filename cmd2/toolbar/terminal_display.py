@@ -195,6 +195,23 @@ class PhysicalTerminal:
             return None
         return (info.srWindow.Left, info.srWindow.Top, info.dwSize.X, info.dwSize.Y)
 
+    def show_drawn_part(self) -> None:
+        """Have a classic Windows console show the part of its buffer it draws in.
+
+        conhost keeps the rows which escape sequences address apart from those which its window
+        shows. A resize can leave the first below the second, and the toolbar is then drawn where
+        nobody can see it. Setting the cursor's position with the console's own call brings the two
+        together, wherever the cursor is, so it is set to where it already is. Nothing changes in a
+        console which has them together, nor in a terminal which has only one of them.
+        """
+        console = getattr(self._output, "win32_output", None)
+        if console is None:
+            return
+        # What is still to be written can move the cursor
+        self._output.flush()
+        cursor = console.get_win32_screen_buffer_info().dwCursorPosition
+        console.cursor_goto(row=cursor.Y, column=cursor.X)
+
     def cursor_row(self) -> int | None:
         """Read the cursor's physical row from a backend that can say without being asked.
 
@@ -346,6 +363,11 @@ class TerminalDisplay:
         self._adapter: ReservedOutput | None = None
         self._handoff_active = False
         self._deferred_band: Geometry | None = None
+        #: The region which was to be torn down, until the terminal has been told so
+        self._unreleased: Geometry | None = None
+        #: Whether the terminal may have lost the toolbar although nothing here has changed. The
+        #: next paint is a full one then.
+        self.band_may_be_lost = False
 
     @property
     def terminal(self) -> PhysicalTerminal:
@@ -385,6 +407,7 @@ class TerminalDisplay:
         :return: the new snapshot
         """
         self._generation += 1
+        self._terminal.show_drawn_part()
         return self._terminal.measure(self._generation, self._reserved_rows)
 
     def acquire(self) -> bool:
@@ -445,8 +468,18 @@ class TerminalDisplay:
         self._handoff_active = False
         if self._geometry is None:
             return
-        geometry, self._geometry = self._geometry, None
-        self._terminal.release_region(geometry)
+        self._unreleased, self._geometry = self._geometry, None
+        self.finish_release()
+
+    def finish_release(self) -> None:
+        """Give the rows back if the terminal did not take that when the last lease went.
+
+        A write can fail for a while, as to a terminal which was set not to block. The scroll
+        region would stay after the application then, for the shell to find.
+        """
+        if self._unreleased is not None:
+            self._terminal.release_region(self._unreleased)
+            self._unreleased = None
 
     def reconfigure(self, *, cursor_row_is_fresh: bool = False) -> bool:
         """Resample the terminal and re-establish the reservation for the new geometry.
@@ -515,6 +548,7 @@ class TerminalDisplay:
         """
         if self._geometry is None:
             return
+        self._terminal.show_drawn_part()
         self._terminal.release_region()
         self._terminal.make_room_below_cursor(self._geometry.reserved_rows)
         self._terminal.install_region(self._geometry)

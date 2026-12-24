@@ -16,6 +16,7 @@ from collections import deque
 from concurrent.futures import Future
 from contextlib import nullcontext
 from typing import Any
+from unittest import mock
 
 import pytest
 from prompt_toolkit.application import Application
@@ -480,6 +481,46 @@ class TestRecovery:
         assert "\x1b[9;1H" in harness.written()
         assert harness.renderer._cursor_pos == Point(x=0, y=0)
 
+    @staticmethod
+    def reported(row: int) -> Harness:
+        """Build a harness whose terminal has just said which row the cursor is on."""
+        harness = Harness(reserved_rows=2)
+        harness.bridge.request_cursor_position()
+        assert harness.bridge.report_cursor_row(row) is True
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        return harness
+
+    def test_a_cursor_which_is_on_the_reported_row_is_not_sent_to_it(self) -> None:
+        """A window which is dragged may have moved it to another row, with the text it is in."""
+        harness = self.reported(9)
+        harness.resynchronize()
+        assert harness.written().startswith("\r\x1b[?2004h")
+        assert harness.renderer._cursor_pos == Point(x=0, y=0)
+        assert harness.renderer._min_available_height == 22 - 9 + 1
+
+    def test_a_cursor_which_a_frame_has_moved_is_sent_to_the_reported_row(self) -> None:
+        """It is where the frame left it, which can be a row further down."""
+        harness = self.reported(9)
+        harness.resynchronize()
+        assert harness.render() is True
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        assert "\x1b[9;1H" in harness.written()
+
+    def test_a_cursor_which_is_on_another_row_than_the_prompt_starts_on_is_sent_to_it(self) -> None:
+        harness = self.reported(9)
+        harness.bridge.set_prompt_anchor(8)
+        harness.resynchronize()
+        assert "\x1b[8;1H" in harness.written()
+
+    def test_a_cursor_which_output_has_moved_is_sent_to_the_row_given_for_it(self) -> None:
+        harness = self.reported(9)
+        harness.bridge.note_managed_write(prompt_anchor=9)
+        harness.resynchronize()
+        assert "\x1b[9;1H" in harness.written()
+
     def test_recovery_without_a_known_origin_fails_explicitly(self) -> None:
         """Guessing an origin would paint the prompt over committed output."""
         harness = Harness()
@@ -584,6 +625,58 @@ class TestCursorPositionReports:
         assert harness.bridge.report_cursor_row(row) is False
         assert harness.renderer._min_available_height == 0
         assert harness.bridge.needs_resynchronization is True
+
+    def test_the_prompt_starts_as_many_rows_above_the_cursor_as_the_renderer_put_it(self) -> None:
+        harness = Harness(content="one\ntwo\nthree")
+        harness.renderer._cursor_pos = Point(x=3, y=2)
+        harness.bridge.request_cursor_position()
+        assert harness.bridge.report_cursor_row(9) is True
+        assert harness.bridge.prompt_anchor == 7
+        assert harness.renderer._min_available_height == 23 - 7 + 1
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        # Moved from where it is, since the rows can have other numbers by the time this is read
+        assert harness.written().startswith("\r\x1b[2A\x1b[?2004h")
+        assert harness.renderer._cursor_pos == Point(x=0, y=0)
+        # It is there now, and is not moved up again
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        assert harness.written().startswith("\r\x1b[?2004h")
+
+    def test_a_prompt_which_has_scrolled_off_the_top_starts_on_the_first_row(self) -> None:
+        harness = Harness()
+        harness.renderer._cursor_pos = Point(x=3, y=5)
+        harness.bridge.request_cursor_position()
+        assert harness.bridge.report_cursor_row(3) is True
+        assert harness.bridge.prompt_anchor == 1
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        # Which goes no further than the first row
+        assert harness.written().startswith("\r\x1b[5A\x1b[?2004h")
+
+    def test_a_frame_drawn_before_the_reply_does_not_move_the_prompt(self) -> None:
+        """The terminal says where the cursor was when it was asked, which was before the frame."""
+        harness = Harness(content="one\ntwo\nthree")
+        harness.bridge.request_cursor_position()
+        harness.renderer._cursor_pos = Point(x=3, y=2)
+        assert harness.bridge.report_cursor_row(9) is True
+        assert harness.bridge.prompt_anchor == 9
+
+    @pytest.mark.parametrize("asks", [True, False], ids=["asked for", "read from the console"])
+    def test_the_cursor_is_not_in_the_prompt_once_another_program_had_the_terminal(
+        self, asks, qualified_native_double
+    ) -> None:
+        harness = Harness(content="one\ntwo\nthree", backend_type=Vt100_Output if asks else NativeCursorOutput)
+        harness.renderer._cursor_pos = Point(x=3, y=2)
+        harness.backend.rows_below = 24 - 9 + 1
+        harness.bridge.note_handoff("test")
+        harness.resynchronize()
+        if asks:
+            assert harness.bridge.report_cursor_row(9) is True
+        assert harness.bridge.prompt_anchor == 9
 
     def test_a_rejected_reply_settles_the_pending_request(self) -> None:
         """A stuck future would leave the renderer waiting for a report that never comes."""
@@ -1365,6 +1458,17 @@ class TestRenderInterception:
         assert asked == [fresh]
         assert harness.display.geometry is not None
         assert harness.display.geometry.physical_rows == 30
+
+    def test_a_display_which_starts_does_not_take_the_cursor_s_row_for_a_fresh_one(self) -> None:
+        """What was printed while no display ran is not known of, and a fresh row is erased in a resize."""
+        harness = self.bound()
+        harness.bridge.set_render_suppressed(True)
+        harness.bridge.note_managed_write(data="output\n")
+        harness.bridge.await_cursor_column()
+        with mock.patch.object(harness.display, "reconfigure", wraps=harness.display.reconfigure) as reconfigure:
+            harness.size = Size(rows=30, columns=80)
+            harness.bridge.reconfigure_if_resized()
+        reconfigure.assert_called_once_with(cursor_row_is_fresh=False)
 
     def test_a_suppressed_render_below_the_floor_is_a_no_op(self) -> None:
         """With no reservation there is nothing to remeasure and nothing of its own to draw."""

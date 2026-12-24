@@ -5158,8 +5158,10 @@ class Cmd:
         This serves the same role as cmd.cmdloop().
         """
         try:
-            # Run startup commands
-            if self._startup_commands:
+            # Run startup commands. With reserved rows the first prompt deletes the row which the cursor is on, and the
+            # shell, a preloop hook or the application may have left a line unfinished there. A command display finds out as
+            # it starts, so there is one even without commands to run.
+            if self._startup_commands or self._reserved_toolbar is not None:
                 with self._command_toolbar_context():
                     stop = self.runcmds_plus_hooks(self._startup_commands)
             else:
@@ -6062,9 +6064,11 @@ class Cmd:
                                 selection = ChoiceInput(
                                     message=prompt,
                                     options=indexed_options,
-                                    style=self.main_session.style,
                                     enable_suspend=self.main_session.enable_suspend,
                                 )._create_application()
+                                # The toolbar is painted after a frame, and nothing else draws one while no key is
+                                # typed. ChoiceInput takes no refresh interval, but its application does.
+                                selection.refresh_interval = self.main_session.refresh_interval
                                 with reserved.prompt_application(selection):
                                     result = selection.run()
                             else:
