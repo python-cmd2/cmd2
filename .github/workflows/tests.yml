@@ -24,7 +24,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15", "3.15t"]
         # GitHub's macOS runners are scarce. A job that waits about 15 minutes for one is cancelled
         # before any step runs, and that fails the whole run. So macOS tests only the oldest and
-        # newest supported Python versions. Update these two entries when either of those changes.
+        # newest supported Python versions. Update these two entries when either of those changes,
+        # and the version which runs-on compares with below when the oldest does.
         include:
           - os: macos
             python-version: "3.11"
@@ -36,10 +37,14 @@ jobs:
     # the Intel ones, which are a separate pool. cmd2 is pure Python, so the tests don't depend on
     # the processor. In case the Intel pool has no runner to give either, every second attempt
     # of a run uses Apple silicon: rerun-unacquired.yml re-runs a job which no runner took.
+    # The oldest Python runs on macOS 15 and the newest on macOS 26. Since its image of 2026-12-15,
+    # macos-26-intel loses the runner of about one job in 40: the job is cancelled 5 minutes after
+    # its timeout and leaves no log (https://github.com/actions/runner-images/issues/15582).
     runs-on: >-
       ${{
         matrix.os != 'macos' && matrix.os
         || contains(fromJSON('[2, 4, 6, 8, 10]'), github.run_attempt) && 'macos-latest'
+        || matrix.python-version == '3.11' && 'macos-15-intel'
         || 'macos-26-intel'
       }}
     # A job takes two to five minutes. Without a limit, one whose test hangs runs for six hours.
