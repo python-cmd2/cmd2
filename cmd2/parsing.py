@@ -39,6 +39,35 @@ def shlex_split(str_to_split: str) -> list[str]:
     return shlex.split(str_to_split, comments=False, posix=False)
 
 
+class _AdjoiningToken(str):
+    """A token which has no whitespace before it, such as the second one which ``"my dir"/file`` is split into."""
+
+    __slots__ = ()
+
+
+def _split_words(str_to_split: str) -> list[str]:
+    """Split a string like shlex_split(), and mark the tokens which have no whitespace before them.
+
+    shlex ends a token which begins with a quote at the closing quote, whatever comes next.
+
+    :param str_to_split: the string being split
+    :return: A list of tokens which _join_tokens() can put back together
+    """
+    tokens = shlex_split(str_to_split)
+    end = 0
+    for index, token in enumerate(tokens):
+        start = str_to_split.index(token, end)
+        if index > 0 and start == end:
+            tokens[index] = _AdjoiningToken(token)
+        end = start + len(token)
+    return tokens
+
+
+def _join_tokens(tokens: Iterable[str]) -> str:
+    """Join tokens with a space, except where there was no whitespace between them before they were split."""
+    return "".join(token if isinstance(token, _AdjoiningToken) else f" {token}" for token in tokens).removeprefix(" ")
+
+
 @dataclass(frozen=True, slots=True)
 class MacroArg:
     """Information used to resolve or unescape macro arguments."""
@@ -407,7 +436,7 @@ class StatementParser:
 
         # split on whitespace
         try:
-            tokens = shlex_split(line)
+            tokens = _split_words(line)
         except ValueError as ex:
             raise Cmd2ShlexError(ex) from None
 
@@ -502,7 +531,7 @@ class StatementParser:
             utils.expand_user_in_tokens(pipe_to_tokens)
 
             # Build the pipe command line string
-            redirect_to = " ".join(pipe_to_tokens)
+            redirect_to = _join_tokens(pipe_to_tokens)
 
             # remove all the tokens after the pipe
             tokens = tokens[:pipe_index]
@@ -522,14 +551,14 @@ class StatementParser:
             if len(tokens) > redirect_to_index:
                 unquoted_path = su.strip_quotes(tokens[redirect_to_index])
                 if unquoted_path:
-                    redirect_to = utils.expand_user(tokens[redirect_to_index])
+                    redirect_to = utils.expand_user(str(tokens[redirect_to_index]))
 
             # remove all the tokens after the output redirect
             tokens = tokens[:redirector_index]
 
         if terminator:
             # whatever is left is the suffix
-            suffix = " ".join(tokens)
+            suffix = _join_tokens(tokens)
         else:
             # no terminator, so whatever is left is the command and the args
             suffix = ""
@@ -686,7 +715,7 @@ class StatementParser:
             command = tokens[0]
 
         if len(tokens) > 1:
-            args = " ".join(tokens[1:])
+            args = _join_tokens(tokens[1:])
 
         return command, args
 
@@ -715,6 +744,8 @@ class StatementParser:
             if len(token) <= 1 or token[0] in constants.QUOTES:
                 punctuated_tokens.append(token)
             else:
-                punctuated_tokens.extend(match.group() for match in pattern.finditer(token))
+                first, *others = (match.group() for match in pattern.finditer(token))
+                punctuated_tokens.append(_AdjoiningToken(first) if isinstance(token, _AdjoiningToken) else first)
+                punctuated_tokens.extend(map(_AdjoiningToken, others))
 
         return punctuated_tokens

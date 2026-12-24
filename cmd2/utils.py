@@ -326,8 +326,12 @@ def expand_user_in_tokens(tokens: MutableSequence[str]) -> None:
 
     :param tokens: tokens to expand.
     """
-    for index, _ in enumerate(tokens):
-        tokens[index] = expand_user(tokens[index])
+    for index, token in enumerate(tokens):
+        expanded_token = expand_user(token)
+
+        # Keep a token which has nothing to expand, since it can be a str subclass and expand_user() can return a copy
+        if expanded_token != token:
+            tokens[index] = expanded_token
 
 
 # Matches a character which is special to a POSIX shell. A '[' counts even when no ']' follows it since
