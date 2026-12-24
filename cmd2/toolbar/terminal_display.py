@@ -195,6 +195,23 @@ class PhysicalTerminal:
             return None
         return (info.srWindow.Left, info.srWindow.Top, info.dwSize.X, info.dwSize.Y)
 
+    def show_drawn_part(self) -> None:
+        """Have a classic Windows console show the part of its buffer it draws in.
+
+        conhost keeps the rows which escape sequences address apart from those which its window
+        shows. A resize can leave the first below the second, and the toolbar is then drawn where
+        nobody can see it. Setting the cursor's position with the console's own call brings the two
+        together, wherever the cursor is, so it is set to where it already is. Nothing changes in a
+        console which has them together, nor in a terminal which has only one of them.
+        """
+        console = getattr(self._output, "win32_output", None)
+        if console is None:
+            return
+        # What is still to be written can move the cursor
+        self._output.flush()
+        cursor = console.get_win32_screen_buffer_info().dwCursorPosition
+        console.cursor_goto(row=cursor.Y, column=cursor.X)
+
     def cursor_row(self) -> int | None:
         """Read the cursor's physical row from a backend that can say without being asked.
 
@@ -385,6 +402,7 @@ class TerminalDisplay:
         :return: the new snapshot
         """
         self._generation += 1
+        self._terminal.show_drawn_part()
         return self._terminal.measure(self._generation, self._reserved_rows)
 
     def acquire(self) -> bool:
@@ -515,6 +533,7 @@ class TerminalDisplay:
         """
         if self._geometry is None:
             return
+        self._terminal.show_drawn_part()
         self._terminal.release_region()
         self._terminal.make_room_below_cursor(self._geometry.reserved_rows)
         self._terminal.install_region(self._geometry)

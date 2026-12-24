@@ -362,7 +362,8 @@ renders as `LEGACY` everywhere else:
 - A toolbar is configured, and the main session's layout has prompt-toolkit's bottom toolbar in it.
 
 It is meant for terminals which keep a scroll region, such as iTerm2, Terminal.app, xterm, tmux and
-byobu, Windows Terminal, and mintty.
+byobu, Windows Terminal, mintty, and the Windows console host, the window which `cmd.exe` and
+PowerShell open in when Windows Terminal is not the default terminal.
 
 With `RESERVED`, the command loop raises a `ValueError` as it starts if one of these does not hold,
 and says which. That includes a loop whose input is piped to it, so `RESERVED` suits an application
@@ -379,16 +380,9 @@ prompt until the terminal is tall enough, as described in
 
 !!! warning
 
-    In the Windows console host, the window which `cmd.exe` and PowerShell open in when Windows
-    Terminal is not the default terminal, `AUTO` selects reserved rendering, because cmd2 cannot
-    tell it from Windows Terminal. Reserved rendering is not supported there. After its window has
-    been made taller and then shorter, the console can go on drawing below the part of the window it
-    shows, so that the toolbar, and sometimes the prompt, cannot be seen until there is enough
-    output to fill the window. Use `LEGACY` in the console host.
-
-    With "Use legacy console" selected in the console's properties, or on a version of Windows
-    older than Windows 10, cmd2 always uses legacy rendering. The toolbar can flicker there while a
-    command prints.
+    In the Windows console host with "Use legacy console" selected in its properties, or on a
+    version of Windows older than Windows 10, cmd2 always uses legacy rendering. The toolbar can
+    flicker there while a command prints.
 
 `LEGACY` is the way back. It renders the toolbar as cmd2 4.5.0 did, on every terminal, and
 `bottom_toolbar_reserved_lines` makes no difference to it except that `0` turns the toolbar off. To

@@ -13,9 +13,8 @@
       as in 4.5.0, which `LEGACY` always does. `RESERVED` raises a `ValueError` where rows cannot be
       reserved. Reserved rendering is experimental, and the default is still `OFF`. Rows are
       reserved only with prompt-toolkit 3.0.53, and only where prompt-toolkit writes with its VT100
-      output, as on Linux and macOS, or its Windows 10 output, as in Windows Terminal. The Windows
-      console host is not supported, though `AUTO` selects reserved rendering there: use `LEGACY`.
-      See
+      output, as on Linux and macOS, or its Windows 10 output, as in Windows Terminal and the
+      Windows console host. See
       [Where Reserved Rendering Is Used](docs/features/prompt.md#where-reserved-rendering-is-used)
       and the [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
     - Added a `bottom_toolbar_reserved_lines` parameter to `Cmd`, for reserved rendering of a

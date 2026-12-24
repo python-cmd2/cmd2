@@ -164,6 +164,14 @@ class TestWindowsBackendContract:
 
         assert "Size(0, 0)" in inspect.getsource(Windows10_Output.__init__)
 
+    def test_the_console_api_is_beside_the_escape_sequences(self) -> None:
+        """Moving the cursor with it has a classic console show the part of its buffer it draws in."""
+        from prompt_toolkit.output.win32 import Win32Output
+        from prompt_toolkit.output.windows10 import Windows10_Output
+
+        assert "self.win32_output = Win32Output(" in inspect.getsource(Windows10_Output.__init__)
+        assert "SetConsoleCursorPosition" in inspect.getsource(Win32Output.cursor_goto)
+
     def test_legacy_win32_erase_down_is_a_separate_implementation(self) -> None:
         """The VT sequence replacement does not reach legacy Win32Output."""
         from prompt_toolkit.output.vt100 import Vt100_Output

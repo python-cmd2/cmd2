@@ -7,6 +7,7 @@ defect it is named for is worse than no test, because it reports coverage that i
 
 import io
 import re
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.data_structures import Size
@@ -640,6 +641,92 @@ class TestViewportOrigin:
         output, _ = make_output(rows=24)
         display = TerminalDisplay(output)
         assert not display.revalidate_viewport()
+
+
+class ClassicConsole(WindowsLikeScreen):
+    """A console which draws below what its window shows, as conhost can after its window was resized."""
+
+    def __init__(self, below: int) -> None:
+        super().__init__()
+        #: How many rows of the buffer further down than the window escape sequences are drawn
+        self.below = below
+        self.cursor = SimpleNamespace(X=4, Y=12)
+        self.unflushed = False
+        self.out_of_view: list[str] = []
+        self.win32_output = self
+
+    def get_win32_screen_buffer_info(self) -> "WindowsLikeScreen._Info":
+        info = super().get_win32_screen_buffer_info()
+        info.dwCursorPosition = self.cursor  # type: ignore[attr-defined]
+        return info
+
+    def cursor_goto(self, row: int = 0, column: int = 0) -> None:
+        """Move the cursor, which has conhost show the part of its buffer it draws in."""
+        assert not self.unflushed, "the cursor was moved before what was written had reached the console"
+        assert (column, row) == (self.cursor.X, self.cursor.Y), "the cursor did not stay where it was"
+        self.top += self.below
+        self.below = 0
+
+    def write_raw(self, data: str) -> None:
+        super().write_raw(data)
+        self.unflushed = True
+        if self.below:
+            self.out_of_view.append(data)
+
+    def flush(self) -> None:
+        self.unflushed = False
+
+
+class TestClassicConsoleWindow:
+    """The rows are only reserved where the window shows them.
+
+    A classic Windows console keeps the part of its buffer which escape sequences are drawn in apart
+    from the part which its window shows, and a resize can leave the first below the second.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _qualified(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(PhysicalTerminal, "supports_reservation", True)
+
+    def test_when_the_rows_are_first_reserved(self) -> None:
+        console = ClassicConsole(below=8)
+        display = TerminalDisplay(console)  # type: ignore[arg-type]
+        assert display.acquire()
+        assert console.written
+        assert not console.out_of_view
+        assert display.geometry is not None
+        assert display.geometry.buffer_id == (0, 8, 92, 21), "the window was looked at before it was moved"
+
+    def test_when_the_window_is_resized(self) -> None:
+        console = ClassicConsole(below=0)
+        display = TerminalDisplay(console)  # type: ignore[arg-type]
+        assert display.acquire()
+
+        console.rows, console.below = 15, 8
+        assert display.reconfigure()
+        assert not console.out_of_view
+        assert display.geometry is not None
+        assert display.geometry.buffer_id == (0, 8, 92, 21), "the window was looked at before it was moved"
+
+    def test_when_the_rows_are_taken_again_for_a_prompt(self) -> None:
+        """The window can be made shorter and put back between two looks at its size."""
+        console = ClassicConsole(below=0)
+        display = TerminalDisplay(console)  # type: ignore[arg-type]
+        assert display.acquire()
+
+        console.below = 8
+        display.renew_region()
+        assert not console.out_of_view
+
+    def test_what_is_waiting_to_be_written_goes_first(self) -> None:
+        """It can move the cursor, which would then be put back."""
+        console = ClassicConsole(below=0)
+        display = TerminalDisplay(console)  # type: ignore[arg-type]
+        assert display.acquire()
+
+        console.write_raw("not flushed yet")
+        display.renew_region()
+        assert not console.unflushed
 
 
 class TestReleasedStateIsInert:
