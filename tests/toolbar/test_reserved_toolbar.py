@@ -391,7 +391,7 @@ class TestFirstPaint:
         harness = Harness()
         try:
             harness.toolbar.start()
-            assert "\x1b[24;1H" in harness.written()
+            assert "\x1b[9999;1H" in harness.written()
             assert "STATUS" in harness.written()
         finally:
             harness.close()
@@ -463,7 +463,7 @@ class TestFirstPaint:
             assert painter is not None
             assert painter.last_frame is not None
             assert "".join(cell.char for cell in painter.last_frame.rows[0]).startswith("CHANGED")
-            assert "\x1b[24;" in harness.written()
+            assert "\x1b[9999;" in harness.written()
         finally:
             harness.close()
 
@@ -611,20 +611,20 @@ class PartialWriteStream(TtyStringIO):
 
     def __init__(self, *, keep: int = 12) -> None:
         super().__init__()
-        self._armed = False
+        self._armed: str | None = None
         self._keep = keep
 
-    def fail_next(self) -> None:
-        """Fail the next flushed batch, whenever it comes.
+    def fail_next(self, containing: str = "") -> None:
+        """Fail the next flushed batch, or the next one with the given text in it, whenever it comes.
 
         Counting batches is brittle -- cleanup after a failure emits one of its own -- so
         tests that care about *which* paint fails arm it directly instead.
         """
-        self._armed = True
+        self._armed = containing
 
     def write(self, text: str) -> int:
-        if self._armed:
-            self._armed = False
+        if self._armed is not None and self._armed in text:
+            self._armed = None
             super().write(text[: self._keep])
             raise OSError("terminal went away")
         return super().write(text)
@@ -641,7 +641,7 @@ class TestPartialStartupPaint:
             def first_paint():
                 # Arm after acquisition, when the painter evaluates its content. Counting
                 # startup flushes would fail the wrong operation when acquisition changes.
-                harness.stream.fail_next()
+                harness.stream.fail_next(containing="\x1b[?7l")
                 return "TOOLBAR"
 
             harness.session.bottom_toolbar = first_paint
@@ -651,7 +651,7 @@ class TestPartialStartupPaint:
             written = harness.stream.getvalue()
             # Wrap mode and cursor are put back before the margins are released, so the
             # release does not save a cursor that is still inside the band.
-            assert written.index("\x1b[?7h") < written.index("\x1b[r")
+            assert written.index("\x1b[?7l") < written.index("\x1b[?7h") < written.rindex("\x1b[r")
             assert harness.toolbar.is_active is False
             assert harness.app.output is harness.backend
         finally:

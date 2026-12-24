@@ -333,14 +333,13 @@ class ReservedToolbar:
 
         :return: whether the prompt is drawn above reserved rows, which can have been given up just now
         """
-        bridge, display, painter = self.bridge, self._display, self._painter
-        if bridge is None or display is None or painter is None:
+        bridge, painter = self.bridge, self._painter
+        if bridge is None or painter is None:
             return False
         try:
             with self._lock.transaction("renew the reserved rows"):
                 bridge.reconfigure_if_resized()
                 bridge.finish_command_output()
-                display.renew_region()
                 painter.repaint()
         except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
             self._paint_failed(error)

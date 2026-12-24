@@ -549,16 +549,23 @@ class TestLostRegion:
             assert rows.read_prompt() == "next"
             assert [rows.terminal.getvalue()[written:].count(name) for name in rows.names] == [1] * lines
 
-    def test_a_terminal_which_does_not_take_them_back(self, make_rows, monkeypatch, lines) -> None:
-        """The prompt is read without them, and the next one has them again."""
+    def test_a_terminal_which_does_not_take_them_back_at_once(self, make_rows, monkeypatch, lines) -> None:
+        """They are taken again once the prompt is drawn, and the prompt is read all the same."""
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context():
             assert rows.read_prompt() == "next"
             self.lose(rows)
-            with monkeypatch.context() as patched:
-                patched.setattr(rows.app.reserved_toolbar.display, "renew_region", lambda: 1 / 0)
-                assert rows.read_prompt() == "next"
+            display = rows.app.reserved_toolbar.display
+            renew, failures = display.renew_region, [OSError("not now")]
+
+            def fail_once() -> None:
+                if failures:
+                    raise failures.pop()
+                renew()
+
+            monkeypatch.setattr(display, "renew_region", fail_once)
             assert rows.read_prompt() == "next"
+            assert not failures
             assert rows.is_reserved(24)
             assert rows.band == rows.names
 

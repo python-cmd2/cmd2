@@ -110,6 +110,10 @@ class TerminalScreen(pyte.HistoryScreen):
             self.dirty.update(range(self.lines))
         super().reset_mode(*modes, **kwargs)
 
+    #: Whether a screen which grows shows rows of its scrollback again, above what it had, as VTE, tmux
+    #: and iTerm2 do. xterm adds empty rows at the bottom.
+    brings_rows_back = False
+
     def resize(self, lines: int | None = None, columns: int | None = None) -> None:
         """Shrink as a terminal does, which keeps the cursor on the text it is in.
 
@@ -131,7 +135,13 @@ class TerminalScreen(pyte.HistoryScreen):
             self.lines = lines
             self.dirty.update(range(lines))
             self.set_margins()
+        added = lines - self.lines
         super().resize(lines=lines, columns=columns)
+        for _ in range(min(added, len(self.history.top)) if self.brings_rows_back else 0):
+            for y in sorted(self.buffer, reverse=True):
+                self.buffer[y + 1] = self.buffer.pop(y)
+            self.buffer[0] = self.history.top.pop()
+            self.cursor.y += 1
 
 
 class EmulatedTerminal(io.StringIO):
@@ -773,6 +783,140 @@ class TestResize:
         finally:
             ui.after_render -= on_render
         assert terminal.screen.margins is None
+
+
+class TestDraggedWindow:
+    """A window is resized many times a second while its edge is dragged.
+
+    A terminal is told of the new size at once, but reads what is written to it in batches, some
+    15 ms apart in VTE. So it has often been resized again by the time it reads what was written
+    for the size before, and its rows are not where they were when that was written.
+    """
+
+    #: What is on the screen and in the scrollback before the prompt
+    PRINTED = tuple(f"line {number:02d}" for number in range(40))
+
+    @pytest.mark.parametrize("lines", [1, 3])
+    @pytest.mark.parametrize(
+        ("terminal_harness", "sizes"),
+        [
+            pytest.param(14, (16, 18, 20, 22), id="grows"),
+            pytest.param(24, (22, 20, 18, 16), id="shrinks"),
+            pytest.param(24, (22, 20, 18, 20, 22, 24), id="shrinks and grows"),
+            pytest.param(14, (16, 18, 20, 18, 16, 14), id="grows and shrinks"),
+            pytest.param(18, (20, 18, 20, 18, 20, 18), id="back and forth"),
+        ],
+        indirect=["terminal_harness"],
+    )
+    @pytest.mark.parametrize("brings_rows_back", [True, False])
+    def test_dragging_the_window_at_the_prompt_keeps_the_output(
+        self, terminal_harness, sizes, lines, brings_rows_back
+    ) -> None:
+        harness, terminal = terminal_harness
+        harness.app._bottom_toolbar_reserved_lines = lines
+        harness.app.main_session.bottom_toolbar = "\n".join(["STATUS"] * lines)
+        terminal.screen.brings_rows_back = brings_rows_back
+        ui = harness.app.main_session.app
+        answer, read = terminal.screen.write_process_input, terminal.write
+        unread: list[str] = []
+        errors: list[BaseException] = []
+        dragging = None
+
+        def answer_and_read_no_more(data: str) -> None:
+            terminal.write = lambda data: unread.append(data) or len(data)
+            answer(data)
+
+        def read_the_rest() -> None:
+            terminal.screen.write_process_input, terminal.write = answer, read
+            while unread:
+                read(unread.pop(0))
+
+        async def until(predicate) -> None:
+            async with asyncio.timeout(5):
+                while not predicate():  # noqa: ASYNC110 - watches the terminal, which has no event for it
+                    await asyncio.sleep(0.001)
+
+        async def drag() -> None:
+            try:
+                for rows in sizes:
+                    # It is resized, and reads what was written for the size before
+                    resize(harness, terminal, rows, 80)
+                    read_the_rest()
+                    # Told of the new size, cmd2 asks where the cursor is, and draws once it has the answer
+                    terminal.screen.write_process_input = answer_and_read_no_more
+                    ui._on_resize()
+                    await until(lambda: any("STATUS" in data for data in unread))
+                read_the_rest()
+                ui._on_resize()
+                await until(lambda: [row[:6] for row in terminal.screen.display[-lines:]] == ["STATUS"] * lines)
+            except BaseException as error:  # noqa: BLE001 - reported outside prompt-toolkit's event loop
+                errors.append(error)
+            finally:
+                read_the_rest()
+                harness.pipe.send_text("\n")
+
+        def ready(app) -> None:
+            nonlocal dragging
+            if dragging is None and app.renderer._min_available_height > 0:
+                dragging = app.create_background_task(drag())
+
+        terminal.write("\n".join(self.PRINTED) + "\n")
+        ui.after_render += ready
+        try:
+            with harness.app._reserved_toolbar_context():
+                assert harness.app._read_raw_input("TEST> ", harness.app.main_session) == ""
+                assert not errors, errors
+                history = ["".join(row[x].data for x in sorted(row)).rstrip() for row in terminal.screen.history.top]
+                shown = [row.rstrip() for row in terminal.screen.display]
+                assert [row for row in history + shown if row] == [*self.PRINTED, "TEST>", *["STATUS"] * lines]
+        finally:
+            ui.after_render -= ready
+
+    @pytest.mark.parametrize("lines", [1, 3])
+    @pytest.mark.parametrize("rows", [16, 32])
+    @pytest.mark.parametrize("asked", [False, True], ids=["before the cursor is asked for", "before the answer"])
+    def test_a_window_put_back_before_its_size_is_looked_at(self, terminal_harness, asked, rows, lines) -> None:
+        """It has the size it had, but not its region, and the prompt can be on the toolbar's rows."""
+        harness, terminal = terminal_harness
+        terminal.screen.brings_rows_back = True
+        harness.app._bottom_toolbar_reserved_lines = lines
+        harness.app.main_session.bottom_toolbar = "\n".join(["STATUS"] * lines)
+        ui = harness.app.main_session.app
+        band = []
+        read = terminal.write
+
+        def resize_and_put_back() -> None:
+            resize(harness, terminal, rows, 80)
+            resize(harness, terminal, 24, 80)
+
+        def put_back_before_the_answer(data: str) -> int:
+            if "\x1b[6n" in data:
+                terminal.write = read
+                resize_and_put_back()
+            return read(data)
+
+        def drawn(app) -> None:
+            if app.renderer._min_available_height == 0:
+                return  # The terminal has yet to say where the cursor is
+            if not band:
+                if asked:
+                    terminal.write = put_back_before_the_answer
+                else:
+                    resize_and_put_back()
+                app.loop.call_soon(ui._on_resize)
+                # The prompt is read whether or not it is drawn again
+                app.loop.call_later(0.05, harness.pipe.send_text, "\n")
+            band.append([row.rstrip() for row in terminal.screen.display[-lines - 2 :]])
+
+        terminal.write("\n".join(self.PRINTED) + "\n")
+        ui.after_render += drawn
+        try:
+            with harness.app._reserved_toolbar_context():
+                assert harness.app._read_raw_input("TEST> ", harness.app.main_session) == ""
+        finally:
+            ui.after_render -= drawn
+        assert len(band) > 1
+        assert band[1] == [self.PRINTED[-1], "TEST>", *["STATUS"] * lines]
 
 
 class TestPartialLines:

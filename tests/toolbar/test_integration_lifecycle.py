@@ -104,7 +104,7 @@ class TestPaintedToolbar:
         harness = ApplicationHarness(mode="reserved")
         try:
             with harness.app._reserved_toolbar_context():
-                assert "\x1b[24;1H" in harness.written()
+                assert "\x1b[9999;1H" in harness.written()
                 assert "STATUS" in harness.written()
         finally:
             harness.close()

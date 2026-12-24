@@ -324,6 +324,16 @@ bars does, must draw that part again after a resize. A child process which write
 itself, rather than through `self.stdout`, should run inside [cmd2.Cmd.suspend_bottom_toolbar][], so
 that it has the whole terminal to itself.
 
+What the terminal has been sent, but has not drawn yet when it is resized, is out of cmd2's reach.
+In reserved rendering, a resize at that moment can damage a few lines of output, which legacy
+rendering does not do:
+
+- Lines which a command prints during the resize can be mixed with the text of the old toolbar. This
+  has been seen in VTE, the engine of GNOME Terminal, and now and then in iTerm2. It takes very fast
+  output, some 200 lines a second, or, rarely, the dragging of the window's edge.
+- The last lines above the prompt can be erased when the window's edge is dragged very quickly. This
+  is rare, and has only been seen in iTerm2.
+
 ### Scrolling Back Through History
 
 The toolbar occupies a row of the visible terminal window. When you scroll up to read earlier

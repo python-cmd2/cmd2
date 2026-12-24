@@ -161,6 +161,9 @@ class PromptToolkitBridge:
         # The run of the application which last had a frame drawn, by the future it waits for
         self._drawn_run: asyncio.Future[Any] | None = None
         self._prompt_anchor: int | None = None
+        # The row the terminal last said the cursor is on, and what was known when it said so. The
+        # cursor is still there while neither has changed and no frame has been drawn.
+        self._cursor_reported: tuple[int, Generations] | None = None
         self._resynchronization_reason: str | None = None
         # One entry per outstanding request, in the order they went out. An entry is ``None``
         # once the screen it asked about is gone: the reply is still coming, so the place has
@@ -855,6 +858,11 @@ class PromptToolkitBridge:
         self._last_emission_committed = False
         with self._lock.transaction("erase"):
             try:
+                # A window resized and put back before its size was looked at above seems not to have
+                # changed. The terminal has dropped the region all the same, and it can have moved the
+                # prompt on to the toolbar's rows, where a cursor report is not accepted.
+                self._display.renew_region()
+                self._display.band_may_be_lost = True
                 self._originals["erase"](leave_alternate_screen)
                 self._last_emission_committed = True
             finally:
@@ -1012,6 +1020,7 @@ class PromptToolkitBridge:
                 # retained until this validated batch is ready to replace the screen.
                 self._display.clear_deferred_band()
                 replaying = True
+                self._cursor_reported = None
                 prepared.batch.replay(self._display.output)
                 self._display.output.flush()
             except Exception:  # noqa: BLE001 - the terminal's state is now unknown
@@ -1204,7 +1213,14 @@ class PromptToolkitBridge:
         """
         output = self._display.output
         if origin is not None:
-            output.write_raw(f"\x1b[{origin};1H")
+            if self._cursor_reported == (origin, self.generations()):
+                # The cursor is on that row, so it is sent to the start of the row it is on. A window
+                # whose edge is dragged can have been resized again by the time the terminal reads
+                # this, and have moved its text, with the cursor in it, to other rows. What was the
+                # prompt's row can hold output then, and what is drawn next erases from there down.
+                output.write_raw("\r")
+            else:
+                output.write_raw(f"\x1b[{origin};1H")
         # Upstream enables bracketed paste on every render and latches a flag beside the
         # emission, so the policy here is not conditional: it is on, and the flag is made
         # to agree with an enable that actually reached the terminal.
@@ -1405,10 +1421,15 @@ class PromptToolkitBridge:
             usable = self._usable_rows()
             if not 1 <= row <= usable:
                 self._settle_renderer_cpr()
+                # The terminal has moved the prompt there as it was resized. Room is made for the band
+                # below it, or the answer would be the same each time the cursor is asked for again.
+                self._display.renew_region()
+                self._display.band_may_be_lost = True
                 self.require_resynchronization(f"cursor position report row {row} is inside the reserved band")
                 return False
 
             self._prompt_anchor = row
+            self._cursor_reported = (row, generations)
             report = self._originals.get("report_absolute_cursor_row", self._renderer.report_absolute_cursor_row)
             report(row)
             return True

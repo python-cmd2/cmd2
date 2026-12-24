@@ -363,6 +363,9 @@ class TerminalDisplay:
         self._adapter: ReservedOutput | None = None
         self._handoff_active = False
         self._deferred_band: Geometry | None = None
+        #: Whether the terminal may have lost the toolbar although nothing here has changed. The
+        #: next paint is a full one then.
+        self.band_may_be_lost = False
 
     @property
     def terminal(self) -> PhysicalTerminal:

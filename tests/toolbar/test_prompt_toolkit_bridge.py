@@ -481,6 +481,46 @@ class TestRecovery:
         assert "\x1b[9;1H" in harness.written()
         assert harness.renderer._cursor_pos == Point(x=0, y=0)
 
+    @staticmethod
+    def reported(row: int) -> Harness:
+        """Build a harness whose terminal has just said which row the cursor is on."""
+        harness = Harness(reserved_rows=2)
+        harness.bridge.request_cursor_position()
+        assert harness.bridge.report_cursor_row(row) is True
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        return harness
+
+    def test_a_cursor_which_is_on_the_reported_row_is_not_sent_to_it(self) -> None:
+        """A window which is dragged may have moved it to another row, with the text it is in."""
+        harness = self.reported(9)
+        harness.resynchronize()
+        assert harness.written().startswith("\r\x1b[?2004h")
+        assert harness.renderer._cursor_pos == Point(x=0, y=0)
+        assert harness.renderer._min_available_height == 22 - 9 + 1
+
+    def test_a_cursor_which_a_frame_has_moved_is_sent_to_the_reported_row(self) -> None:
+        """It is where the frame left it, which can be a row further down."""
+        harness = self.reported(9)
+        harness.resynchronize()
+        assert harness.render() is True
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        assert "\x1b[9;1H" in harness.written()
+
+    def test_a_cursor_which_is_on_another_row_than_the_prompt_starts_on_is_sent_to_it(self) -> None:
+        harness = self.reported(9)
+        harness.bridge.set_prompt_anchor(8)
+        harness.resynchronize()
+        assert "\x1b[8;1H" in harness.written()
+
+    def test_a_cursor_which_output_has_moved_is_sent_to_the_row_given_for_it(self) -> None:
+        harness = self.reported(9)
+        harness.bridge.note_managed_write(prompt_anchor=9)
+        harness.resynchronize()
+        assert "\x1b[9;1H" in harness.written()
+
     def test_recovery_without_a_known_origin_fails_explicitly(self) -> None:
         """Guessing an origin would paint the prompt over committed output."""
         harness = Harness()

@@ -355,18 +355,60 @@ class Harness:
 
 
 class TestPainting:
-    def test_the_first_paint_writes_the_whole_band_at_its_physical_row(self) -> None:
+    def test_the_first_paint_writes_the_whole_band_on_the_last_row(self) -> None:
         harness = Harness()
         assert harness.paint("hi") is True
-        assert "\x1b[24;1H" in harness.visible()
+        assert "\x1b[9999;1H" in harness.visible()
         assert "hi   " in harness.visible()
 
-    def test_a_multirow_band_writes_each_row_at_its_own_physical_row(self) -> None:
+    def test_a_multirow_band_writes_each_row_as_far_above_the_last_as_it_is(self) -> None:
         harness = Harness(columns=2, reserved=2)
         harness.paint("ab\ncd")
         written = harness.visible()
-        assert "\x1b[23;1Hab" in written
-        assert "\x1b[24;1Hcd" in written
+        assert "\x1b[9999;1H\x1b[1Aab" in written
+        assert "\x1b[9999;1Hcd" in written
+
+    @pytest.mark.parametrize("rows", [4, 6])
+    def test_the_band_is_on_the_last_rows_of_a_terminal_which_has_grown_since(self, rows: int) -> None:
+        """A terminal reads what is written to it later, and its window can be taller by then."""
+        import pyte
+
+        harness = Harness(rows=4, columns=2, reserved=2)
+        harness.paint("ab\ncd")
+        screen = pyte.Screen(2, rows)
+        terminal = pyte.Stream(screen)
+        terminal.feed("\x1b[2;1H" + harness.written())
+        assert screen.display == ["  "] * (rows - 2) + ["ab", "cd"]
+        assert (screen.cursor.y, screen.cursor.x) == (1, 0)
+
+    def test_a_full_paint_makes_room_in_a_terminal_which_has_shrunk_since(self) -> None:
+        """The band's rows can hold output by the time the terminal reads the paint."""
+        import pyte
+
+        harness = Harness(rows=6, columns=2, reserved=2)
+        harness.clear()
+        harness.paint("ab\ncd")
+        screen = pyte.HistoryScreen(2, 4)
+        terminal = pyte.Stream(screen)
+        terminal.feed("1\r\n2\r\n3\r\n> " + harness.written())
+        assert [row[0].data for row in screen.history.top] + screen.display == ["1", "2", "3 ", "> ", "ab", "cd"]
+        assert (screen.cursor.y, screen.cursor.x) == (1, 1)
+
+    def test_a_band_which_may_be_lost_is_painted_in_full_once(self) -> None:
+        harness = Harness()
+        harness.paint("hi")
+        harness.display.band_may_be_lost = True
+        harness.clear()
+        assert harness.paint("hi") is True
+        assert "\x1b[9999;1Hhi   " in harness.visible()
+        assert harness.paint("hi") is False
+
+    def test_a_paint_of_what_changed_leaves_the_region_alone(self) -> None:
+        harness = Harness()
+        harness.paint("hi")
+        harness.clear()
+        harness.paint("ho")
+        assert "r" not in re.sub(r"\x1b\[[0-9;]*m", "", harness.written())
 
     def test_an_unchanged_frame_emits_nothing(self) -> None:
         """Same cells and attributes: the toolbar produces no output at all."""
@@ -384,7 +426,7 @@ class TestPainting:
         harness.clear()
         harness.paint("abXd")
         written = harness.visible()
-        assert "\x1b[24;3HX" in written
+        assert "\x1b[9999;3HX" in written
         assert "abX" not in written
 
     def test_nothing_is_cleared_before_painting(self) -> None:
@@ -411,7 +453,7 @@ class TestPainting:
         harness.paint("z")
         # The final column was already blank in the previous frame, so it is not rewritten:
         # the run stops where the difference does.
-        assert "\x1b[24;1Hz   " in harness.visible()
+        assert "\x1b[9999;1Hz   " in harness.visible()
 
     def test_a_style_only_change_repaints_those_cells(self) -> None:
         # A real style, not DummyStyle: under DummyStyle "bold" and "" resolve to the same
@@ -428,7 +470,7 @@ class TestPainting:
         harness.paint("a广b")
         harness.clear()
         harness.paint("aXYb")
-        assert "\x1b[24;2HXY" in harness.visible()
+        assert "\x1b[9999;2HXY" in harness.visible()
 
     def test_replacing_one_wide_character_with_another_repaints_both_cells(self) -> None:
         """The two halves compare equal, so the run has to be extended over the second one."""
@@ -436,7 +478,7 @@ class TestPainting:
         harness.paint("a广b")
         harness.clear()
         assert harness.paint("a国b") is True
-        assert "\x1b[24;2H国" in harness.visible()
+        assert "\x1b[9999;2H国" in harness.visible()
 
     def test_the_cursor_is_saved_and_restored_around_the_paint(self) -> None:
         harness = Harness()
@@ -450,8 +492,8 @@ class TestPainting:
         harness = Harness()
         harness.paint("hi")
         written = harness.written()
-        assert written.index("\x1b[?7l") < written.index("\x1b[24;1H")
-        assert written.index("\x1b[?7h") > written.index("\x1b[24;1H")
+        assert written.index("\x1b[?7l") < written.index("\x1b[9999;1H")
+        assert written.index("\x1b[?7h") > written.index("\x1b[9999;1H")
 
     def test_the_paint_is_flushed(self) -> None:
         harness = Harness()
@@ -472,7 +514,7 @@ class TestPainting:
         harness.painter.invalidate()
         harness.clear()
         assert harness.paint("hi") is True
-        assert "\x1b[24;1Hhi   " in harness.visible()
+        assert "\x1b[9999;1Hhi   " in harness.visible()
 
     def test_a_geometry_change_forces_a_full_repaint(self) -> None:
         """The band moved; cells matching the old frame are not on the screen any more."""
@@ -481,7 +523,7 @@ class TestPainting:
         harness.display.resize(12)
         harness.clear()
         assert harness.paint("hi") is True
-        assert "\x1b[12;1Hhi   " in harness.visible()
+        assert "\x1b[9999;1Hhi   " in harness.visible()
 
     @pytest.mark.parametrize("prepare_while_inactive", [False, True])
     def test_reacquiring_the_same_band_repaints_all_cells(self, prepare_while_inactive: bool) -> None:
@@ -495,7 +537,7 @@ class TestPainting:
         harness.display.resize(3)
         harness.clear()
         assert harness.paint("hi") is True
-        assert "\x1b[3;1Hhi   " in harness.visible()
+        assert "\x1b[9999;1Hhi   " in harness.visible()
         harness.clear()
         assert harness.paint("hi") is False
         assert harness.written() == ""
@@ -508,7 +550,7 @@ class TestPainting:
         assert harness.paint("") is True
         # Only the two cells that held text are rewritten; the rest of the band was already
         # blank. Blanking by writing spaces is a paint, not an erase.
-        assert "\x1b[24;1H  " in harness.visible()
+        assert "\x1b[9999;1H  " in harness.visible()
 
 
 class TestOwnershipValidation:
@@ -731,39 +773,36 @@ class PartialWriteStream(io.StringIO):
     A test that replaces ``paint`` entirely never emits anything, so it cannot see what a
     half-written batch leaves behind. The backend buffers a whole paint and flushes it in one
     ``write``, so cutting that write short is what puts the terminal into the state this is
-    about: autowrap off, cursor in the band, nothing restored.
+    about: autowrap off, cursor in the band, nothing restored. Only the batches with the given text
+    in them are counted: by default those which paint, and not those which take the band's rows.
     """
 
-    def __init__(self, fail_on_write: int, keep: int = 12) -> None:
+    def __init__(self, fail_on: int, containing: str = "\x1b[?7l", keep: int = 12) -> None:
         super().__init__()
-        self._writes = 0
-        self._fail_on_write = fail_on_write
+        self._fail_on = fail_on
+        self._containing = containing
         self._keep = keep
 
     def isatty(self) -> bool:
         return True
 
     def write(self, text: str) -> int:
-        self._writes += 1
-        if self._writes == self._fail_on_write:
-            super().write(text[: self._keep])
-            raise OSError("terminal went away")
+        if self._containing in text:
+            self._fail_on -= 1
+            if self._fail_on == 0:
+                super().write(text[: self._keep])
+                raise OSError("terminal went away")
         return super().write(text)
 
 
 class TestPartialPaint:
-    def make(self, fail_on_write: int = 2) -> tuple[ToolbarPainter, PartialWriteStream, Any]:
-        """Build a painter over a terminal that fails part-way through one flushed batch.
-
-        Count relative to the completed acquisition, so changes to startup flushing
-        cannot make a paint regression fail in margin installation instead.
-        """
-        stream = PartialWriteStream(fail_on_write=-1)
+    def make(self, fail_on: int = 1, **kwargs: str) -> tuple[ToolbarPainter, PartialWriteStream, Any]:
+        """Build a painter over a terminal that fails part-way through one paint."""
+        stream = PartialWriteStream(fail_on, **kwargs)
         screen = {"rows": 24, "columns": 5}
         output = Vt100_Output(stream, lambda: Size(rows=screen["rows"], columns=screen["columns"]))
         display = ResizableDisplay(output, screen)
         assert display.acquire() is True
-        stream._fail_on_write = stream._writes + fail_on_write - 1
         painter = ToolbarPainter(
             display=display,
             lock=TerminalLock(),
@@ -786,7 +825,7 @@ class TestPartialPaint:
 
     def test_a_partial_paint_discards_the_baseline(self) -> None:
         """Some cells were overwritten and some were not; what the band shows is unknown."""
-        painter, _stream, _display = self.make(fail_on_write=3)
+        painter, _stream, _display = self.make(fail_on=2)
         first = painter.prepare(lambda: "hi")
         assert first is not None
         assert painter.paint(first) is True
@@ -800,7 +839,7 @@ class TestPartialPaint:
 
     def test_the_next_paint_after_a_failure_is_a_full_one(self) -> None:
         """A diff against the discarded baseline would skip the cells that never arrived."""
-        painter, stream, _display = self.make(fail_on_write=3)
+        painter, stream, _display = self.make(fail_on=2)
         first = painter.prepare(lambda: "hi")
         assert first is not None
         painter.paint(first)
@@ -816,16 +855,23 @@ class TestPartialPaint:
         assert again is not None
         assert painter.paint(again) is True
         # The whole band, from its first column: not just the cells that differ from "hi".
-        assert "\x1b[24;1Hhi   " in re.sub(r"\x1b\[[0-9;]*m", "", stream.getvalue())
+        assert "\x1b[9999;1Hhi   " in re.sub(r"\x1b\[[0-9;]*m", "", stream.getvalue())
 
-    def test_a_failure_before_any_paint_bytes_restores_nothing(self) -> None:
+    @pytest.mark.parametrize(
+        ("containing", "expected"),
+        [
+            pytest.param("hello", "hello", id="what another writer left"),
+            pytest.param("\x1b[r", "hello\x1b7\x1b[r\x1b8", id="making room"),
+        ],
+    )
+    def test_a_failure_before_any_paint_bytes_restores_nothing(self, containing, expected) -> None:
         """The initial flush drains another writer; this paint has saved no cursor yet.
 
         DECRC would return to whatever was saved last -- the margin change's cursor, from
         before the command that has been writing since -- and later output would then overwrite
         what is already on the screen.
         """
-        painter, stream, display = self.make(fail_on_write=2)
+        painter, stream, display = self.make(containing=containing)
         prepared = painter.prepare(lambda: "hi")
         assert prepared is not None
 
@@ -837,7 +883,5 @@ class TestPartialPaint:
         with pytest.raises(OSError, match="terminal went away"):
             painter.paint(prepared)
 
-        written = stream.getvalue()
-        assert "\x1b8" not in written
-        assert "\x1b[?7h" not in written
+        assert stream.getvalue() == expected
         assert painter.last_frame is None
