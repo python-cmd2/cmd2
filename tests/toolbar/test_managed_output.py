@@ -184,6 +184,24 @@ class TestBackendWriting:
         writer.write("second\n")
         assert stream.getvalue() == "\x1b[?7hfirst\n\x1b[?7hsecond\n"
 
+    @pytest.mark.parametrize("data", [5, b"bytes", None])
+    @pytest.mark.parametrize("held", [False, True])
+    def test_only_text_is_taken(self, data, held) -> None:
+        """The backend would keep anything else in its buffer, and fail at each flush from then on."""
+        stream = RecordingStream()
+        bridge = RecordingBridge()
+        lock = TerminalLock()
+        hold = OutputHold(lock)
+        writer = SerializedTerminalWriter(stream, lock, bridge, output=Vt100_Output(stream, lambda: Size(24, 80)), hold=hold)
+        if held:
+            hold.start()
+        with pytest.raises(TypeError, match="must be str"):
+            writer.write(data)
+        assert not bridge.notes
+        writer.write("text\n")
+        hold.release()
+        assert stream.getvalue() == "text\n"
+
     def test_a_backend_which_keeps_its_modes_is_sent_only_the_output(self) -> None:
         """A VT terminal keeps autowrap as it was left, so nothing is added to what it is sent."""
         stream = RecordingStream()

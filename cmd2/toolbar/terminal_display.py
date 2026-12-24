@@ -363,6 +363,8 @@ class TerminalDisplay:
         self._adapter: ReservedOutput | None = None
         self._handoff_active = False
         self._deferred_band: Geometry | None = None
+        #: The region which was to be torn down, until the terminal has been told so
+        self._unreleased: Geometry | None = None
         #: Whether the terminal may have lost the toolbar although nothing here has changed. The
         #: next paint is a full one then.
         self.band_may_be_lost = False
@@ -466,8 +468,18 @@ class TerminalDisplay:
         self._handoff_active = False
         if self._geometry is None:
             return
-        geometry, self._geometry = self._geometry, None
-        self._terminal.release_region(geometry)
+        self._unreleased, self._geometry = self._geometry, None
+        self.finish_release()
+
+    def finish_release(self) -> None:
+        """Give the rows back if the terminal did not take that when the last lease went.
+
+        A write can fail for a while, as to a terminal which was set not to block. The scroll
+        region would stay after the application then, for the shell to find.
+        """
+        if self._unreleased is not None:
+            self._terminal.release_region(self._unreleased)
+            self._unreleased = None
 
     def reconfigure(self, *, cursor_row_is_fresh: bool = False) -> bool:
         """Resample the terminal and re-establish the reservation for the new geometry.

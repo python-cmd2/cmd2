@@ -21,10 +21,13 @@ from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.shortcuts import PromptSession
 from prompt_toolkit.shortcuts.choice_input import ChoiceInput
+from prompt_toolkit.styles import DynamicStyle
 
 from cmd2 import Cmd, command_toolbar, plugin
 from cmd2 import string_utils as su
+from cmd2.theme import get_pt_theme
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar
+from cmd2.toolbar_mode import ToolbarMode
 from cmd2.utils import StdSim
 
 from .support import ApplicationHarness
@@ -405,6 +408,89 @@ def resize(harness, terminal, rows: int, columns: int) -> None:
     terminal.screen.resize(lines=rows, columns=columns)
     terminal.screen.set_margins()
     harness.size = Size(rows=rows, columns=columns)
+
+
+class TestPromptOfSeveralLines:
+    """Its first line is above the one the cursor is on, which is all that a terminal can tell."""
+
+    PROMPT = "one\ntwo\nthree> "
+    PRINTED = ("line 0", "line 1", "line 2")
+
+    def shown_after(self, harness, terminal, action) -> list[str]:
+        """Return what is on the screen once ``action`` has been taken at the prompt."""
+        ui = harness.app.main_session.app
+        errors: list[BaseException] = []
+        shown: list[str] = []
+        acting = None
+
+        def is_drawn() -> bool:
+            owed = harness.app.reserved_toolbar.bridge.needs_resynchronization
+            return not owed and terminal.screen.display[-1].startswith("STATUS")
+
+        async def act() -> None:
+            try:
+                await action(ui)
+                async with asyncio.timeout(5):
+                    while not is_drawn():  # noqa: ASYNC110 - watches the terminal, which has no event for it
+                        await asyncio.sleep(0.001)
+                shown.extend(row.rstrip() for row in terminal.screen.display if row.strip())
+            except BaseException as error:  # noqa: BLE001 - reported outside prompt-toolkit's event loop
+                errors.append(error)
+            finally:
+                harness.pipe.send_text("\n")
+
+        def ready(app) -> None:
+            nonlocal acting
+            if acting is None and app.renderer._min_available_height > 0 and app.renderer._cursor_pos.y == 2:
+                acting = app.create_background_task(act())
+
+        terminal.write("\n".join(self.PRINTED) + "\n")
+        ui.after_render += ready
+        try:
+            with harness.app._reserved_toolbar_context():
+                harness.app._read_raw_input(self.PROMPT, harness.app.main_session)
+        finally:
+            ui.after_render -= ready
+        assert not errors, errors
+        return shown
+
+    @pytest.mark.parametrize("rows", [20, 30])
+    def test_a_resize_which_a_frame_notices_first_does_not_draw_it_twice(self, terminal_harness, rows) -> None:
+        """The frame is drawn between the resize and its signal, which erases the prompt before it is drawn again."""
+        harness, terminal = terminal_harness
+
+        async def resize_and_draw(ui) -> None:
+            bridge = harness.app.reserved_toolbar.bridge
+            resize(harness, terminal, rows, 80)
+            ui.renderer.render(ui, ui.layout)
+            assert bridge.needs_resynchronization
+            ui.invalidate()
+
+        shown = self.shown_after(harness, terminal, resize_and_draw)
+        assert shown == [*self.PRINTED, "one", "two", "three>", "STATUS"]
+
+    @pytest.mark.parametrize("asks", [True, False], ids=["asked for", "read from the console"])
+    def test_it_is_drawn_below_what_another_thread_had_a_program_print(self, terminal_harness, monkeypatch, asks) -> None:
+        harness, terminal = terminal_harness
+        printed = [f"guest {number}" for number in range(4)]
+        if not asks:
+            # As Windows does
+            monkeypatch.setattr(
+                harness.backend,
+                "get_rows_below_cursor_position",
+                lambda: terminal.screen.lines - terminal.screen.cursor.y,
+            )
+
+        def run_a_program() -> None:
+            with harness.app.suspend_bottom_toolbar():
+                terminal.write("\r\n" + "".join(f"{line}\r\n" for line in printed))
+
+        async def have_it_run(ui) -> None:
+            await asyncio.to_thread(run_a_program)
+            ui.invalidate()
+
+        shown = self.shown_after(harness, terminal, have_it_run)
+        assert shown == [*self.PRINTED, "one", "two", "three>", *printed, "one", "two", "three>", "STATUS"]
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGWINCH"), reason="this platform has no window-change signal")
@@ -1384,6 +1470,29 @@ class TestNestedPrompts:
             finally:
                 watchdog.cancel()
                 watchdog.join()
+
+    @pytest.mark.parametrize("mode", ["reserved", "legacy"])
+    def test_the_highlighted_choice_is_bold(self, terminal_harness, mode) -> None:
+        harness, terminal = terminal_harness
+        app = harness.app
+        app._bottom_toolbar_mode = ToolbarMode(mode)
+        # With the style which cmd2 gives the session it makes for itself
+        app.main_session = PromptSession(
+            input=harness.pipe, output=harness.backend, bottom_toolbar="STATUS", style=DynamicStyle(get_pt_theme)
+        )
+        bold: list[bool] = []
+
+        def answer() -> None:
+            wait_for(lambda: any("two" in row for row in terminal.screen.display))
+            row = next(y for y, text in enumerate(terminal.screen.display) if "one" in text)
+            bold.append(terminal.screen.buffer[row][terminal.screen.display[row].index("one")].bold)
+            harness.pipe.send_text("\r")
+
+        with app._reserved_toolbar_context(), app._command_toolbar_context(), ThreadPoolExecutor() as executor:
+            answered = executor.submit(answer)
+            assert app.select(["one", "two"]) == "one"
+            answered.result()
+        assert bold == [True]
 
     def test_the_toolbar_is_refreshed_while_a_selection_waits(self, terminal_harness) -> None:
         """Its content is painted after a frame, and nothing but an interval draws one while no key is typed."""

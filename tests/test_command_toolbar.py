@@ -5907,6 +5907,46 @@ def test_command_toolbar_suspension_does_not_hand_over_a_terminal_it_still_owns(
         blocked.set()
 
 
+@pytest.mark.parametrize("returns", [True, False], ids=["returns late", "does not return"])
+def test_a_display_which_comes_back_too_late_does_not_share_the_terminal(toolbar_app, monkeypatch, capsys, returns) -> None:
+    """Its thread would go on, and read the keys meant for the next program which is given the terminal."""
+    app, _, _ = toolbar_app
+    entered, blocked = threading.Event(), threading.Event()
+    given = []
+
+    def blocking_toolbar() -> str:
+        entered.set()
+        assert blocked.wait(5), "test never released the display"
+        return "STATUS"
+
+    def expired(timeout=None) -> bool:
+        assert entered.wait(5), "the display never reached the blocking callback"
+        if returns:
+            blocked.set()
+        return False
+
+    if not returns:
+        monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    try:
+        with app._command_toolbar_context():
+            display = app._command_toolbar
+            with app.suspend_bottom_toolbar():
+                app.main_session.bottom_toolbar = blocking_toolbar
+                monkeypatch.setattr(display._ready, "wait", expired)
+            assert "did not start within" in capsys.readouterr().err
+            if not returns:
+                thread = display._thread
+                with pytest.raises(RuntimeError, match="has not released"), app.suspend_bottom_toolbar():
+                    given.append(True)
+                blocked.set()
+                thread.join(5)
+            with app.suspend_bottom_toolbar():
+                given.append(display.thread_is_alive)
+        assert given == [False]
+    finally:
+        blocked.set()
+
+
 def test_finalization_hooks_run_though_the_display_does_not_stop(toolbar_app, monkeypatch, capsys) -> None:
     """Such as one which closes a file or a connection. They need no terminal, and later commands have theirs as well."""
     app, _, _ = toolbar_app

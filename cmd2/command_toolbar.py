@@ -1907,4 +1907,10 @@ class CommandToolbar:
             # the command which paused it, nor escape cmdloop() from command
             # finalization. The command carries on without one, and stop() still
             # returns the borrowed application to the main prompt.
+            if self.thread_is_alive:
+                # It took too long to start, and can still do so. Nothing would stop it for the next
+                # program which is given the terminal, so it is stopped now. One which does not stop
+                # either is remembered, and the terminal is given to nothing until it has.
+                with contextlib.suppress(_DisplayStillRunningError):
+                    self._pause()
             self._report_failure(exc)

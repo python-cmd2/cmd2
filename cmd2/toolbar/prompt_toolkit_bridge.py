@@ -161,14 +161,16 @@ class PromptToolkitBridge:
         # The run of the application which last had a frame drawn, by the future it waits for
         self._drawn_run: asyncio.Future[Any] | None = None
         self._prompt_anchor: int | None = None
-        # The row the terminal last said the cursor is on, and what was known when it said so. The
-        # cursor is still there while neither has changed and no frame has been drawn.
+        # The row the prompt starts on by what the terminal last said of the cursor, and what was
+        # known when it said so. The cursor is still where the renderer has it, counted from that
+        # row, while neither has changed and no frame has been drawn.
         self._cursor_reported: tuple[int, Generations] | None = None
         self._resynchronization_reason: str | None = None
         # One entry per outstanding request, in the order they went out. An entry is ``None``
         # once the screen it asked about is gone: the reply is still coming, so the place has
-        # to be kept, but nothing it says can be believed.
-        self._pending_cpr: deque[Generations | None] = deque()
+        # to be kept, but nothing it says can be believed. The number is how many rows below the
+        # start of the prompt the cursor was when the terminal was asked.
+        self._pending_cpr: deque[tuple[Generations, int] | None] = deque()
         # The upstream methods this bridge wraps, by name. Kept after unbinding as well as
         # during: preparation calls the real render through this rather than the attribute,
         # which would re-enter the wrapper and never terminate -- and a wrapper somebody else
@@ -521,6 +523,18 @@ class PromptToolkitBridge:
         """Record that the prompt's origin is no longer known."""
         self._prompt_anchor = None
 
+    def note_handoff(self, reason: str) -> None:
+        """Record that another program has the terminal, or had it.
+
+        The cursor is no longer in the prompt then. Counted from where the renderer had it, the
+        prompt would be drawn that many rows above the cursor, over what the program printed.
+
+        :param reason: why the next frame has to resynchronize, for diagnostics
+        """
+        self.forget_prompt_anchor()
+        self._renderer._cursor_pos = Point(x=0, y=0)
+        self.require_resynchronization(reason)
+
     def _request_redraw(self) -> None:
         """Ask the owner for another frame, coalescing repeated requests into one."""
         if self._redraw_pending:
@@ -819,7 +833,7 @@ class PromptToolkitBridge:
             outstanding = len(renderer._waiting_for_cpr_futures)
             self._originals["request_absolute_cursor_position"]()
             if len(renderer._waiting_for_cpr_futures) > outstanding:
-                self._pending_cpr.append(generations)
+                self._pending_cpr.append((generations, renderer._cursor_pos.y))
 
     def _report_cursor_row_through_bridge(self, row: int) -> None:
         """Take a reply upstream's key binding delivered, through the same validation.
@@ -1214,11 +1228,12 @@ class PromptToolkitBridge:
         output = self._display.output
         if origin is not None:
             if self._cursor_reported == (origin, self.generations()):
-                # The cursor is on that row, so it is sent to the start of the row it is on. A window
-                # whose edge is dragged can have been resized again by the time the terminal reads
-                # this, and have moved its text, with the cursor in it, to other rows. What was the
-                # prompt's row can hold output then, and what is drawn next erases from there down.
-                output.write_raw("\r")
+                # The cursor is in the prompt, so it is sent to the start of that from where it is. A
+                # window whose edge is dragged can have been resized again by the time the terminal
+                # reads this, and have moved its text, with the cursor in it, to other rows. What was
+                # the prompt's row can hold output then, and what is drawn next erases from there down.
+                rows_down = self._renderer._cursor_pos.y
+                output.write_raw(f"\r\x1b[{rows_down}A" if rows_down else "\r")
             else:
                 output.write_raw(f"\x1b[{origin};1H")
         # Upstream enables bracketed paste on every render and latches a flag beside the
@@ -1364,10 +1379,13 @@ class PromptToolkitBridge:
             # The whole generation tuple, not just the geometry: the terminal samples the
             # cursor when it processes the request, so output written afterwards moves the
             # very thing the reply describes.
-            generations = self.generations()
+            #
+            # And how far down the prompt the cursor is, for the same reason. A frame can be
+            # drawn before the reply is in, and moves the cursor away from where it was sampled.
+            asked = (self.generations(), self._renderer._cursor_pos.y)
             output.ask_for_cpr()
             output.flush()
-            self._pending_cpr.append(generations)
+            self._pending_cpr.append(asked)
             # As the renderer does for a request of its own, so that an application which ends
             # goes on reading until the reply is in. Unread, it would be echoed over the output
             # of the command, or be taken for something typed. Without a loop nothing waits.
@@ -1402,6 +1420,9 @@ class PromptToolkitBridge:
         loop, which is not a wait and dispatches no application code, so it belongs inside the
         transaction with the decision it settles.
 
+        A prompt of several lines starts above the row its cursor is on, by as many rows as the
+        renderer had put the cursor below it.
+
         :param row: the one-based physical row the terminal reported
         :return: whether the reply was accepted and used
         """
@@ -1413,8 +1434,8 @@ class PromptToolkitBridge:
                 return False
             # Popped whatever the outcome: replies correlate by order, so dropping one without
             # taking it off the queue would answer every later request with its predecessor.
-            generations = self._pending_cpr.popleft()
-            if generations is None or generations != self.generations():
+            asked = self._pending_cpr.popleft()
+            if asked is None or asked[0] != self.generations():
                 self._settle_renderer_cpr()
                 return False
 
@@ -1428,10 +1449,12 @@ class PromptToolkitBridge:
                 self.require_resynchronization(f"cursor position report row {row} is inside the reserved band")
                 return False
 
-            self._prompt_anchor = row
-            self._cursor_reported = (row, generations)
+            generations, rows_down = asked
+            origin = max(1, row - rows_down)
+            self._prompt_anchor = origin
+            self._cursor_reported = (origin, generations)
             report = self._originals.get("report_absolute_cursor_row", self._renderer.report_absolute_cursor_row)
-            report(row)
+            report(origin)
             return True
 
     def _invalidate_pending_cursor_reports(self) -> None:

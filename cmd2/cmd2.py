@@ -6064,7 +6064,6 @@ class Cmd:
                                 selection = ChoiceInput(
                                     message=prompt,
                                     options=indexed_options,
-                                    style=self.main_session.style,
                                     enable_suspend=self.main_session.enable_suspend,
                                 )._create_application()
                                 # The toolbar is painted after a frame, and nothing else draws one while no key is

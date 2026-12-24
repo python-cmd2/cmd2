@@ -426,6 +426,19 @@ class TestSuspensionWithALiveDisplay:
         finally:
             harness.close()
 
+    @pytest.mark.parametrize("mode", ["reserved", "legacy"])
+    @pytest.mark.parametrize("data", [5, b"bytes"])
+    def test_a_command_which_writes_something_other_than_text_fails_alone(self, mode, data) -> None:
+        harness = ApplicationHarness(mode=mode)
+        try:
+            with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+                with pytest.raises(TypeError):
+                    harness.app.stdout.write(data)
+                harness.app.poutput("the next command")
+            assert "the next command" in harness.written()
+        finally:
+            harness.close()
+
     def test_output_is_serialized_again_after_a_suspension(self) -> None:
         harness = ApplicationHarness(mode="reserved")
         try:

@@ -626,6 +626,58 @@ class TestCursorPositionReports:
         assert harness.renderer._min_available_height == 0
         assert harness.bridge.needs_resynchronization is True
 
+    def test_the_prompt_starts_as_many_rows_above_the_cursor_as_the_renderer_put_it(self) -> None:
+        harness = Harness(content="one\ntwo\nthree")
+        harness.renderer._cursor_pos = Point(x=3, y=2)
+        harness.bridge.request_cursor_position()
+        assert harness.bridge.report_cursor_row(9) is True
+        assert harness.bridge.prompt_anchor == 7
+        assert harness.renderer._min_available_height == 23 - 7 + 1
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        # Moved from where it is, since the rows can have other numbers by the time this is read
+        assert harness.written().startswith("\r\x1b[2A\x1b[?2004h")
+        assert harness.renderer._cursor_pos == Point(x=0, y=0)
+        # It is there now, and is not moved up again
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        assert harness.written().startswith("\r\x1b[?2004h")
+
+    def test_a_prompt_which_has_scrolled_off_the_top_starts_on_the_first_row(self) -> None:
+        harness = Harness()
+        harness.renderer._cursor_pos = Point(x=3, y=5)
+        harness.bridge.request_cursor_position()
+        assert harness.bridge.report_cursor_row(3) is True
+        assert harness.bridge.prompt_anchor == 1
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        # Which goes no further than the first row
+        assert harness.written().startswith("\r\x1b[5A\x1b[?2004h")
+
+    def test_a_frame_drawn_before_the_reply_does_not_move_the_prompt(self) -> None:
+        """The terminal says where the cursor was when it was asked, which was before the frame."""
+        harness = Harness(content="one\ntwo\nthree")
+        harness.bridge.request_cursor_position()
+        harness.renderer._cursor_pos = Point(x=3, y=2)
+        assert harness.bridge.report_cursor_row(9) is True
+        assert harness.bridge.prompt_anchor == 9
+
+    @pytest.mark.parametrize("asks", [True, False], ids=["asked for", "read from the console"])
+    def test_the_cursor_is_not_in_the_prompt_once_another_program_had_the_terminal(
+        self, asks, qualified_native_double
+    ) -> None:
+        harness = Harness(content="one\ntwo\nthree", backend_type=Vt100_Output if asks else NativeCursorOutput)
+        harness.renderer._cursor_pos = Point(x=3, y=2)
+        harness.backend.rows_below = 24 - 9 + 1
+        harness.bridge.note_handoff("test")
+        harness.resynchronize()
+        if asks:
+            assert harness.bridge.report_cursor_row(9) is True
+        assert harness.bridge.prompt_anchor == 9
+
     def test_a_rejected_reply_settles_the_pending_request(self) -> None:
         """A stuck future would leave the renderer waiting for a report that never comes."""
         harness = Harness()

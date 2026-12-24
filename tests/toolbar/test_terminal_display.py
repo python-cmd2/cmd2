@@ -8,6 +8,7 @@ defect it is named for is worse than no test, because it reports coverage that i
 import io
 import re
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from prompt_toolkit.data_structures import Size
@@ -436,6 +437,24 @@ class TestResize:
         assert display.geometry is not None
         assert display.geometry.columns == 40
         assert display.geometry.generation > before
+
+
+class TestReleaseWhichTheTerminalDoesNotTake:
+    def test_it_is_sent_again_until_it_is_taken(self, monkeypatch) -> None:
+        output, stream = make_output(rows=24)
+        display = TerminalDisplay(output)
+        display.acquire()
+        stream.truncate(0), stream.seek(0)
+        with monkeypatch.context() as patched:
+            patched.setattr(stream, "write", mock.Mock(side_effect=BlockingIOError("try again")))
+            with pytest.raises(BlockingIOError):
+                display.release()
+            assert not display.is_reserved
+            with pytest.raises(BlockingIOError):
+                display.finish_release()
+        display.finish_release()
+        display.finish_release()
+        assert stream.getvalue() == "\x1b7\x1b[24;1H\x1b[0m\x1b[J\x1b[r\x1b8"
 
 
 class TestScreenBufferHandoff:
