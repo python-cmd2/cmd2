@@ -3299,11 +3299,15 @@ def test_pager_search_goes_to_the_match_which_was_shown_while_it_was_typed(toolb
             cursor = getattr(info.ui_content, "source_cursor", info.ui_content.cursor_position)
             return cursor.y, cursor.x, info.vertical_scroll
 
+        async def read(row: int) -> tuple[tuple[int, int, int], list[tuple[str, str]]]:
+            return shown(), by_character(keys.pager.text.window.render_info.ui_content.get_line(row))
+
         def typed_and_accepted(search: str, match: tuple[int, int]) -> None:
             keys.press(search, column=None)
-            previewed = shown()
+            # Read this on the display's own thread, which is between two frames then. The pager forgets what is typed for
+            # a moment while it draws one, and a line which is read just then has no match marked.
+            previewed, line = asyncio.run_coroutine_threadsafe(read(match[0]), app.main_session.app.loop).result(timeout=10)
             # The match which is shown is marked apart from any other.
-            line = by_character(keys.pager.text.window.render_info.ui_content.get_line(match[0]))
             current = "".join(char for style, char in line if "class:incsearch.current" in style)
             assert (previewed[:2], current) == (match, search[1:])
             keys.press("\n", row=match[0], column=None)
