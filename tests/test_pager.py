@@ -2474,11 +2474,16 @@ def test_pager_takes_little_memory_to_show_a_screen_of_long_lines(chop, line) ->
             finally:
                 tracemalloc.stop()
 
-    # The first time any code runs, a coverage tool adds to its tables, and one which grows then takes hundreds of
-    # kilobytes at once. So the same is done with another pager first.
-    open_and_search(Pager(text, chop=chop))
-    opened, searched = open_and_search(Pager(text, chop=chop))
-    assert max(opened, searched) < 800_000, (opened, searched)
+    # All that the process allocates meanwhile is counted, such as a table of a coverage tool which grows as code runs for
+    # the first time, or what another thread does. That can be hundreds of kilobytes, but only now and then, while what
+    # the pager takes is much the same every time. So peaks which are too high are measured again, with another pager.
+    limit = 800_000
+    peaks = []
+    for _ in range(3):
+        peaks.append(open_and_search(Pager(text, chop=chop)))
+        if max(peaks[-1]) < limit:
+            break
+    assert max(peaks[-1]) < limit, peaks
 
 
 @contextmanager

@@ -25,7 +25,7 @@ jobs:
         # GitHub's macOS runners are scarce. A job that waits about 15 minutes for one is cancelled
         # before any step runs, and that fails the whole run. So macOS tests only the oldest and
         # newest supported Python versions. Update these two entries when either of those changes,
-        # and the version which runs-on compares with below when the oldest does.
+        # and the version which runs-on and timeout-minutes compare with below when the oldest does.
         include:
           - os: macos
             python-version: "3.11"
@@ -47,9 +47,10 @@ jobs:
         || matrix.python-version == '3.11' && 'macos-15-intel'
         || 'macos-26-intel'
       }}
-    # A job takes two to five minutes. Without a limit, one whose test hangs runs for six hours.
-    # The time a job waits for a runner doesn't count towards this.
-    timeout-minutes: 10
+    # Most jobs take two to five minutes. Without a limit, one whose test hangs runs for six hours.
+    # The time a job waits for a runner doesn't count towards this. Python 3.11 is the slowest on
+    # GitHub's Intel Macs: its job takes five to nine minutes there, and ran into a limit of ten.
+    timeout-minutes: ${{ matrix.os == 'macos' && matrix.python-version == '3.11' && 15 || 10 }}
     permissions:
       contents: read
       # Lets the Codecov steps authenticate with a short-lived OIDC token instead of the
