@@ -991,7 +991,9 @@ class TestDraggedWindow:
                     resize_and_put_back()
                 app.loop.call_soon(ui._on_resize)
                 # The prompt is read whether or not it is drawn again
-                app.loop.call_later(0.05, harness.pipe.send_text, "\n")
+                app.loop.call_later(5, harness.pipe.send_text, "\n")
+            elif len(band) == 1:
+                harness.pipe.send_text("\n")
             band.append([row.rstrip() for row in terminal.screen.display[-lines - 2 :]])
 
         terminal.write("\n".join(self.PRINTED) + "\n")
