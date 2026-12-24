@@ -140,10 +140,18 @@ def _unmet_prerequisite(
     supported, reason = dependency_capability(version)
     if not supported:
         return reason
-    supported, reason = PhysicalTerminal(output).capability()
+    if getattr(output, "is_reserved_adapter", False):
+        # An application which another one's command starts is given that one's output
+        return "another application has reserved rows of this terminal"
+    terminal = PhysicalTerminal(output)
+    supported, reason = terminal.capability()
     if not supported:
         return reason
-    return _dumb_terminal_reason(output)
+    if (dumb := _dumb_terminal_reason(output)) is not None:
+        return dumb
+    if not output.responds_to_cpr and terminal.cursor_row() is None:
+        return "the terminal does not report where its cursor is"
+    return None
 
 
 def _dumb_terminal_reason(output: "Output") -> str | None:

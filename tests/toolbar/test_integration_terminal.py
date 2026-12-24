@@ -22,7 +22,7 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.shortcuts import PromptSession
 from prompt_toolkit.shortcuts.choice_input import ChoiceInput
 
-from cmd2 import command_toolbar
+from cmd2 import Cmd, command_toolbar, plugin
 from cmd2 import string_utils as su
 from cmd2.toolbar.reserved_toolbar import ReservedToolbar
 from cmd2.utils import StdSim
@@ -912,6 +912,70 @@ class TestPartialLines:
                     terminal.write(written)
                 assert harness.app.reserved_toolbar.bridge.has_unfinished_command_output is unfinished
 
+    @pytest.mark.parametrize(
+        ("command", "hook", "shown"),
+        [
+            ("output\n", "[took 0.1s] ", ["output", "[took 0.1s]", "TEST> next"]),
+            ("output\n", "[took 0.1s]\n", ["output", "[took 0.1s]", "TEST> next"]),
+            ("output", "", ["output", "TEST> next", ""]),
+            ("output", " finished\n", ["output finished", "TEST> next", ""]),
+            ("output", " unfinished", ["output unfinished", "TEST> next", ""]),
+        ],
+        ids=["unfinished", "finished", "nothing", "finishes the command's", "continues the command's"],
+    )
+    def test_a_line_which_a_finalization_hook_leaves_unfinished_is_above_the_next_prompt(
+        self, terminal_harness, command, hook, shown
+    ) -> None:
+        """The display is stopped while the hooks run, and what they print goes straight to the terminal."""
+        harness, terminal = terminal_harness
+        app = harness.app
+
+        def print_status(data: plugin.CommandFinalizationData) -> plugin.CommandFinalizationData:
+            app.stdout.write(hook)
+            return data
+
+        app.register_cmdfinalization_hook(print_status)
+        app.do_work = lambda _: app.stdout.write(command) and None
+        with app._reserved_toolbar_context():
+            with app._command_toolbar_context():
+                app.onecmd_plus_hooks("work")
+            read_prompt(harness, terminal)
+        assert [row.rstrip() for row in terminal.screen.display[:3]] == shown
+
+    @pytest.mark.parametrize("startup", [[], ["work"]], ids=["prompt first", "startup command"])
+    @pytest.mark.parametrize("written", ["Loading...", "Loading...\n", ""], ids=["unfinished", "finished", "nothing"])
+    def test_a_line_left_unfinished_before_the_command_loop_is_kept(self, terminal_harness, written, startup) -> None:
+        """The shell or a preloop hook can leave one, before there is anything of cmd2's to notice."""
+        harness, terminal = terminal_harness
+        app = harness.app
+        app.prompt = "TEST> "
+        app.do_work = lambda _: app.stdout.write("output\n") and None
+        app._startup_commands = list(startup)
+        ui = app.main_session.app
+        sent = False
+
+        def ready(ui) -> None:
+            nonlocal sent
+            if not sent and ui.layout is app.main_session.layout and ui.renderer._min_available_height > 0:
+                sent = True
+                harness.pipe.send_text("quit\n")
+
+        ui.after_render += ready
+        watchdog = threading.Timer(5, harness.pipe.close)
+        watchdog.start()
+        try:
+            terminal.write(written)
+            with app._reserved_toolbar_context():
+                app._cmdloop()
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+        shown = f"{written}output\n" if startup else written
+        if shown and not shown.endswith("\n"):
+            shown += "\n"
+        rows = [row.rstrip() for row in terminal.screen.display]
+        assert rows[: rows.index("TEST> quit") + 1] == [*shown.splitlines(), "TEST> quit"]
+
     def _write_partial_and_redraw(self, harness, terminal, text: str) -> None:
         frames = committed_frames(harness)
         before = frames[0]
@@ -1176,6 +1240,54 @@ class TestNestedPrompts:
             finally:
                 watchdog.cancel()
                 watchdog.join()
+
+    def test_the_toolbar_is_refreshed_while_a_selection_waits(self, terminal_harness) -> None:
+        """Its content is painted after a frame, and nothing but an interval draws one while no key is typed."""
+        harness, terminal = terminal_harness
+        app = harness.app
+        calls = 0
+        shown: list[str] = []
+
+        def toolbar() -> str:
+            nonlocal calls
+            calls += 1
+            return f"call {calls}"
+
+        app.main_session.bottom_toolbar = toolbar
+        app.main_session.refresh_interval = 0.01
+
+        def answer() -> None:
+            wait_for(lambda: any("two" in row for row in terminal.screen.display))
+            shown.append(terminal.screen.display[-1])
+            wait_for(lambda: terminal.screen.display[-1] != shown[0], timeout=1)
+            shown.append(terminal.screen.display[-1])
+            harness.pipe.send_text("\r")
+
+        with app._reserved_toolbar_context(), app._command_toolbar_context(), ThreadPoolExecutor() as executor:
+            answered = executor.submit(answer)
+            assert app.select(["one", "two"]) == "one"
+            answered.result()
+        assert shown[0].startswith("call")
+        assert shown[1].startswith("call")
+        assert shown[0] != shown[1]
+
+    @pytest.mark.parametrize("mode", ["auto", "legacy"])
+    def test_an_application_which_a_command_starts_has_a_prompt(self, terminal_harness, mode) -> None:
+        """It is given the output of the application which started it, whose rows are reserved."""
+        harness, terminal = terminal_harness
+
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            with harness.app.suspend_bottom_toolbar():
+                child = Cmd(allow_cli_args=False, bottom_toolbar_mode=mode)
+                child.stdout = terminal
+                # As it makes one for itself in a terminal, which the test's stdin is not
+                child.main_session = PromptSession(bottom_toolbar="CHILD STATUS")
+                harness.pipe.send_text("quit\n")
+                with child._reserved_toolbar_context():
+                    assert child.reserved_toolbar is None
+                    assert child._read_raw_input("CHILD> ", child.main_session) == "quit"
+            assert any(row.startswith("CHILD> quit") for row in terminal.screen.display)
+            assert wait_for(lambda: terminal.screen.display[-1].startswith("STATUS"))
 
     @pytest.mark.parametrize("keys", ["\x03", "\x04"])
     def test_nested_input_interrupt_restores_bindings(self, terminal_harness, keys) -> None:

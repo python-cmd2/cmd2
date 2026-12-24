@@ -257,9 +257,9 @@ interactive, as `less` and `fzf` are. It restores the toolbar when those operati
 [cmd2.Cmd.read_input][] and [cmd2.Cmd.read_secret][] keep the toolbar visible, and it continues to
 refresh at the same `refresh_interval` as the main prompt, so a clock or status display does not go
 stale while your command waits for input. With reserved rendering all three, including
-[cmd2.Cmd.select][], keep the reserved rows and their toolbar while they wait. With legacy rendering
-`select()` does not show a toolbar, because prompt-toolkit's `choice()` has no way to configure a
-refresh interval and its toolbar would go stale while the selection sits idle.
+[cmd2.Cmd.select][], keep the reserved rows and go on refreshing their toolbar. With legacy
+rendering `select()` does not show a toolbar, because prompt-toolkit's `choice()` has no way to
+configure a refresh interval and its toolbar would go stale while the selection sits idle.
 
 For custom terminal UIs, calls to `input()`, or subprocesses your own command code starts, use
 [cmd2.Cmd.suspend_bottom_toolbar][]:
@@ -354,6 +354,11 @@ renders as `LEGACY` everywhere else:
 - prompt-toolkit writes to the terminal with its VT100 output, as it does on Linux, macOS and other
   POSIX systems, or with its Windows 10 output, as it does in Windows Terminal.
 - Input and output are a terminal, and its `TERM` is not `dumb` or `unknown`.
+- The terminal can be asked where its cursor is. Setting the environment variable
+  `PROMPT_TOOLKIT_NO_CPR` to `1` keeps prompt-toolkit from asking, and it then draws no toolbar at
+  the prompt in `LEGACY` rendering either.
+- The application was not started by a command of another `cmd2` application, in the same process,
+  which has reserved rows itself.
 - A toolbar is configured, and the main session's layout has prompt-toolkit's bottom toolbar in it.
 
 It is meant for terminals which keep a scroll region, such as iTerm2, Terminal.app, xterm, tmux and

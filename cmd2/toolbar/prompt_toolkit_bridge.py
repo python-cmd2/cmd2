@@ -190,6 +190,8 @@ class PromptToolkitBridge:
         # leaves it at the start of a row holding none of that output. Not the opposite of the
         # flag above: after a guest program neither is known. An erase clears only the flag above.
         self._command_output_ended_a_line = False
+        # Whether the cursor's column, once it is known, is to say if a line is in progress
+        self._cursor_column_awaited = False
         self._command_saved_the_cursor = False
         # The start of a sequence which saves the cursor, if the last write ended with one
         self._cursor_save_start = ""
@@ -300,6 +302,7 @@ class PromptToolkitBridge:
             if visible:
                 self._unfinished_command_output = not visible.endswith("\n")
                 self._command_output_ended_a_line = visible.endswith("\n")
+                self._cursor_column_awaited = False
             # A sequence can be split between two writes, as by a program which writes a byte at a time
             joined = self._cursor_save_start + data
             if _CURSOR_SAVE.search(joined):
@@ -343,28 +346,40 @@ class PromptToolkitBridge:
         the cursor since. The line the verdict described may well be finished by now, and
         adding a newline for it would push the next prompt down by a blank line. Output the
         guest itself left unfinished is not seen here -- it bypasses the serializer. Where the
-        cursor is once the guest is done tells of it: see ``note_line_left_unfinished``.
+        cursor is once the guest is done tells of it: see ``note_cursor_column``.
         """
         self._unfinished_command_output = False
         self._command_output_ended_a_line = False
         self._command_saved_the_cursor = False
         self._cursor_save_start = ""
 
-    def note_line_left_unfinished(self) -> None:
-        """Record that a guest gave the terminal back partway along a line.
+    def await_cursor_column(self) -> None:
+        """Have the cursor's column say whether a line is in progress, as a command display starts.
 
-        Output which follows continues that line, and the next prompt or pager starts below it,
-        as with a line which the command itself left unfinished.
-
-        Called with the terminal's reply still to be reported, or on a console which needs no
-        asking. Output does not wait for a reply. If any has ended a line since the guest was
-        done, that line is finished, whatever the reply says of where the cursor was. A reply
-        which an erase has made untrue says nothing at all.
+        What was written while no display ran is not seen here: by a guest, a finalization hook,
+        or the shell before the application started. It bypasses the serializer, and may have
+        ended the last line known of here, or have begun one.
         """
-        with self._lock.transaction("line left unfinished"):
-            erased = bool(self._pending_cpr) and self._pending_cpr[0] is None
-            if not erased and not self._command_output_ended_a_line:
-                self._unfinished_command_output = True
+        with self._lock.transaction("await the cursor's column"):
+            self._cursor_column_awaited = True
+            self._command_output_ended_a_line = False
+
+    def note_cursor_column(self, column: int) -> None:
+        """Take the column the cursor was in as the command display started.
+
+        Output which follows continues a line in progress there, and the next prompt or pager
+        starts below it, as with a line which the command itself left unfinished.
+
+        Output does not wait for the terminal's reply. If any has been visible since the display
+        started, or the screen has been erased, what is known of that is right and the reply is
+        out of date.
+
+        :param column: the one-based column
+        """
+        with self._lock.transaction("cursor column"):
+            if self._cursor_column_awaited:
+                self._cursor_column_awaited = False
+                self._unfinished_command_output = column > 1
 
     def before_managed_write(self) -> None:
         """Have the rows of the toolbar out of the way of output which is about to be written.
@@ -393,6 +408,7 @@ class PromptToolkitBridge:
         with self._lock.transaction("finish command output"):
             self._command_saved_the_cursor = False
             self._cursor_save_start = ""
+            self._cursor_column_awaited = False
             if self._unfinished_command_output:
                 self._display.output.write_raw("\r\n")
                 self._display.output.flush()
@@ -886,6 +902,7 @@ class PromptToolkitBridge:
         self._prompt_anchor = None
         self._invalidate_pending_cursor_reports()
         self._unfinished_command_output = False
+        self._cursor_column_awaited = False
         self.require_resynchronization(reason)
 
     # -- prepare and commit ----------------------------------------------------------------

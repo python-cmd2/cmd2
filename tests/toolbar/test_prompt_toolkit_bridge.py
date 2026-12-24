@@ -16,6 +16,7 @@ from collections import deque
 from concurrent.futures import Future
 from contextlib import nullcontext
 from typing import Any
+from unittest import mock
 
 import pytest
 from prompt_toolkit.application import Application
@@ -1365,6 +1366,17 @@ class TestRenderInterception:
         assert asked == [fresh]
         assert harness.display.geometry is not None
         assert harness.display.geometry.physical_rows == 30
+
+    def test_a_display_which_starts_does_not_take_the_cursor_s_row_for_a_fresh_one(self) -> None:
+        """What was printed while no display ran is not known of, and a fresh row is erased in a resize."""
+        harness = self.bound()
+        harness.bridge.set_render_suppressed(True)
+        harness.bridge.note_managed_write(data="output\n")
+        harness.bridge.await_cursor_column()
+        with mock.patch.object(harness.display, "reconfigure", wraps=harness.display.reconfigure) as reconfigure:
+            harness.size = Size(rows=30, columns=80)
+            harness.bridge.reconfigure_if_resized()
+        reconfigure.assert_called_once_with(cursor_row_is_fresh=False)
 
     def test_a_suppressed_render_below_the_floor_is_a_no_op(self) -> None:
         """With no reservation there is nothing to remeasure and nothing of its own to draw."""
