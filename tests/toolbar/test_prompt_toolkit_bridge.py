@@ -15,6 +15,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -48,9 +49,24 @@ class NativeCursorOutput(Vt100_Output):
     """
 
     rows_below = 0
+    column = 1
 
     def get_rows_below_cursor_position(self) -> int:
         return self.rows_below
+
+    def get_win32_screen_buffer_info(self) -> SimpleNamespace:
+        size = self.get_size()
+        return SimpleNamespace(
+            dwCursorPosition=SimpleNamespace(X=self.column - 1),
+            srWindow=SimpleNamespace(Left=0, Top=0),
+            dwSize=SimpleNamespace(X=size.columns, Y=size.rows),
+        )
+
+    def write_raw(self, data: str) -> None:
+        super().write_raw(data)
+        if data == "\r\n":
+            self.column = 1
+            self.rows_below -= 1
 
     @property
     def responds_to_cpr(self) -> bool:
@@ -685,6 +701,70 @@ class TestCursorPositionReports:
         harness.bridge.report_cursor_row(24)
         assert harness.renderer.waiting_for_cpr is False
 
+    @pytest.mark.parametrize("reason", ["not asked for", "out of date", "in the band"])
+    def test_a_rejected_reply_still_says_that_the_terminal_reports_its_cursor(self, reason) -> None:
+        """The renderer takes a terminal which has not answered in two seconds for one which cannot."""
+        harness = Harness()
+        if reason != "not asked for":
+            harness.bridge.request_cursor_position()
+        if reason == "out of date":
+            harness.bridge.note_managed_write(data="output\n")
+        assert harness.bridge.report_cursor_row(24 if reason == "in the band" else 4) is False
+        assert harness.renderer.cpr_support is CPR_Support.SUPPORTED
+
+    def erased(self, **kwargs) -> Harness:
+        """A prompt which has been erased, as for output above it, and the cursor asked for since."""
+        harness = Harness(**kwargs)
+        harness.bridge.bind(harness.app)
+        assert harness.render()
+        with set_app(harness.app):
+            harness.renderer.erase()
+        harness.clear()
+        harness.bridge.request_cursor_position()
+        return harness
+
+    @pytest.mark.parametrize(("row", "origin"), [(9, 10), (22, 23), (23, 23)])
+    def test_a_line_which_something_left_unfinished_is_ended_before_the_prompt(self, row, origin) -> None:
+        """The first frame deletes the row which the cursor is on. On the last one, a new line scrolls."""
+        harness = self.erased()
+        harness.bridge.request_cursor_position()
+        harness.clear()
+        assert harness.bridge.report_cursor_row(row, 7) is True
+        assert harness.written() == "\r\n"
+        assert harness.bridge.prompt_anchor == origin
+        assert harness.renderer._min_available_height == 23 - origin + 1
+        # The cursor was asked for twice, and the other answer is from before the line was ended
+        assert harness.bridge.report_cursor_row(row, 7) is False
+        assert harness.written() == "\r\n"
+        assert harness.bridge.prompt_anchor == origin
+        harness.clear()
+        harness.resynchronize()
+        assert harness.written().startswith("\r\x1b[?2004h")
+
+    def test_a_line_which_is_finished_is_not_ended_again(self) -> None:
+        harness = self.erased()
+        harness.clear()
+        assert harness.bridge.report_cursor_row(9, 1) is True
+        assert harness.written() == ""
+        assert harness.bridge.prompt_anchor == 9
+
+    def test_a_cursor_in_the_prompt_is_not_in_an_unfinished_line(self) -> None:
+        harness = self.erased()
+        assert harness.bridge.report_cursor_row(9, 1) is True
+        harness.resynchronize()
+        assert harness.render()
+        harness.bridge.request_cursor_position()
+        harness.clear()
+        assert harness.bridge.report_cursor_row(9, 7) is True
+        assert harness.written() == ""
+
+    def test_a_line_in_progress_is_not_ended_while_a_command_has_the_terminal(self) -> None:
+        harness = self.erased()
+        harness.bridge.set_render_suppressed(True)
+        harness.clear()
+        assert harness.bridge.report_cursor_row(9, 7) is True
+        assert harness.written() == ""
+
     def test_an_uncorrelated_late_reply_is_dropped(self) -> None:
         harness = Harness()
         assert harness.bridge.report_cursor_row(4) is False
@@ -783,6 +863,82 @@ class TestNativeCursorRecovery:
         harness.clear()
         harness.resynchronize()
         assert "\x1b[3;1H" in harness.written()
+
+    @pytest.mark.parametrize("column", [1, 7])
+    def test_a_line_which_something_left_unfinished_is_ended_before_the_prompt(self, column) -> None:
+        harness = Harness(rows=24, backend_type=NativeCursorOutput)
+        harness.backend.rows_below = 15
+        harness.backend.column = column
+        harness.bridge.bind(harness.app)
+        assert harness.render()
+        with set_app(harness.app):
+            harness.renderer.erase()
+        harness.clear()
+        harness.resynchronize()
+        # The row is read after the line has been ended
+        assert harness.written().startswith("\r\n\x1b[11;1H" if column > 1 else "\x1b[10;1H")
+        assert harness.bridge.prompt_anchor == (11 if column > 1 else 10)
+
+    def test_a_cursor_in_the_prompt_is_not_in_an_unfinished_line(self) -> None:
+        harness = Harness(rows=24, backend_type=NativeCursorOutput)
+        harness.backend.rows_below = 15
+        assert harness.render()
+        harness.backend.column = 7
+        harness.bridge.forget_prompt_anchor()
+        harness.bridge.require_resynchronization("test")
+        harness.clear()
+        harness.resynchronize()
+        assert harness.written().startswith("\x1b[10;1H")
+
+    @pytest.mark.parametrize("column", [1, 7])
+    def test_a_prompt_after_output_which_was_not_seen_does_not_wait(self, column) -> None:
+        harness = Harness(rows=24, backend_type=NativeCursorOutput)
+        harness.backend.column = column
+        harness.bridge.begin_prompt()
+        assert harness.written() == ("\r\n" if column > 1 else "")
+        assert harness.bridge.needs_resynchronization is False
+
+
+class TestPromptAfterOutputWhichWasNotSeen:
+    """Without a command display nothing here knows how a command's output ended."""
+
+    def test_the_terminal_is_asked_before_the_first_frame(self) -> None:
+        harness = Harness()
+        # The prompt before the command
+        assert harness.render()
+        harness.bridge.request_cursor_position()
+        harness.clear()
+        harness.bridge.begin_prompt()
+        assert harness.prepare() is None
+        harness.resynchronize()
+        assert harness.written() == "\x1b[6n"
+        # The first answer is from before the command
+        assert harness.bridge.report_cursor_row(3, 1) is False
+        assert harness.bridge.report_cursor_row(9, 7) is True
+        assert harness.bridge.prompt_anchor == 10
+
+    def test_the_first_frame_does_not_wait_when_a_display_saw_the_output(self) -> None:
+        harness = Harness()
+        harness.bridge.note_output_was_seen(True)
+        harness.bridge.begin_prompt()
+        assert harness.bridge.needs_resynchronization is False
+        # Which goes for one prompt
+        harness.bridge.begin_prompt()
+        assert harness.bridge.needs_resynchronization is True
+        assert harness.bridge.line_is_unknown is True
+        harness.bridge.note_output_was_seen(True)
+        harness.bridge.begin_prompt()
+        assert harness.bridge.line_is_unknown is False
+
+    @pytest.mark.parametrize("known", ["by the output", "by the renderer"])
+    def test_the_first_frame_does_not_wait_for_a_terminal_which_does_not_answer(self, known) -> None:
+        harness = Harness()
+        if known == "by the output":
+            harness.backend.enable_cpr = False
+        else:
+            harness.renderer.cpr_support = CPR_Support.NOT_SUPPORTED
+        harness.bridge.begin_prompt()
+        assert harness.bridge.needs_resynchronization is False
 
 
 class TestRecoveryEdges:

@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.data_structures import Point
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.renderer import CPR_Support
 
@@ -42,6 +43,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Callable
 
     from prompt_toolkit.application import Application
+    from prompt_toolkit.key_binding.key_processor import KeyProcessor
     from prompt_toolkit.renderer import Renderer
 
     from .terminal_display import TerminalDisplay
@@ -197,6 +199,14 @@ class PromptToolkitBridge:
         self._command_output_ended_a_line = False
         # Whether the cursor's column, once it is known, is to say if a line is in progress
         self._cursor_column_awaited = False
+        # Whether a command display ran for as long as the last command did, so that all of its output is known of
+        self._output_was_seen = False
+        # Whether the last prompt to begin has yet to find out if there is a line in progress
+        self._line_is_unknown = False
+        # Whether the cursor is in a prompt. It is at the start of a row otherwise, unless something
+        # which nothing here knows of has left a line unfinished.
+        self._prompt_is_drawn = False
+        self._key_processor: KeyProcessor | None = None
         self._command_saved_the_cursor = False
         # The start of a sequence which saves the cursor, if the last write ended with one
         self._cursor_save_start = ""
@@ -415,11 +425,67 @@ class PromptToolkitBridge:
             self._cursor_save_start = ""
             self._cursor_column_awaited = False
             if self._unfinished_command_output:
-                self._display.output.write_raw("\r\n")
-                self._display.output.flush()
+                self._end_line()
                 self._unfinished_command_output = False
-                self._prompt_anchor = None
-                self._terminal_generation += 1
+
+    def _end_line(self) -> None:
+        """Move past a line in progress, to a row which can be erased. Called inside a transaction."""
+        self._display.output.write_raw("\r\n")
+        self._display.output.flush()
+        self._prompt_anchor = None
+        self._terminal_generation += 1
+
+    def note_output_was_seen(self, seen: bool) -> None:
+        """Record whether what a command wrote went through here, for as long as it ran.
+
+        :param seen: False if the command's display did not run, or not until the end
+        """
+        self._output_was_seen = seen
+
+    @property
+    def line_is_unknown(self) -> bool:
+        """Whether the last prompt to begin has yet to find out if there is a line in progress."""
+        return self._line_is_unknown
+
+    def begin_prompt(self) -> None:
+        """Have the first frame of a prompt keep a line which the command left unfinished.
+
+        A command which runs without its display writes straight to the terminal, and nothing here
+        knows how that ended. A Windows console says at once where the cursor is. Any other terminal
+        is asked, and the first frame waits for the reply. One which does not reply is not waited for.
+        """
+        self.finish_command_output()
+        with self._lock.transaction("begin a prompt"):
+            seen, self._output_was_seen = self._output_was_seen, False
+            self._prompt_is_drawn = False
+            self._line_is_unknown = False
+            if seen:
+                return
+            if self._display.terminal.cursor_column() is not None:
+                self._end_line_in_progress()
+            elif self._can_report_cursor():
+                self._line_is_unknown = True
+                self.find_line_in_progress()
+
+    def find_line_in_progress(self) -> None:
+        """Have the first frame wait until the terminal has said where the cursor is."""
+        self.forget_prompt_anchor()
+        # They were asked for before the command wrote
+        self._invalidate_pending_cursor_reports()
+        self.require_resynchronization("how the last output ended is unknown")
+
+    def _end_line_in_progress(self) -> None:
+        """Move past a line which something left unfinished, on a console which says at once where the cursor is."""
+        if not self._prompt_is_drawn and (self._display.terminal.cursor_column() or 1) > 1:
+            self._end_line()
+
+    def _can_report_cursor(self) -> bool:
+        """Whether the terminal replies when it is asked where the cursor is.
+
+        An output says that it answers for every terminal but a few. prompt-toolkit finds out about
+        the others: its first request has gone unanswered then.
+        """
+        return self._display.output.responds_to_cpr and self._renderer.cpr_support is not CPR_Support.NOT_SUPPORTED
 
     def note_owner_change(self) -> None:
         """Record that a different UI owner now holds the terminal."""
@@ -592,6 +658,7 @@ class PromptToolkitBridge:
         self._originals = {name: getattr(renderer, name) for name in replacements}
         self._installed = dict(replacements)
         self._bound = True
+        self._key_processor = app.key_processor
         # Upstream fires this after ``render()`` returns, whatever the wrapper decided to do,
         # so a frame the bridge skipped would still tell everything waiting on a rendered
         # frame that one had happened -- including the command display's readiness signal.
@@ -843,7 +910,20 @@ class PromptToolkitBridge:
         if not self._bound:
             self._originals["report_absolute_cursor_row"](row)
             return
-        self.report_cursor_row(row)
+        self.report_cursor_row(row, self._reported_column())
+
+    def _reported_column(self) -> int:
+        """Read the cursor's column from the reply whose row is being delivered.
+
+        Upstream's key binding passes on only the row. The reply is a key press, which is still in
+        the key processor's buffer while the binding runs.
+
+        :return: the one-based column, or 1 if it cannot be told
+        """
+        keys = self._key_processor.key_buffer if self._key_processor is not None else []
+        if not keys or keys[-1].key != Keys.CPRResponse:
+            return 1
+        return int(keys[-1].data[2:-1].split(";")[1])
 
     def _erase_through_bridge(self, leave_alternate_screen: bool = True) -> None:
         """Erase under the transaction, and treat what is left as unknown.
@@ -925,6 +1005,7 @@ class PromptToolkitBridge:
         self._invalidate_pending_cursor_reports()
         self._unfinished_command_output = False
         self._cursor_column_awaited = False
+        self._prompt_is_drawn = False
         self.require_resynchronization(reason)
 
     # -- prepare and commit ----------------------------------------------------------------
@@ -1068,6 +1149,7 @@ class PromptToolkitBridge:
         # The renderer's screen now matches what the terminal received. A managed write
         # restores this rather than the advance a later, uncommitted preparation would make.
         self._committed_screen = self._renderer._last_screen
+        self._prompt_is_drawn = True
         self._redraw_pending = False
         return True
 
@@ -1198,11 +1280,7 @@ class PromptToolkitBridge:
                     # terminal unchanged can start from it instead of asking again.
                     self._prompt_anchor = origin
             if origin is None:
-                # An output says that it answers for every terminal but a few. prompt-toolkit finds
-                # out about the others: its first request has gone unanswered then.
-                can_report = (
-                    self._display.output.responds_to_cpr and self._renderer.cpr_support is not CPR_Support.NOT_SUPPORTED
-                )
+                can_report = self._can_report_cursor()
             else:
                 self._establish(policy, origin)
                 return
@@ -1306,6 +1384,7 @@ class PromptToolkitBridge:
         :return: the one-based physical row, or ``None`` if the backend cannot report it
         :raises ReservedModeFailureError: if the reported row is outside the usable region
         """
+        self._end_line_in_progress()
         row = self._display.terminal.cursor_row()
         if row is None:
             return None
@@ -1393,7 +1472,7 @@ class PromptToolkitBridge:
                 self._renderer._waiting_for_cpr_futures.append(asyncio.get_running_loop().create_future())
         return True
 
-    def report_cursor_row(self, row: int) -> bool:
+    def report_cursor_row(self, row: int, column: int = 1) -> bool:
         """Take a cursor-position reply, in physical coordinates.
 
         Replies carry no generation on the wire, so they are correlated by order against the
@@ -1423,7 +1502,12 @@ class PromptToolkitBridge:
         A prompt of several lines starts above the row its cursor is on, by as many rows as the
         renderer had put the cursor below it.
 
+        A cursor which is not in the first column, while no prompt is drawn, is in a line which
+        something left unfinished, such as a thread which printed above the prompt. The prompt goes
+        below that line. Its first frame deletes the whole row which it starts on.
+
         :param row: the one-based physical row the terminal reported
+        :param column: the one-based column
         :return: whether the reply was accepted and used
         """
         with self._lock.transaction("cursor position report"):
@@ -1450,6 +1534,10 @@ class PromptToolkitBridge:
                 return False
 
             generations, rows_down = asked
+            if column > 1 and not self._prompt_is_drawn and not self._render_suppressed:
+                self._end_line()
+                generations = self.generations()
+                row = min(row + 1, usable)
             origin = max(1, row - rows_down)
             self._prompt_anchor = origin
             self._cursor_reported = (origin, generations)
@@ -1472,8 +1560,11 @@ class PromptToolkitBridge:
         """Resolve one of the renderer's own pending reports, if it has any.
 
         A rejected reply still has to settle the bookkeeping it would have settled. Left
-        pending, the renderer waits for a report that is never coming.
+        pending, the renderer waits for a report that is never coming. And whatever is wrong with
+        the reply, the terminal has answered. Two seconds after its first request the renderer
+        takes one which has not for one which cannot, and says so in the command's output.
         """
+        self._renderer.cpr_support = CPR_Support.SUPPORTED
         futures = self._renderer._waiting_for_cpr_futures
         if futures:
             futures.popleft().set_result(None)

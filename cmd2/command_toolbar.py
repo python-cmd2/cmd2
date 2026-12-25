@@ -908,6 +908,8 @@ class CommandToolbar:
             self._previous_resize_handler = None
 
     def _resume(self) -> None:
+        # Until this display has stopped again without an error
+        self._note_output_was_seen(False)
         if self._failed:
             return
         self._ready.clear()
@@ -1294,6 +1296,18 @@ class CommandToolbar:
             # The display stopped after an error of its own, and may have done so once this had begun to pause it. Then
             # _app_exited() left the streams to this, and the report with them.
             self._report_failure(self._error)
+        elif started:
+            self._note_output_was_seen(True)
+
+    def _note_output_was_seen(self, seen: bool) -> None:
+        """Tell the bridge whether all that the command has written until now went through it, if rows are reserved.
+
+        The next prompt has the terminal asked where the cursor is otherwise, and waits for the answer. What another program
+        wrote while it had the terminal does not count: the display finds out as it resumes.
+        """
+        bridge = self._reserved_bridge()
+        if bridge is not None:
+            bridge.note_output_was_seen(seen)
 
     def _finish_pause(self) -> None:
         """Give the borrowed application back and hand over the keys typed meanwhile.

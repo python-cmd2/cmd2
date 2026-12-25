@@ -232,6 +232,16 @@ class PhysicalTerminal:
             return None
         return self.physical_size().rows - rows_below + 1
 
+    def cursor_column(self) -> int | None:
+        """Read the cursor's column from a backend that can say without being asked, as with ``cursor_row()``.
+
+        :return: the one-based column, or ``None`` where the backend cannot report it
+        """
+        screen_buffer_info = getattr(self._output, "get_win32_screen_buffer_info", None)
+        if screen_buffer_info is None:
+            return None
+        return int(screen_buffer_info().dwCursorPosition.X) + 1
+
     def measure(self, generation: int, reserved_rows: int) -> Geometry:
         """Take a fresh geometry snapshot.
 
@@ -474,8 +484,8 @@ class TerminalDisplay:
     def finish_release(self) -> None:
         """Give the rows back if the terminal did not take that when the last lease went.
 
-        A write can fail for a while, as to a terminal which was set not to block. The scroll
-        region would stay after the application then, for the shell to find.
+        A write can fail and a later one succeed. The scroll region would stay after the application
+        then, for the shell to find.
         """
         if self._unreleased is not None:
             self._terminal.release_region(self._unreleased)

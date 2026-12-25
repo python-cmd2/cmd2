@@ -951,7 +951,7 @@ class TestOverlappingSuspensions:
 
 
 class FailingForNowStream(TtyStringIO):
-    """A terminal which takes nothing for now, as one set not to block does while it is behind."""
+    """A terminal which takes nothing for now. prompt-toolkit waits for one which is only behind."""
 
     failing = True
 

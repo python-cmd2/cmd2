@@ -410,6 +410,44 @@ def resize(harness, terminal, rows: int, columns: int) -> None:
     harness.size = Size(rows=rows, columns=columns)
 
 
+def shown_after(harness, terminal, action, *, prompt: str = "TEST> ") -> list[str]:
+    """Return the rows with something on them once ``action`` has been taken at the prompt."""
+    ui = harness.app.main_session.app
+    errors: list[BaseException] = []
+    shown: list[str] = []
+    acting = None
+
+    def is_drawn() -> bool:
+        owed = harness.app.reserved_toolbar.bridge.needs_resynchronization
+        return not owed and terminal.screen.display[-1].startswith("STATUS")
+
+    async def act() -> None:
+        try:
+            await action(ui)
+            async with asyncio.timeout(5):
+                while not is_drawn():  # noqa: ASYNC110 - watches the terminal, which has no event for it
+                    await asyncio.sleep(0.001)
+            shown.extend(row.rstrip() for row in terminal.screen.display if row.strip())
+        except BaseException as error:  # noqa: BLE001 - reported outside prompt-toolkit's event loop
+            errors.append(error)
+        finally:
+            harness.pipe.send_text("\n")
+
+    def ready(app) -> None:
+        nonlocal acting
+        if acting is None and app.renderer._min_available_height > 0 and app.renderer._cursor_pos.y == prompt.count("\n"):
+            acting = app.create_background_task(act())
+
+    ui.after_render += ready
+    try:
+        with harness.app._reserved_toolbar_context():
+            harness.app._read_raw_input(prompt, harness.app.main_session)
+    finally:
+        ui.after_render -= ready
+    assert not errors, errors
+    return shown
+
+
 class TestPromptOfSeveralLines:
     """Its first line is above the one the cursor is on, which is all that a terminal can tell."""
 
@@ -418,41 +456,8 @@ class TestPromptOfSeveralLines:
 
     def shown_after(self, harness, terminal, action) -> list[str]:
         """Return what is on the screen once ``action`` has been taken at the prompt."""
-        ui = harness.app.main_session.app
-        errors: list[BaseException] = []
-        shown: list[str] = []
-        acting = None
-
-        def is_drawn() -> bool:
-            owed = harness.app.reserved_toolbar.bridge.needs_resynchronization
-            return not owed and terminal.screen.display[-1].startswith("STATUS")
-
-        async def act() -> None:
-            try:
-                await action(ui)
-                async with asyncio.timeout(5):
-                    while not is_drawn():  # noqa: ASYNC110 - watches the terminal, which has no event for it
-                        await asyncio.sleep(0.001)
-                shown.extend(row.rstrip() for row in terminal.screen.display if row.strip())
-            except BaseException as error:  # noqa: BLE001 - reported outside prompt-toolkit's event loop
-                errors.append(error)
-            finally:
-                harness.pipe.send_text("\n")
-
-        def ready(app) -> None:
-            nonlocal acting
-            if acting is None and app.renderer._min_available_height > 0 and app.renderer._cursor_pos.y == 2:
-                acting = app.create_background_task(act())
-
         terminal.write("\n".join(self.PRINTED) + "\n")
-        ui.after_render += ready
-        try:
-            with harness.app._reserved_toolbar_context():
-                harness.app._read_raw_input(self.PROMPT, harness.app.main_session)
-        finally:
-            ui.after_render -= ready
-        assert not errors, errors
-        return shown
+        return shown_after(harness, terminal, action, prompt=self.PROMPT)
 
     @pytest.mark.parametrize("rows", [20, 30])
     def test_a_resize_which_a_frame_notices_first_does_not_draw_it_twice(self, terminal_harness, rows) -> None:
@@ -1007,6 +1012,47 @@ class TestDraggedWindow:
         assert band[1] == [self.PRINTED[-1], "TEST>", *["STATUS"] * lines]
 
 
+class TestSlowTerminal:
+    def test_an_answer_which_output_has_overtaken_still_says_that_the_terminal_answers(
+        self, terminal_harness, monkeypatch
+    ) -> None:
+        """As over a network, for a startup command which prints at once and takes longer than prompt-toolkit waits."""
+        harness, terminal = terminal_harness
+        app = harness.app
+        ui = app.main_session.app
+        time_is_up, noticed = threading.Event(), threading.Event()
+        keys = ["next\n", "\x0c"]
+
+        async def until_time_is_up(_seconds: float) -> None:
+            while not time_is_up.is_set():  # noqa: ASYNC110 - set by another thread
+                await asyncio.sleep(0.001)
+            noticed.set()
+
+        def ready(_ui) -> None:
+            if keys and ui.renderer._min_available_height > 0:
+                harness.pipe.send_text(keys.pop())
+
+        monkeypatch.setattr("prompt_toolkit.renderer.sleep", until_time_is_up)
+        with app._reserved_toolbar_context(), contextlib.ExitStack() as held_back:
+            held_back.enter_context(answers_held_back(terminal))
+            with app._command_toolbar_context():
+                app.stdout.write("working\n")
+                assert ui.renderer.waiting_for_cpr
+                held_back.close()
+                assert wait_for(lambda: not ui.renderer.waiting_for_cpr)
+                time_is_up.set()
+                assert noticed.wait(5)
+            assert [row.rstrip() for row in terminal.screen.display[:2]] == ["working", ""]
+            # Ctrl-L has the cursor asked for again, which needs a terminal that answers
+            ui.after_render += ready
+            try:
+                assert app._read_raw_input("TEST> ", app.main_session) == "next"
+            finally:
+                ui.after_render -= ready
+            assert not keys
+            assert app.reserved_toolbar.is_active
+
+
 class TestPartialLines:
     """Output that ends without a newline is a line in progress, not a line to redraw over."""
 
@@ -1022,6 +1068,109 @@ class TestPartialLines:
             visible = history + terminal.screen.display
             assert sum("IMPORTANT PARTIAL" in row for row in visible) == 1
             assert any("TEST> next" in row for row in visible)
+
+    @pytest.mark.parametrize("written", ["KEPT", "KEPT\n", ""], ids=["unfinished", "finished", "nothing"])
+    @pytest.mark.parametrize(
+        "why", ["is disabled", "another thread", "does not start", "fails", "does not come back", "comes back and fails"]
+    )
+    def test_a_line_which_a_command_without_its_display_leaves_unfinished_is_above_the_next_prompt(
+        self, terminal_harness, monkeypatch, why, written
+    ) -> None:
+        """What such a command writes goes straight to the terminal, where nothing here notices how it ends."""
+        harness, terminal = terminal_harness
+        app = harness.app
+        no_more_threads = mock.Mock(side_effect=RuntimeError("can't start new thread"))
+        with app._reserved_toolbar_context(), contextlib.ExitStack() as stack:
+            if why == "is disabled":
+                app._command_toolbar_disabled = True
+            elif why == "another thread":
+                monkeypatch.setattr(app, "_toolbar_suspensions", [-1])
+                monkeypatch.setattr(app._pager_condition, "wait_for", lambda *_args, **_kwargs: False)
+            with monkeypatch.context() as patched:
+                if why == "does not start":
+                    patched.setattr(threading.Thread, "start", no_more_threads)
+                stack.enter_context(app._command_toolbar_context())
+            display = app._command_toolbar
+            assert (display is None) == (why in ("is disabled", "another thread", "does not start"))
+            if why == "does not come back":
+                with monkeypatch.context() as patched:
+                    patched.setattr(threading.Thread, "start", no_more_threads)
+                    with app.suspend_bottom_toolbar():
+                        pass
+            elif why == "comes back and fails":
+                with app.suspend_bottom_toolbar():
+                    pass
+                assert wait_for(lambda: not app.reserved_toolbar.bridge.needs_resynchronization)
+            if why in ("fails", "comes back and fails"):
+                display.app.loop.call_soon_threadsafe(lambda: 1 / 0)
+            assert display is None or wait_for(lambda: display.failed)
+            app.stdout.write(written)
+            stack.close()
+            monkeypatch.undo()
+            read_prompt(harness, terminal)
+        rows = [row.rstrip() for row in terminal.screen.display]
+        assert rows[: rows.index("TEST> next")] == written.splitlines()
+
+    def test_a_prompt_after_a_command_with_its_display_does_not_wait_for_the_terminal(self, terminal_harness) -> None:
+        harness, terminal = terminal_harness
+        with harness.app._reserved_toolbar_context():
+            bridge = harness.app.reserved_toolbar.bridge
+            for _ in range(2):
+                with harness.app._command_toolbar_context():
+                    harness.app.stdout.write("KEPT")
+                assert harness.app.reserved_toolbar.begin_prompt()
+                assert not bridge.needs_resynchronization
+            assert [row.rstrip() for row in terminal.screen.display[:3]] == ["KEPT", "KEPT", ""]
+
+    @pytest.mark.parametrize("asks", ["read_input", "select"])
+    def test_a_line_left_unfinished_without_a_display_is_above_a_question_of_the_command(self, terminal_harness, asks) -> None:
+        harness, terminal = terminal_harness
+        app = harness.app
+        app._command_toolbar_disabled = True
+        shown: list[str] = []
+
+        def answer() -> None:
+            wait_for(lambda: any("which" in row for row in terminal.screen.display))
+            shown.extend(row.rstrip() for row in terminal.screen.display[:2])
+            harness.pipe.send_text("\n" if asks == "read_input" else "\r")
+
+        with app._reserved_toolbar_context(), app._command_toolbar_context(), ThreadPoolExecutor() as executor:
+            app.stdout.write("KEPT")
+            answered = executor.submit(answer)
+            if asks == "read_input":
+                app.read_input("which? ")
+            else:
+                app.select(["one", "two"], "which? ")
+            answered.result()
+        assert shown[0] == "KEPT"
+        assert shown[1].strip().startswith("which?")
+
+    @pytest.mark.parametrize("above", [0, 30], ids=["on the first row", "on the last row"])
+    @pytest.mark.parametrize(
+        ("texts", "kept"),
+        [
+            (["KEPT"], ["KEPT"]),
+            (["KEPT\n"], ["KEPT"]),
+            (["one\ntwo"], ["one", "two"]),
+            (["W" * 80], ["W" * 80]),
+            (["one", "two"], ["one", "two"]),
+            ([""], []),
+        ],
+        ids=["unfinished", "finished", "two lines", "as wide as the terminal", "twice", "nothing"],
+    )
+    def test_a_line_which_a_thread_leaves_unfinished_at_the_prompt_is_kept(self, terminal_harness, above, texts, kept) -> None:
+        """The prompt is erased for the output and drawn again below it."""
+        harness, terminal = terminal_harness
+        printed = [f"line {number}" for number in range(above)]
+        terminal.write("".join(f"{line}\n" for line in printed))
+
+        async def print_above(_ui) -> None:
+            for text in texts:
+                await run_in_terminal(lambda text=text: terminal.write(text))
+
+        shown = shown_after(harness, terminal, print_above)
+        expected = [*printed, *kept, "TEST>"]
+        assert shown == [*expected[-23:], "STATUS"]
 
     def test_a_handoff_forgets_unfinished_output_so_the_prompt_is_not_pushed_down(self, terminal_harness) -> None:
         """A partial write followed by a guest that finishes the line: the guest moved the
