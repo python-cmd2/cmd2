@@ -14,6 +14,8 @@
     - With the bottom toolbar enabled, the last line of output from a shell command, a pipeline, or
       another program which was given the terminal is no longer erased if it does not end with a
       newline, as in `!printf foo`. What follows, such as the next prompt, starts on a new line.
+    - A shortcut now works after leading whitespace, as in an indented line of a script. Previously,
+      ` !ls` ran nothing and reported that `!ls` is not a recognized command.
 
 ## 4.5.0 (2026-12-22)
 

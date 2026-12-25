@@ -714,6 +714,9 @@ def test_empty_statement_raises_exception() -> None:
         ("42 arg1 arg2", "theanswer", "arg1 arg2"),
         ("!ls", "shell", "ls"),
         ("!ls -al /tmp", "shell", "ls -al /tmp"),
+        ("  !ls -al /tmp", "shell", "ls -al /tmp"),
+        ("\t! ls", "shell", "ls"),
+        ("\n?ls", "help", "ls"),
         ("l", "shell", "ls -al"),
     ],
 )
@@ -817,8 +820,8 @@ def test_parse_command_only_expands_alias(parser) -> None:
     assert partial_statement.command_and_args == 'run_pyscript foobar.py "somebody.py'
 
 
-def test_parse_command_only_expands_shortcuts(parser) -> None:
-    line = "!cat foobar.txt"
+@pytest.mark.parametrize("line", ["!cat foobar.txt", "  !cat foobar.txt"])
+def test_parse_command_only_expands_shortcuts(parser, line) -> None:
     partial_statement = parser.parse_command_only(line)
     assert partial_statement.command == "shell"
     assert partial_statement.args == "cat foobar.txt"

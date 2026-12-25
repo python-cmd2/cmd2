@@ -662,17 +662,18 @@ class StatementParser:
                     remaining_aliases.remove(command)
                     keep_expanding = bool(remaining_aliases)
 
-        # expand shortcuts
+        # expand shortcuts, which can follow whitespace like any other command
+        stripped_line = line.lstrip()
         for shortcut, expansion in self.shortcuts:
-            if line.startswith(shortcut):
+            if stripped_line.startswith(shortcut):
                 # If the next character after the shortcut isn't a space, then insert one
                 shortcut_len = len(shortcut)
                 effective_expansion = expansion
-                if len(line) == shortcut_len or line[shortcut_len] != " ":
+                if len(stripped_line) == shortcut_len or stripped_line[shortcut_len] != " ":
                     effective_expansion += " "
 
                 # Expand the shortcut
-                line = line.replace(shortcut, effective_expansion, 1)
+                line = stripped_line.replace(shortcut, effective_expansion, 1)
                 break
         return line
 
