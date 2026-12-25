@@ -16,9 +16,8 @@ from prompt_toolkit.shortcuts import PromptSession
 import cmd2
 from cmd2.plugin import CommandFinalizationData
 from cmd2.toolbar.reserved_toolbar import native_toolbar_container
-from cmd2.toolbar.terminal_transaction import current_transaction
 
-from .support import ApplicationHarness
+from .support import ApplicationHarness, current_transaction
 
 
 class TestSelection:

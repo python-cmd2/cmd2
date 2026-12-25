@@ -35,9 +35,9 @@ from cmd2.toolbar.prompt_toolkit_bridge import (
     ReservedModeFailureError,
 )
 from cmd2.toolbar.terminal_display import TerminalDisplay
-from cmd2.toolbar.terminal_transaction import HigherLevelLock, TerminalLock, current_transaction
+from cmd2.toolbar.terminal_transaction import TerminalLock
 
-from .support import TtyStringIO
+from .support import TtyStringIO, current_transaction
 
 
 class NativeCursorOutput(Vt100_Output):
@@ -2403,9 +2403,8 @@ class TestDelegatingWrappers:
     def test_delegated_erase_and_clear_take_no_transaction_after_unbinding(self) -> None:
         """A retired bridge is not the terminal's owner and must not act as one.
 
-        Taking its lock is not harmless: the caller may hold a higher-level lock, and the
-        ordering rule forbids that nesting -- so acting as owner turns someone else's clear
-        into an exception.
+        Taking its lock is not harmless: whoever clears the screen may hold another lock, which
+        a thread that has the terminal could be waiting for.
         """
         harness = self.bound()
         harness.renderer.request_absolute_cursor_position = lambda: None  # type: ignore[method-assign]
@@ -2423,7 +2422,7 @@ class TestDelegatingWrappers:
         harness.bridge.require_resynchronization("before the delegated calls")
 
         harness.stream_recorder.transactions.clear()
-        with set_app(harness.app), HigherLevelLock("routing"):
+        with set_app(harness.app):
             harness.renderer.erase()
             harness.renderer.clear()
 

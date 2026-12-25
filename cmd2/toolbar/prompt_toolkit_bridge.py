@@ -29,7 +29,7 @@ import re
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.keys import Keys
@@ -665,9 +665,9 @@ class PromptToolkitBridge:
         self._after_render_event = app.after_render
         self._after_render_original = app.after_render.fire
         self._after_render_installed = self._fire_after_render_through_bridge
-        # By name, as with the renderer's methods: this replacement belongs to this event
-        # object, not to the class every application's events are built from.
-        setattr(app.after_render, "fire", self._after_render_installed)  # noqa: B010
+        # As with the renderer's methods, this replacement belongs to this event object, not to
+        # the class every application's events are built from.
+        cast("Any", app.after_render).fire = self._after_render_installed
         for name, replacement in replacements.items():
             # Set by name so the replacement lands on this instance. Assigning the class
             # attribute would change every renderer in the process, including ones cmd2 does
@@ -683,7 +683,7 @@ class PromptToolkitBridge:
         """
         event, self._after_render_event = self._after_render_event, None
         if event is not None and getattr(event, "fire", None) == self._after_render_installed:
-            setattr(event, "fire", self._after_render_original)  # noqa: B010
+            cast("Any", event).fire = self._after_render_original
         self._after_render_installed = None
 
         self._bound = False
@@ -1373,10 +1373,10 @@ class PromptToolkitBridge:
 
         Windows never answers a cursor-position report -- its output says so by design -- but
         the console API says where the cursor is, at once. That is the same fact a report
-        would carry, so it is held to the same rule: a row inside the reserved band is the
-        failure named in the design, not an origin to render from. Recovery cannot ask again
-        and get a different answer, as it can wait for another reply, so here it is refused
-        outright and the owner falls back to compatibility rendering.
+        would carry, so it is held to the same rule: a row inside the reserved band is a
+        failure, not an origin to render from. Recovery cannot ask again and get a different
+        answer, as it can wait for another reply, so here it is refused outright and the owner
+        falls back to compatibility rendering.
 
         A prompt of several lines starts above the row its cursor is on, by as many rows as the
         renderer put the cursor below it.
@@ -1485,7 +1485,7 @@ class PromptToolkitBridge:
         out -- a resize, an owner change, or managed output that moved the cursor the terminal
         was about to sample.
 
-        A row inside the reserved band is the failure named in the design: upstream would
+        A row inside the reserved band is refused here because upstream does not: it would
         compute ``U - r + 1``, which is zero at the first reserved row and negative below it,
         and would leave the prompt's height silently invalid rather than raising.
 

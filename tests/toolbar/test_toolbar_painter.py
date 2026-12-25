@@ -20,8 +20,10 @@ from prompt_toolkit.styles import BaseStyle, DummyStyle, DynamicStyle, Style
 
 from cmd2.toolbar import toolbar_painter
 from cmd2.toolbar.terminal_display import TerminalDisplay
-from cmd2.toolbar.terminal_transaction import TerminalLock, current_transaction, held_higher_level_locks
+from cmd2.toolbar.terminal_transaction import TerminalLock
 from cmd2.toolbar.toolbar_painter import Cell, ToolbarFrame, ToolbarPainter
+
+from .support import current_transaction
 
 
 def text_of(frame: ToolbarFrame, row: int = 0) -> str:
@@ -696,12 +698,10 @@ class BlockingStream(io.StringIO):
         self.armed = False
         self.blocked = threading.Event()
         self.entered = threading.Event()
-        self.locks_held_while_blocked: tuple[str, ...] | None = None
 
     def write(self, text: str) -> int:
         if self.armed and not self.entered.is_set():
             self.entered.set()
-            self.locks_held_while_blocked = held_higher_level_locks()
             self.blocked.wait(timeout=5)
         return super().write(text)
 
@@ -762,9 +762,6 @@ class TestBackpressure:
         assert order == ["write start", "write end", "paint end"]
         written = stream.getvalue()
         assert written.index("output from a command") < written.index("\x1b7")
-        # The writer blocked inside leaf I/O, holding no higher-level lock -- which is what
-        # keeps the rest of cmd2 able to make progress while the terminal is backed up.
-        assert stream.locks_held_while_blocked == ()
 
 
 class PartialWriteStream(io.StringIO):

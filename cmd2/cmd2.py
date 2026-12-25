@@ -606,7 +606,8 @@ class Cmd:
                              loaded.  This also allows the a set of CommandSets to be provided
                              when `auto_load_commands` is set to False
         :param bottom_toolbar_mode: how the bottom toolbar is rendered, as a
-                                    [cmd2.ToolbarMode][] or its name.
+                                    [cmd2.ToolbarMode][] or its lowercase name,
+                                    such as ``"auto"``.
                                     ``ToolbarMode.OFF``, the default, disables it. Other modes
                                     enable it at the main prompt and during commands; override
                                     ``get_bottom_toolbar()`` to define its content.
@@ -799,6 +800,8 @@ class Cmd:
         self._toolbar_suspensions: list[int] = []
         # Set once a toolbar fails to start, so the failure is reported only once
         self._command_toolbar_disabled = False
+        # Whether the user was told that it is disabled because a display did not stop
+        self._stuck_display_reported = False
 
         # Commands to exclude from the history command
         self.exclude_from_history = ["_eof", "history"]
@@ -3071,11 +3074,17 @@ class Cmd:
                 # The display has already disabled itself and kept hold of the terminal,
                 # which the next prompt waits for. Like a display that cannot start, it
                 # must not escape cmdloop() over a toolbar callback that will not return.
-                self.perror(f"Disabling the bottom toolbar during commands: {exc}")
+                self._report_stuck_display(exc)
             finally:
                 # Always forget a toolbar that has been torn down. Keeping a failed
                 # one would disable the toolbar for the rest of the session.
                 self._command_toolbar = None
+
+    def _report_stuck_display(self, error: command_toolbar._DisplayStillRunningError) -> None:
+        """Say once that commands go on without a toolbar, however many times its display was asked to stop."""
+        if not self._stuck_display_reported:
+            self._stuck_display_reported = True
+            self.perror(f"Disabling the bottom toolbar during commands: {error}")
 
     @contextlib.contextmanager
     def _command_toolbar_context(self) -> Generator[None]:
@@ -4161,7 +4170,7 @@ class Cmd:
                 # The display keeps the terminal, whose settings are left as they are. The hooks may have a file or a
                 # connection to close, and need no terminal for it.
                 if not known:
-                    self.perror(f"Disabling the bottom toolbar during commands: {exc}")
+                    self._report_stuck_display(exc)
             return self._call_cmdfinalization_hooks(stop, statement)
 
         # The terminal is not this thread's to take. A toolbar which another thread's command shows stays, and so does a
