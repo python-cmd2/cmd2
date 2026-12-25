@@ -173,7 +173,9 @@ retains prompt-toolkit's layout.
 ### Refreshing the Toolbar
 
 In reserved rendering, if command output ends without a newline, cmd2 adds one before displaying the
-next main prompt. This preserves the unfinished output above the prompt.
+next main prompt. This preserves the unfinished output above the prompt. It does the same for output
+which a background thread prints above the prompt, so text printed a piece at a time, such as a row
+of progress dots, has each piece on a line of its own.
 
 The toolbar is rendered by `prompt-toolkit` and is naturally redrawn whenever the prompt is
 refreshed. If you want the toolbar to update automatically during input and command execution (for

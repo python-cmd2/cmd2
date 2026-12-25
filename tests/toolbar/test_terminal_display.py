@@ -564,6 +564,13 @@ class TestCursorRow:
         output, _ = make_output()
         assert PhysicalTerminal(output).cursor_row() is None
 
+    def test_a_vt_backend_cannot_report_the_column_either(self) -> None:
+        output, _ = make_output()
+        assert PhysicalTerminal(output).cursor_column() is None
+
+    def test_a_windows_console_reports_the_column(self) -> None:
+        assert PhysicalTerminal(WindowsLikeScreen()).cursor_column() == 7  # type: ignore[arg-type]
+
     def test_the_row_is_one_based_from_the_top_of_the_viewport(self) -> None:
         """Windows says how many rows are below the cursor, the last row included."""
         output = NativeRowsOutput(rows=21, rows_below=5)
@@ -590,6 +597,7 @@ class WindowsLikeScreen:
         def __init__(self, top: int) -> None:
             self.srWindow = WindowsLikeScreen._Window(top)
             self.dwSize = WindowsLikeScreen._Size()
+            self.dwCursorPosition = SimpleNamespace(X=6, Y=top)
 
     def __init__(self) -> None:
         self.top = 0

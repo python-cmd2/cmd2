@@ -344,7 +344,7 @@ class ReservedToolbar:
         try:
             with self._lock.transaction("renew the reserved rows"):
                 bridge.reconfigure_if_resized()
-                bridge.finish_command_output()
+                bridge.begin_prompt()
                 painter.repaint()
         except Exception as error:  # noqa: BLE001 - the prompt is not to fail for it
             self._paint_failed(error)
@@ -411,6 +411,8 @@ class ReservedToolbar:
             bridge.bind(app)
             bridge.set_frame_committed_handler(self.refresh)
             bridge.set_emission_stopped_handler(self._give_up)
+            if previous_bridge is not None and previous_bridge.line_is_unknown:
+                bridge.find_line_in_progress()
             stack.enter_context(self._job_control(app))
             yield
 

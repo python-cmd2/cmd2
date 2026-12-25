@@ -7,6 +7,7 @@ so the Windows-only facts are exercised by CI, which is the only place they can 
 Each test names the design requirement it protects.
 """
 
+import asyncio
 import inspect
 import sys
 from typing import Any
@@ -16,6 +17,8 @@ import pytest
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.input import DummyInput
+from prompt_toolkit.key_binding.key_processor import KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import DummyOutput, Output
@@ -93,6 +96,25 @@ class TestCursorPositionArithmetic:
         renderer.report_absolute_cursor_row(usable)  # last usable row
         assert renderer._min_available_height == 1
         assert renderer.height_is_known
+
+    def test_the_reply_is_in_the_key_buffer_while_its_row_is_reported(self) -> None:
+        """Upstream passes on only the row. The bridge reads the column from the reply itself."""
+        app = make_app()
+        seen = []
+
+        def report(row: int) -> None:
+            seen.append((row, app.key_processor.key_buffer[-1]))
+
+        async def reply() -> None:
+            app.key_processor.feed(KeyPress(Keys.CPRResponse, "\x1b[5;7R"))
+            app.key_processor.process_keys()
+
+        app.renderer.report_absolute_cursor_row = report  # type: ignore[method-assign]
+        with set_app(app):
+            asyncio.run(reply())
+        ((row, key),) = seen
+        assert row == 5
+        assert (key.key, key.data) == (Keys.CPRResponse, "\x1b[5;7R")
 
 
 class TestEraseInterceptionPoints:
