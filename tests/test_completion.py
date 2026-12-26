@@ -1241,6 +1241,16 @@ def test_numeric_sorting() -> None:
     assert list(completions.to_strings()) == [str(v) for v in sorted(number_strs, key=float)]
 
 
+def test_numeric_sorting_preserves_precision() -> None:
+    """Sort distinct display values even when they round to the same float."""
+    n = 2**53
+    completions = Completions.from_values([n + 1, n])
+    assert completions.to_strings() == (str(n), str(n + 1))
+
+    completions = Completions.from_values(["1.0000000000000001", "1.0", "1"])
+    assert completions.to_strings() == ("1.0", "1", "1.0000000000000001")
+
+
 def test_is_sorted() -> None:
     """Test that already sorted results are not re-sorted."""
     values = [5, 6, 4, 3]

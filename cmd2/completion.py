@@ -11,6 +11,7 @@ from dataclasses import (
     dataclass,
     field,
 )
+from decimal import Decimal
 from typing import (
     Any,
     Self,
@@ -212,8 +213,8 @@ class CompletionResultsBase:
 
         if not self.is_sorted:
             if self.numeric_display:
-                # Sort numerically
-                unique_items.sort(key=lambda item: float(item.display_plain))
+                # A float can round distinct display values to the same sort key.
+                unique_items.sort(key=lambda item: Decimal(item.display_plain))
             else:
                 # Standard string sort
                 unique_items.sort(key=lambda item: utils.DEFAULT_STR_SORT_KEY(item.display_plain))
