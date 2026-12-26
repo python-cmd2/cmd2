@@ -331,8 +331,11 @@ In reserved rendering, a resize at that moment can damage a few lines of output,
 rendering does not do:
 
 - Lines which a command prints during the resize can be mixed with the text of the old toolbar. This
-  has been seen in VTE, the engine of GNOME Terminal, and now and then in iTerm2. It takes very fast
-  output, some 200 lines a second, or, rarely, the dragging of the window's edge.
+  has been seen in VTE, the engine of GNOME Terminal, with very fast output, some 200 lines a
+  second.
+- A display of several progress bars can leave copies of its bars behind when the window is made
+  much shorter. iTerm2 moves the top lines of the window into its history then, even if there are
+  empty rows above the toolbar, and a program cannot move back up to what is in the history.
 - The last lines above the prompt can be erased when the window's edge is dragged very quickly. This
   is rare, and has only been seen in iTerm2.
 

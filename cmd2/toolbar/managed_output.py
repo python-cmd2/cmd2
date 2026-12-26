@@ -160,7 +160,7 @@ class SerializedTerminalWriter:
             try:
                 before_write = getattr(self.bridge, "before_managed_write", None)
                 if before_write is not None:
-                    before_write()
+                    before_write(data)
                 if self._output is None:
                     written = self._stream.write(data)
                 else:

@@ -2549,20 +2549,22 @@ class TestCtrlC:
             assert terminal.screen.cursor.y == row
 
 
+class OnePlace(list):
+    """Savepoints for a screen which keeps only the cursor saved last."""
+
+    def append(self, saved: Any) -> None:
+        self[:] = [saved]
+
+    def pop(self, _index: int = -1) -> Any:
+        return copy.deepcopy(self[-1])
+
+
 class TestSavedCursor:
     """A terminal has one place for a saved cursor, which a command and the toolbar would both use."""
 
     @pytest.fixture
     def saving_harness(self, terminal_harness):
         """An application whose terminal keeps the cursor saved last, as a real one does, and pyte does not."""
-
-        class OnePlace(list):
-            def append(self, saved: Any) -> None:
-                self[:] = [saved]
-
-            def pop(self, _index: int = -1) -> Any:
-                return copy.deepcopy(self[-1])
-
         harness, terminal = terminal_harness
         terminal.screen.savepoints = OnePlace()
         contents = iter(range(1000))

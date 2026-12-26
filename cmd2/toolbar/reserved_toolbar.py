@@ -236,6 +236,7 @@ class ReservedToolbar:
                 default_style="class:bottom-toolbar",
                 text_style="class:bottom-toolbar class:bottom-toolbar.text",
             )
+            self._bridge.set_band_lost_handler(self._painter.repaint)
             # Strict on the way in: a band that cannot be painted at all is a reservation
             # that cannot be established, and the rollback below hands the terminal back
             # rather than leaving the caller with rows nothing can draw in. Once established,
@@ -538,8 +539,8 @@ class ReservedToolbar:
     def _paint_once(self) -> bool:
         """Evaluate the content and paint it, letting any failure out.
 
-        Not while a command has the cursor saved, which painting would lose for it: see
-        :attr:`PromptToolkitBridge.command_saved_the_cursor`.
+        Not while that would damage what a command writes: see
+        :attr:`PromptToolkitBridge.toolbar_has_to_wait`.
 
         :return: whether anything was written
         """
@@ -550,7 +551,7 @@ class ReservedToolbar:
         if prepared is None:
             return False
         with self._lock.transaction("paint", generation=prepared.generation):
-            return not bridge.command_saved_the_cursor and painter.paint(prepared)
+            return not bridge.toolbar_has_to_wait and painter.paint(prepared)
 
     def _paint_failed(self, error: BaseException) -> None:
         """Decide after a failed paint whether the reservation can continue.
