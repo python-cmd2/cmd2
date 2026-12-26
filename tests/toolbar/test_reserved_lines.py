@@ -495,6 +495,50 @@ class TestNoLines:
 
 
 @pytest.mark.parametrize("lines", COUNTS)
+class TestToolbarTakenAway:
+    """An application can take its session's toolbar away, and give it back, while its command loop runs."""
+
+    @staticmethod
+    def highlighted(rows: Rows) -> set[bool]:
+        """Whether the cells of the toolbar's rows are drawn as a bar."""
+        screen = rows.terminal.screen
+        return {screen.buffer[row][x].reverse for row in range(24 - rows.lines, 24) for x in range(screen.columns)}
+
+    def test_at_the_prompt(self, make_rows, lines) -> None:
+        """No bar is left where it was. The rows stay reserved, and show it again once it is back."""
+        rows = make_rows(lines)
+        session = rows.app.main_session
+        with rows.app._reserved_toolbar_context():
+            rows.read_prompt()
+            assert (rows.band, self.highlighted(rows)) == (rows.names, {True})
+            toolbar, session.bottom_toolbar = session.bottom_toolbar, None
+            rows.read_prompt()
+            assert (rows.band, self.highlighted(rows)) == ([""] * lines, {False})
+            assert rows.terminal.screen.margins == pyte.screens.Margins(0, 24 - lines - 1)
+            session.bottom_toolbar = toolbar
+            rows.read_prompt()
+            assert (rows.band, self.highlighted(rows)) == (rows.names, {True})
+
+    def test_during_a_command(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            rows.read_prompt()
+            with rows.app._command_toolbar_context():
+                rows.app.main_session.bottom_toolbar = None
+                rows.app._command_toolbar.app.invalidate()
+                assert wait_for(lambda: self.highlighted(rows) == {False})
+                assert rows.band == [""] * lines
+
+    def test_a_callback_without_content_still_has_a_bar(self, make_rows, lines) -> None:
+        """As it does where prompt-toolkit draws the toolbar."""
+        rows = make_rows(lines)
+        rows.content = None
+        with rows.app._reserved_toolbar_context():
+            rows.read_prompt()
+            assert (rows.band, self.highlighted(rows)) == ([""] * lines, {True})
+
+
+@pytest.mark.parametrize("lines", COUNTS)
 class TestLostRegion:
     """The rows are taken again if the terminal gave them up without cmd2 hearing of it.
 

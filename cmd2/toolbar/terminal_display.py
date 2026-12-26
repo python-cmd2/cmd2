@@ -51,7 +51,7 @@ if TYPE_CHECKING:  # pragma: no cover
 #: Backends whose reserved-row support is qualified, by fully qualified class name. Membership
 #: is deliberately explicit: an unrecognized backend gets compatibility behavior rather than
 #: raw DECSTBM, because a wrong guess corrupts the user's screen rather than merely rendering
-#: poorly. See design §11.
+#: poorly.
 _QUALIFIED_BACKENDS = frozenset(
     {
         "prompt_toolkit.output.vt100.Vt100_Output",

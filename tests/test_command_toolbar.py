@@ -5975,6 +5975,39 @@ def test_finalization_hooks_run_though_the_display_does_not_stop(toolbar_app, mo
         blocked.set()
 
 
+@pytest.mark.parametrize("suspends", [False, True], ids=["once the command is over", "during the command"])
+def test_a_display_which_does_not_stop_is_waited_for_and_reported_once(toolbar_app, monkeypatch, capsys, suspends) -> None:
+    """Whatever wants the terminal first waits as long as it may, and nothing after it waits as long again."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    waits = []
+
+    def do_work(_) -> None:
+        _block_the_display(app, blocked)
+        thread = app._command_toolbar._thread
+        join = thread.join
+
+        def record(timeout=None) -> None:
+            waits.append(timeout)
+            join(timeout)
+
+        monkeypatch.setattr(thread, "join", record)
+        if suspends:
+            # The command goes on without what it wanted the terminal for, and tells nobody
+            with contextlib.suppress(RuntimeError), app.suspend_bottom_toolbar():
+                pass
+
+    monkeypatch.setattr(app, "do_work", do_work, raising=False)
+    try:
+        with app._command_toolbar_context():
+            app.onecmd_plus_hooks("work")
+        assert sum(waits) == command_toolbar._SHUTDOWN_TIMEOUT
+        assert capsys.readouterr().err.count("Disabling the bottom toolbar during commands") == 1
+    finally:
+        blocked.set()
+
+
 def test_a_finalization_hook_which_finds_the_display_does_not_stop_runs_once(toolbar_app, monkeypatch, capsys) -> None:
     """An error of its own is reported as any other of a hook's is."""
     app, _, _ = toolbar_app

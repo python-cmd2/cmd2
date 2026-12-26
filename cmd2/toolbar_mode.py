@@ -45,7 +45,7 @@ class ToolbarMode(StrEnum):
 def _validate_toolbar_mode(mode: "ToolbarMode | str") -> ToolbarMode:
     """Check that a mode name is one cmd2 offers.
 
-    :param mode: the requested mode, as a member or as its name
+    :param mode: the requested mode, as a member or as its lowercase name
     :return: the corresponding member
     :raises ValueError: if the name is not a mode
     """

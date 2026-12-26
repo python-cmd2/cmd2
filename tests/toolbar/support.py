@@ -16,6 +16,12 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
 
 import cmd2
+from cmd2.toolbar import terminal_transaction
+
+
+def current_transaction() -> terminal_transaction.TransactionState | None:
+    """Tell which terminal transaction this thread is inside, if any."""
+    return terminal_transaction._state.transaction
 
 
 class ContendedLock:

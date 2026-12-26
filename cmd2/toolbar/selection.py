@@ -80,7 +80,7 @@ def select_toolbar_mode(
 ) -> tuple[ToolbarMode, str]:
     """Decide how the toolbar will be rendered for this session.
 
-    :param mode: the requested mode, as a member or as its name
+    :param mode: the requested mode, as a member or as its lowercase name
     :param output: the backend prompt-toolkit selected
     :param toolbar_enabled: whether a bottom toolbar is configured at all
     :param interactive: whether input and output are a terminal

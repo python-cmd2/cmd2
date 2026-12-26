@@ -10,10 +10,10 @@ class that answers by attribute lookup alone is not instantiable and, worse, sil
 acquires whatever a future prompt-toolkit adds without anyone deciding what the reservation
 means for it. Every abstract method is written out here.
 
-**The wrapped backend is never modified.** The earlier spike installed bounded erases by
-assigning over the backend's bound methods, which made restoration a matter of putting the
-right objects back in the right order and lost a caller's own override if one was already
-there. Wrapping instead means the backend a caller handed in is byte-for-byte the object
+**The wrapped backend is never modified.** Bounded erases could also be installed by
+assigning over the backend's bound methods. Restoring those would be a matter of putting the
+right objects back in the right order, and would lose a caller's own override if one was
+already there. Wrapping instead means the backend a caller handed in is byte-for-byte the object
 they get back, whatever happened in between.
 
 The bounded erases are only sound from column zero: ``ED`` preserves the cursor line's
@@ -327,7 +327,7 @@ class ReservedOutput(Output):
         The reply comes back in *physical* coordinates while the renderer compares it against
         the virtual height. That arithmetic is correct only because the region is anchored at
         row 1, which makes the usable height the last usable physical row index as well.
-        Validating the reply against the band belongs to the bridge, in Stage 2b.
+        Validating the reply against the band belongs to the bridge.
         """
         self._wrapped.ask_for_cpr()
 

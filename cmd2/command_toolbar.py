@@ -987,7 +987,7 @@ class CommandToolbar:
             _display_thread.active = True
             try:
                 self.app.run(pre_run=self._handle_loop_errors, handle_sigint=False, set_exception_handler=False)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - the command's thread is told of whatever it is
                 if isinstance(exc, EOFError) and self.app.input.closed:
                     # The terminal's input ended, which stops the display as an ordinary shutdown and resets the
                     # renderer. An EOFError from anywhere else, such as the toolbar's callback, is a failure.
@@ -1285,8 +1285,10 @@ class CommandToolbar:
                         loop.call_soon_threadsafe(self._exit)
                 if self._thread is not None:
                     # Bounded, so a render callback blocked inside the display cannot hold the
-                    # thread that is tearing it down.
-                    self._thread.join(timeout=_SHUTDOWN_TIMEOUT)
+                    # thread that is tearing it down. One which an earlier pause gave up on has had
+                    # its time, and is only looked at again.
+                    given_up = self.cmd._display_holding_terminal is self
+                    self._thread.join(timeout=0 if given_up else _SHUTDOWN_TIMEOUT)
                     if self.thread_is_alive:
                         self._abandon_stuck_display()
                 self._finish_pause()

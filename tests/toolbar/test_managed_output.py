@@ -19,9 +19,9 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 
 from cmd2.command_toolbar import SigintHold, ToolbarStream
 from cmd2.toolbar.managed_output import OutputHold, SerializedTerminalWriter
-from cmd2.toolbar.terminal_transaction import TerminalLock, current_transaction
+from cmd2.toolbar.terminal_transaction import TerminalLock
 
-from .support import ContendedLock
+from .support import ContendedLock, current_transaction
 
 
 class RecordingBridge:

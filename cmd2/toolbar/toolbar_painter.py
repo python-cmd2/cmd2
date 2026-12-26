@@ -393,7 +393,8 @@ class ToolbarPainter:
         its styles are looked up in rules of the application's. Whatever any of it raises is the
         application's error and not the terminal's, which nothing has been sent to.
 
-        :param content: the callback returning the toolbar's formatted text
+        :param content: the callback returning the toolbar's formatted text, or ``None`` if the
+            session has no toolbar now, which leaves the band blank
         :return: the prepared frame, or ``None`` if there is no reservation to paint, or
             evaluation failed, or a previous failure is still waiting to be reported
         """
@@ -404,11 +405,13 @@ class ToolbarPainter:
         if geometry is None:
             return None
         try:
+            text = content()
             frame = ToolbarFrame.build(
-                content(),
+                text,
                 width=geometry.columns,
                 height=geometry.reserved_rows,
-                default_style=self._default_style,
+                # A bar with nothing on it is what a toolbar without text looks like, not the lack of one
+                default_style=self._default_style if text is not None else "",
                 text_style=self._text_style,
             )
             styles = {cell.style for row in frame.rows for cell in row}

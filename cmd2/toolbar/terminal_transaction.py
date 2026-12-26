@@ -1,4 +1,4 @@
-"""The terminal transaction lock and the wait contract that keeps it deadlock-free.
+"""The terminal transaction lock and the rules that keep it deadlock-free.
 
 Every byte cmd2 sends to the terminal -- a renderer frame replayed by the bridge, a toolbar
 paint, a managed write, a margin change -- is emitted inside one *terminal transaction*.
@@ -6,18 +6,17 @@ Serializing individual output methods is not enough: a paint that lands between 
 cursor move and its text write puts the text somewhere other than where the renderer meant
 it, and both calls were individually locked.
 
-:class:`TerminalLock` is ``L_terminal``: the last lock in the output path. The rules it
-enforces are the ones that make "last" true.
+:class:`TerminalLock` is the last lock in the output path. Two rules make "last" true.
 
-**Nothing higher-level may be held while taking it.** Stream routing locks, ownership and
-lifecycle locks, queue locks -- all are released first. :class:`HigherLevelLock` records that
-a thread holds one, so taking the terminal lock underneath it is refused *before* a real
-blocking acquire rather than discovered as a deadlock.
+**No other lock is taken while holding it.** A thread which has the terminal would wait for
+one whose owner may be waiting for the terminal. Nothing checks this rule. The streams keep to
+it by giving up the lock they choose a destination under before they write, as
+:meth:`cmd2.command_toolbar.ToolbarStream.write` says.
 
 **Nothing that can wait may run while holding it.** No application callback, no proxy drain,
-no future or event or queue wait, no join, no sleep. :func:`guarded_call` refuses those
-synchronously, before the primitive is entered; a violation that fires after the wait has
-begun protects nothing.
+no future or event or queue wait, no join, no sleep. The toolbar's operations which lead to
+an application's code call :func:`assert_no_terminal_transaction` before they begin; a
+violation that is found after the wait has begun protects nothing.
 
 The unavoidable exception is leaf I/O. ``write()``, ``flush()`` and native console calls can
 block on the operating system, and they belong inside the boundary precisely because they are
@@ -29,24 +28,18 @@ cheaper than the class of bug it catches is to diagnose from a hung terminal.
 """
 
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import TracebackType
-from typing import Any, Protocol, Self, TypeVar
-
-_T = TypeVar("_T")
+from typing import Any, Protocol
 
 
 class TerminalTransactionViolationError(RuntimeError):
-    """Raised when the lock or wait contract would be broken.
+    """Raised when something which can wait would run inside a terminal transaction.
 
     This is deliberately an error rather than a warning. The operations it guards deadlock or
     corrupt the display when they are allowed through, and both failures are far harder to
     attribute after the fact than an exception at the call site.
-
-    The design calls this ``TerminalTransactionViolation``; the ``Error`` suffix is the
-    repository's naming rule for exceptions.
     """
 
 
@@ -80,30 +73,13 @@ class TransactionState:
 
 
 class _GuardState(threading.local):
-    """Per-thread record of the transaction and the higher-level locks this thread holds."""
+    """Per-thread record of the transaction this thread is inside."""
 
     def __init__(self) -> None:
         self.transaction: TransactionState | None = None
-        self.held_locks: list[str] = []
 
 
 _state = _GuardState()
-
-
-def current_transaction() -> TransactionState | None:
-    """Report the terminal transaction this thread is inside, if any.
-
-    :return: the active transaction state, or ``None``
-    """
-    return _state.transaction
-
-
-def held_higher_level_locks() -> tuple[str, ...]:
-    """Report the higher-level locks this thread holds, outermost first.
-
-    :return: the names of the held locks
-    """
-    return tuple(_state.held_locks)
 
 
 def assert_no_terminal_transaction(operation: str) -> None:
@@ -123,67 +99,8 @@ def assert_no_terminal_transaction(operation: str) -> None:
         )
 
 
-def guarded_call(operation: str, func: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-    """Run a call that may block, refusing it inside a terminal transaction.
-
-    :param operation: what the call is, named for the error message
-    :param func: the callable to run
-    :param args: positional arguments for ``func``
-    :param kwargs: keyword arguments for ``func``
-    :return: whatever ``func`` returns
-    :raises TerminalTransactionViolationError: if this thread is inside a transaction
-    """
-    assert_no_terminal_transaction(operation)
-    return func(*args, **kwargs)
-
-
-class HigherLevelLock:
-    """A lock that ranks above ``L_terminal`` and must be released before it is taken.
-
-    Stream routing, ownership and lifecycle, application state and work queues all live here.
-    Holding one while acquiring the terminal lock is the deadlock: the thread holding the
-    terminal lock cannot finish emitting until a worker gets the routing lock back, and the
-    worker cannot until the emitter gives it up.
-    """
-
-    def __init__(self, name: str, lock: _Lock | None = None) -> None:
-        """Wrap a lock under a name that appears in violation messages.
-
-        :param name: what this lock protects, for diagnostics
-        :param lock: the lock to wrap; a fresh :class:`threading.RLock` by default
-        """
-        self._name = name
-        self._lock: _Lock = lock if lock is not None else threading.RLock()
-
-    @property
-    def name(self) -> str:
-        """What this lock protects."""
-        return self._name
-
-    def __enter__(self) -> Self:
-        """Take the lock, refusing to do so from inside a terminal transaction.
-
-        :return: this lock
-        :raises TerminalTransactionViolationError: if this thread is inside a transaction
-        """
-        assert_no_terminal_transaction(f"acquiring the {self._name} lock")
-        self._lock.acquire()
-        _state.held_locks.append(self._name)
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """Give the lock back, including when the body raised."""
-        _state.held_locks.pop()
-        self._lock.release()
-
-
 class TerminalLock:
-    """``L_terminal``: the final lock in the output path.
+    """The final lock in the output path.
 
     Re-entrant on one thread so that an emission helper may call another, but a nested
     transaction joins the outer one rather than starting its own -- the outer transaction's
@@ -210,7 +127,6 @@ class TerminalLock:
         :param kind: what the transaction is for, for diagnostics
         :param generation: the geometry generation it was validated against, if any
         :return: a context manager yielding the transaction state
-        :raises TerminalTransactionViolationError: if this thread holds a higher-level lock
         """
         active = _state.transaction
         if active is not None:
@@ -226,13 +142,6 @@ class TerminalLock:
             finally:
                 _state.transaction = active
             return
-
-        if _state.held_locks:
-            held = ", ".join(_state.held_locks)
-            raise TerminalTransactionViolationError(
-                f"cannot start the {kind} terminal transaction while holding {held}; "
-                f"higher-level locks are released before the terminal lock is taken"
-            )
 
         self._lock.acquire()
         state = TransactionState(kind=kind, depth=1, thread_id=threading.get_ident(), generation=generation)
