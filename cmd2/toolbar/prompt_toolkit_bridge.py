@@ -29,6 +29,7 @@ import re
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 from prompt_toolkit.data_structures import Point
@@ -54,6 +55,10 @@ if TYPE_CHECKING:  # pragma: no cover
 #: being dragged, so there is nothing to be gained by many.
 _LAST_FRAME_ATTEMPTS = 5
 
+#: For how many seconds after a resize the terminal is taken to be resized still. iTerm2 changes its
+#: screen at each step of a window which is being dragged, but tells of it only every 0.2 seconds.
+_RESIZE_GOES_ON = 0.5
+
 #: Control that moves nothing the user can see: carriage returns, CSI sequences such as an SGR
 #: reset, and OSC sequences such as a window title. Removed before deciding whether output ended
 #: on a fresh line, so a reset emitted after the newline does not count as text on a new line,
@@ -65,8 +70,8 @@ _INVISIBLE_CONTROL = re.compile(r"\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(
 #: What saves the cursor: DECSC, and the form of it which SCO's console had
 _CURSOR_SAVE = re.compile(r"\x1b7|\x1b\[s")
 
-#: The start of one of those which a write can end with, for the next write to finish
-_CURSOR_SAVE_START = re.compile(r"\x1b\[?\Z")
+#: The start of a sequence which a write can end with, for the next write to finish
+_SEQUENCE_START = re.compile(r"\x1b(?:\[[0-?]*[ -/]*)?\Z")
 
 
 class ReservedModeFailureError(RuntimeError):
@@ -184,6 +189,7 @@ class PromptToolkitBridge:
         self._installed: dict[str, Any] = {}
         self._emission_stopped_handler: Callable[[BaseException], None] | None = None
         self._frame_committed_handler: Callable[[], object] | None = None
+        self._band_lost_handler: Callable[[], object] | None = None
         self._render_attempted_handler: Callable[[], object] | None = None
         # Whether the last thing this bridge tried to emit actually reached the terminal, or
         # was a suppressed frame, which has nothing to emit. It is what lets after-render fire.
@@ -208,8 +214,10 @@ class PromptToolkitBridge:
         self._prompt_is_drawn = False
         self._key_processor: KeyProcessor | None = None
         self._command_saved_the_cursor = False
-        # The start of a sequence which saves the cursor, if the last write ended with one
-        self._cursor_save_start = ""
+        # Until when the terminal may have been resized again without anything here knowing of it
+        self._may_be_resized_until = 0.0
+        # The start of a sequence, if the last write ended with one
+        self._sequence_start = ""
 
     # -- what is known ---------------------------------------------------------------------
 
@@ -319,11 +327,11 @@ class PromptToolkitBridge:
                 self._command_output_ended_a_line = visible.endswith("\n")
                 self._cursor_column_awaited = False
             # A sequence can be split between two writes, as by a program which writes a byte at a time
-            joined = self._cursor_save_start + data
+            joined = self._sequence_start + data
             if _CURSOR_SAVE.search(joined):
                 self._command_saved_the_cursor = True
-            start = _CURSOR_SAVE_START.search(joined)
-            self._cursor_save_start = start.group() if start else ""
+            start = _SEQUENCE_START.search(joined)
+            self._sequence_start = start.group() if start else ""
         self._prompt_anchor = prompt_anchor
         # Only the frame in flight goes; it was prepared against the cursor and content this
         # write moved, so committing it would emit a stale frame. The renderer's baseline is
@@ -336,6 +344,12 @@ class PromptToolkitBridge:
             # The renderer's cursor is likewise where the dropped frame would have left it.
             # The next frame moves from there, so it goes back to where it was before.
             self._renderer._cursor_pos = dropped.cursor_before
+        if self._display.band_may_be_lost and not self._command_saved_the_cursor and not self._sequence_start:
+            # What cannot be done now is done with the next frame
+            with suppress(Exception):
+                self._display.renew_region()
+                if self._band_lost_handler is not None:
+                    self._band_lost_handler()
         self._request_redraw()
 
     @property
@@ -366,7 +380,7 @@ class PromptToolkitBridge:
         self._unfinished_command_output = False
         self._command_output_ended_a_line = False
         self._command_saved_the_cursor = False
-        self._cursor_save_start = ""
+        self._sequence_start = ""
 
     def await_cursor_column(self) -> None:
         """Have the cursor's column say whether a line is in progress, as a command display starts.
@@ -396,7 +410,7 @@ class PromptToolkitBridge:
                 self._cursor_column_awaited = False
                 self._unfinished_command_output = column > 1
 
-    def before_managed_write(self) -> None:
+    def before_managed_write(self, data: str = "") -> None:
         """Have the rows of the toolbar out of the way of output which is about to be written.
 
         Called inside the writer's transaction, before emitting any command text.
@@ -408,11 +422,21 @@ class PromptToolkitBridge:
         toolbar's, and the next be written over it. Something else notices a resize too, but
         later, and on Windows as much as half a second later. Output which the terminal has
         taken but not yet shown when it is resized is beyond any help from here.
+
+        A terminal can also be late to tell its new size. So for a moment after a resize the
+        toolbar is cleared away before each write, and drawn again after it. Not if the command
+        is still to go back to where it saved the cursor, since that would take the place of it,
+        and not in the middle of a sequence which the command writes in pieces.
+
+        :param data: what is about to be written
         """
         self._display.clear_deferred_band()
         # What cannot be done now is done by the next frame. It is not the command's to fail for.
         with suppress(Exception):
             self.reconfigure_if_resized()
+            saves_cursor = self._command_saved_the_cursor or _CURSOR_SAVE.search(data)
+            if monotonic() < self._may_be_resized_until and not saves_cursor and not self._sequence_start:
+                self._display.clear_band_for_output()
 
     def finish_command_output(self) -> None:
         """Start the next prompt on a fresh line if command output left one unfinished.
@@ -422,7 +446,7 @@ class PromptToolkitBridge:
         """
         with self._lock.transaction("finish command output"):
             self._command_saved_the_cursor = False
-            self._cursor_save_start = ""
+            self._sequence_start = ""
             self._cursor_column_awaited = False
             if self._unfinished_command_output:
                 self._end_line()
@@ -527,6 +551,16 @@ class PromptToolkitBridge:
         :param handler: called after each committed frame; its return value is ignored
         """
         self._frame_committed_handler = handler
+
+    def set_band_lost_handler(self, handler: "Callable[[], object]") -> None:
+        """Install what draws the toolbar again after a write which had to clear it away first.
+
+        Runs inside the writer's transaction, so that nobody sees the rows empty. It must not call any
+        of the application's code.
+
+        :param handler: called after such a write; its return value is ignored
+        """
+        self._band_lost_handler = handler
 
     def set_render_attempted_handler(self, handler: "Callable[[], object] | None") -> None:
         """Install what to call after each render attempt, whatever came of it.
@@ -858,6 +892,7 @@ class PromptToolkitBridge:
                 # While a command has the terminal, the row output has just moved on to may be
                 # the old band's: the terminal dropped the scroll region when it was resized.
                 self._display.reconfigure(cursor_row_is_fresh=self._render_suppressed and self._command_output_ended_a_line)
+        self._may_be_resized_until = monotonic() + _RESIZE_GOES_ON
         self.forget_prompt_anchor()
         # Installing the region has just taken the place of it, and the band is blank until it is painted
         self._command_saved_the_cursor = False

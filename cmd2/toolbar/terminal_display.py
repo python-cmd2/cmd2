@@ -529,26 +529,47 @@ class TerminalDisplay:
             # that launched us may have done before the initial acquisition.
             self._terminal.make_room_below_cursor(geometry.reserved_rows)
         elif geometry.physical_size != previous.physical_size:
-            # A resize. The terminal may have reset its margins or kept the old ones; either
-            # way the old region no longer describes the screen, so start from full-screen
-            # margins -- which is also what making room needs, so that an index at the bottom
-            # scrolls the whole screen rather than an obsolete region.
-            self._terminal.release_region()
-            # A terminal that shrank may have left the cursor, and the output on its row, in
-            # the rows the new band will take. Making room scrolls that output up into the
-            # usable region and moves the cursor with it, column intact, before the band is
-            # installed over those rows and painted.
-            self._terminal.make_room_below_cursor(geometry.reserved_rows)
-            # The old band's text is still on the screen, and not necessarily on the rows it
-            # was painted on: see erase_below_cursor(). It is below the cursor's row wherever
-            # the terminal has put it, and so is nothing else: output goes on from the cursor,
-            # and a prompt redraws itself after a resize.
-            self._terminal.erase_below_cursor(cursor_row_is_fresh=cursor_row_is_fresh)
+            self._clear_old_band(geometry.reserved_rows, cursor_row_is_fresh=cursor_row_is_fresh)
         self._terminal.install_region(geometry)
         self._geometry = geometry
         if self._adapter is None:
             self._adapter = ReservedOutput(self._terminal.output, self)
         return True
+
+    def _clear_old_band(self, reserved_rows: int, *, cursor_row_is_fresh: bool = False) -> None:
+        """Have the rows of a resized terminal ready for the band, without what is left of the old one.
+
+        :param reserved_rows: how many rows the band is to have
+        :param cursor_row_is_fresh: as for :meth:`reconfigure`
+        """
+        # The terminal may have reset its margins or kept the old ones; either way the old
+        # region no longer describes the screen, so start from full-screen margins -- which is
+        # also what making room needs, so that an index at the bottom scrolls the whole screen
+        # rather than an obsolete region.
+        self._terminal.release_region()
+        # A terminal that shrank may have left the cursor, and the output on its row, in the
+        # rows the new band will take. Making room scrolls that output up into the usable
+        # region and moves the cursor with it, column intact, before the band is installed over
+        # those rows and painted.
+        self._terminal.make_room_below_cursor(reserved_rows)
+        # The old band's text is still on the screen, and not necessarily on the rows it was
+        # painted on: see erase_below_cursor(). It is below the cursor's row wherever the
+        # terminal has put it, and so is nothing else: output goes on from the cursor, and a
+        # prompt redraws itself after a resize.
+        self._terminal.erase_below_cursor(cursor_row_is_fresh=cursor_row_is_fresh)
+
+    def clear_band_for_output(self) -> None:
+        """Give a write the whole screen, on a terminal which may have a size it has not told of.
+
+        No region fits then. Output would run on to the toolbar past the end of one which is too long, and
+        stop scrolling below the end of one which is too short. :meth:`renew_region` ends this, and is to
+        be called as soon as the output is written.
+        """
+        if self._geometry is None:
+            return
+        self.band_may_be_lost = True
+        self._terminal.show_drawn_part()
+        self._clear_old_band(self._geometry.reserved_rows)
 
     def renew_region(self) -> None:
         """Install the region again as it is, for a terminal which may have lost it.
