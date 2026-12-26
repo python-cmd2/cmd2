@@ -9,6 +9,7 @@ import itertools
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -36,7 +37,7 @@ from prompt_toolkit.styles import Style
 from rich.table import Table
 
 import cmd2.cmd2
-from cmd2 import Cmd, Color, command_toolbar
+from cmd2 import Cmd, Color, ToolbarMode, command_toolbar
 from cmd2 import rich_utils as ru
 from cmd2 import string_utils as su
 from cmd2.py_bridge import PyBridge
@@ -45,6 +46,7 @@ from cmd2.utils import StdSim
 from .conftest import RecordingOutput, Terminal, interrupt_at
 from .test_cmd2 import RendersOnce
 from .test_pager import send_keys, wait_for_pager, wait_while_running
+from .toolbar.support import ContendedLock
 
 
 def test_command_toolbar_refresh_and_output(toolbar_app, monkeypatch) -> None:
@@ -257,6 +259,24 @@ class FileTerminal:
         return getattr(self.file, name)
 
 
+@pytest.mark.parametrize(("stdout_tty", "stderr_tty"), [(False, False), (True, False), (False, True), (True, True)])
+def test_pipeline_process_group_selection(toolbar_app, tmp_path, monkeypatch, running_pipe_process, stdout_tty, stderr_tty):
+    app, _, _ = toolbar_app
+    with (tmp_path / "stdout").open("w+") as out, (tmp_path / "stderr").open("w+") as err:
+        app.stdout = FileTerminal(out) if stdout_tty else out
+        monkeypatch.setattr(sys, "stderr", FileTerminal(err) if stderr_tty else err)
+        with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as popen:
+            app.onecmd_plus_hooks(f'help | "{sys.executable}" -S -c "import sys; print(sys.stdin.read())"')
+        options = popen.call_args.kwargs
+        # A stream claiming isatty() is insufficient: these files do not refer to our
+        # controlling terminal, so no foreground handoff is safe. The pipeline is isolated
+        # the ordinary way instead: a new process group on Windows, a new session on POSIX.
+        isolation = "creationflags" if sys.platform == "win32" else "start_new_session"
+        expected = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else True
+        assert options[isolation] == expected
+        assert options.keys().isdisjoint({"process_group", "start_new_session", "creationflags"} - {isolation})
+
+
 @pytest.mark.usefixtures("short_pipe_start_wait")
 @pytest.mark.parametrize("builtin_pager", [False, True])
 def test_command_toolbar_pipe_process_inherits_terminal(toolbar_app, tmp_path, builtin_pager) -> None:
@@ -277,7 +297,9 @@ def test_command_toolbar_pipe_process_inherits_terminal(toolbar_app, tmp_path, b
     with destination.open("w+") as handle:
         app.stdout = FileTerminal(handle)
         with mock.patch.object(app, "onecmd", side_effect=command), app._command_toolbar_context():
-            app.onecmd_plus_hooks(f'custom | "{sys.executable}" -c "import sys; sys.stdout.write(sys.stdin.read().upper())"')
+            app.onecmd_plus_hooks(
+                f'custom | "{sys.executable}" -S -c "import sys; sys.stdout.write(sys.stdin.read().upper())"'
+            )
             # The terminal goes back to the toolbar once the pipe process has exited.
             assert app._command_toolbar.app.is_running
             assert app.stdout.proxy is not None
@@ -1414,31 +1436,35 @@ def test_command_toolbar_remembers_the_rows_its_toolbar_took_before_it_is_drawn_
             assert app._command_toolbar._proxy._toolbar_rows() == 2
 
 
-def test_command_toolbar_suspension_waits_for_in_flight_writes(toolbar_app) -> None:
+def test_command_toolbar_suspension_waits_for_in_flight_writes(toolbar_app, monkeypatch) -> None:
     app, _, output = toolbar_app
     writing = threading.Event()
+    observed = ContendedLock()
+    original_init = command_toolbar.CommandToolbar.__init__
+
+    def init(display, *args, **kwargs):
+        original_init(display, *args, **kwargs)
+        display._lock = observed
+
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "__init__", init)
 
     with app._command_toolbar_context():
         proxy = app._command_toolbar._proxy
         proxy_write = proxy.write
 
         def slow_write(data: str) -> int:
-            # Widen the window in which suspending could close this proxy. A closed
-            # proxy accepts writes and discards them, so the output would vanish.
+            # Do not finish the write until suspension actually tries to take its lock.
             writing.set()
-            time.sleep(0.1)
+            assert observed.contended.wait(5), "pause did not wait for the writer"
             return proxy_write(data)
 
         proxy.write = slow_write
-        thread = threading.Thread(target=lambda: app.poutput("in flight"))
-        thread.start()
-        assert writing.wait(2)
-
-        # A command reaches this at every finalization boundary while its own
-        # threads are still printing.
-        with app.suspend_bottom_toolbar():
-            pass
-        thread.join()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(app.poutput, "in flight")
+            assert writing.wait(5)
+            with app.suspend_bottom_toolbar():
+                pass
+            pending.result(timeout=5)
 
     assert "in flight\n" in output.getvalue()
 
@@ -1610,7 +1636,7 @@ def test_command_toolbar_exit_after_result_is_set(toolbar_app) -> None:
     assert app.main_session.app.layout is app.main_session.layout
 
 
-def test_command_toolbar_ui_call_propagates_failures(toolbar_app) -> None:
+def test_command_toolbar_ui_call_propagates_failures(toolbar_app, monkeypatch) -> None:
     app, _, _ = toolbar_app
 
     def fail(exception: BaseException) -> None:
@@ -1892,7 +1918,7 @@ def test_cmdloop_restores_signal_handlers_when_the_loop_fails(toolbar_app, monke
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_command_toolbar_headless(enabled) -> None:
-    app = Cmd(allow_cli_args=False, enable_bottom_toolbar=enabled)
+    app = Cmd(allow_cli_args=False, bottom_toolbar_mode=ToolbarMode.AUTO if enabled else ToolbarMode.OFF)
     with mock.patch("cmd2.command_toolbar.CommandToolbar") as toolbar, app._command_toolbar_context():
         toolbar.assert_not_called()
 
@@ -2229,7 +2255,7 @@ def test_builtin_pager_writes_output_which_fits_as_the_terminal_can_show_it(outp
 
 def test_builtin_pager_is_the_default_with_a_toolbar_and_on_windows() -> None:
     """The external pager of Windows always wraps, and can lose text which is not ASCII, so the built-in one is used there."""
-    assert Cmd(allow_cli_args=False, enable_bottom_toolbar=True).use_builtin_pager is True
+    assert Cmd(allow_cli_args=False, bottom_toolbar_mode=ToolbarMode.AUTO).use_builtin_pager is True
     assert Cmd(allow_cli_args=False).use_builtin_pager is sys.platform.startswith("win")
 
 
@@ -3427,6 +3453,31 @@ def paging_app(request, display) -> Iterator[tuple]:
     app, pipe, output = request.getfixturevalue("toolbar_app" if display == "command toolbar" else "plain_app")
     with app._command_toolbar_context() if display == "command toolbar" else contextlib.nullcontext():
         yield app, pipe, output
+
+
+def test_command_which_ends_on_another_thread_leaves_the_terminal_to_a_stuck_display(plain_app) -> None:
+    """A display which would not stop still reads keys, for which it keeps the terminal in raw mode."""
+    app, _, _ = plain_app
+    with mock.patch.object(app, "_restore_terminal_settings") as restored:
+        app._display_holding_terminal = object()
+        run_on_another_thread(app.onecmd_plus_hooks, "help")
+        restored.assert_not_called()
+        app._display_holding_terminal = None
+        run_on_another_thread(app.onecmd_plus_hooks, "help")
+        restored.assert_called_once_with()
+
+
+def test_suspension_does_not_wait_for_good_for_a_pager_which_cannot_close(toolbar_app, monkeypatch) -> None:
+    """A pager closes on the display's thread, which a toolbar callback that does not return holds."""
+    app, _, _ = toolbar_app
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.05)
+    with app._command_toolbar_context():
+        display = app._command_toolbar
+        another_thread = -1
+        display._paging.append(another_thread)
+        with app.suspend_bottom_toolbar():
+            assert not display.app.is_running
+        display._paging.remove(another_thread)
 
 
 @pytest.mark.parametrize("display", ["command toolbar", "pager"])
@@ -4734,8 +4785,8 @@ def test_command_toolbar_waits_for_a_capture_on_another_thread_to_end(toolbar_ap
     limits = []
 
     def wait_and_let_it_end(predicate, timeout=None) -> bool:
-        if timeout is None:
-            return wait_for(predicate)
+        if timeout in (None, command_toolbar._SHUTDOWN_TIMEOUT):
+            return wait_for(predicate, timeout)
         limits.append(timeout)
         go_on.set()
         # The end of the capture is what ends the wait
@@ -5715,3 +5766,651 @@ def test_builtin_pager_does_not_capture_redirected_output(toolbar_app, monkeypat
         pager.assert_not_called()
     assert "Cmd2 Commands" in target.read_text(encoding="utf-8")
     assert "Cmd2 Commands" not in output.getvalue()
+
+
+@pytest.fixture
+def expire_startup(monkeypatch):
+    """Expire only this display's readiness wait, after its real render has started.
+
+    The five-second waits are failure watchdogs, not simulated startup delays. Keep
+    blocked workers alive for ownership assertions and join them before fixture teardown.
+    """
+    displays = []
+    releases = []
+
+    def install(app, *, block=True):
+        entered = threading.Event()
+        release = threading.Event()
+        releases.append(release)
+        original_init = command_toolbar.CommandToolbar.__init__
+
+        def toolbar():
+            entered.set()
+            if block:
+                assert release.wait(5), "test never released the display"
+            return "STATUS"
+
+        def init(display, *args, **kwargs):
+            original_init(display, *args, **kwargs)
+            displays.append(display)
+
+            def expired(timeout=None):
+                assert entered.wait(5), "display never entered its render callback"
+                assert timeout is not None, "startup must bound its readiness wait"
+                return False
+
+            monkeypatch.setattr(display._ready, "wait", expired)
+
+        app.main_session.bottom_toolbar = toolbar
+        monkeypatch.setattr(command_toolbar.CommandToolbar, "__init__", init)
+        if block:
+            monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+        return release
+
+    yield install
+    for release in releases:
+        release.set()
+    for display in displays:
+        if display._thread is not None:
+            display._thread.join(5)
+            assert not display._thread.is_alive()
+
+
+def test_command_toolbar_startup_does_not_wait_forever(toolbar_app, monkeypatch, expire_startup, capsys) -> None:
+    """A display that never reports itself started must not hold the command thread.
+
+    The readiness signal comes from the display's own thread, so anything that stops it
+    arriving -- a render that never completes, a frame skipped forever -- would otherwise
+    block the command that is waiting to run.
+    """
+    app, _, _ = toolbar_app
+    expire_startup(app, block=False)
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "_display_started", lambda *args: None)
+    monkeypatch.setattr(command_toolbar.CommandToolbar, "_display_started_without_app", lambda *args: None)
+
+    ran = []
+    with app._command_toolbar_context():
+        ran.append(True)
+
+    assert ran == [True]
+    assert "did not start" in capsys.readouterr().err
+
+
+def test_command_toolbar_startup_timeout_does_not_block_on_cleanup(toolbar_app, expire_startup, capsys) -> None:
+    """A blocked render callback must not hold the command thread through teardown either.
+
+    The readiness wait being bounded is only half of it: the display thread is still inside
+    the callback, so the join that follows has to be bounded too. This blocks the callback for
+    real rather than suppressing the readiness signal, which is what the earlier test did and
+    why it could not see this.
+    """
+    app, _, _ = toolbar_app
+    blocked = expire_startup(app)
+
+    ran = []
+    try:
+        started = time.monotonic()
+        with app._command_toolbar_context():
+            ran.append(True)
+        elapsed = time.monotonic() - started
+
+        assert ran == [True]
+        # Both bounded waits, and nothing unbounded between them.
+        assert elapsed < 5
+        assert "did not start" in capsys.readouterr().err
+    finally:
+        blocked.set()
+
+
+def _block_the_display(app, blocked: threading.Event) -> None:
+    """Wedge the running display inside a render callback it cannot leave.
+
+    Waits until the callback has actually been entered. Asking for a redraw only *schedules*
+    one, so returning before it runs leaves a race: the pause that follows may reach the
+    display's event loop first, in which case it exits cleanly and there is no wedged thread
+    to test against.
+    """
+    entered = threading.Event()
+
+    def blocking_toolbar() -> str:
+        entered.set()
+        blocked.wait(timeout=10)
+        return "STATUS"
+
+    app.main_session.bottom_toolbar = blocking_toolbar
+    app._command_toolbar.app.invalidate()
+    assert entered.wait(timeout=5), "the display never reached the blocking callback"
+
+
+def test_command_toolbar_suspension_does_not_hand_over_a_terminal_it_still_owns(toolbar_app, monkeypatch) -> None:
+    """A pause that timed out did not stop anything, and must not pretend otherwise."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    entered = []
+
+    try:
+        # The command context's own teardown fails the same way, for the same reason: the
+        # display never stopped. That is the established contract for a stop that fails.
+        with contextlib.suppress(RuntimeError), app._command_toolbar_context():
+            display = app._command_toolbar
+            assert display is not None
+            _block_the_display(app, blocked)
+
+            with pytest.raises(RuntimeError, match="did not stop"), app.suspend_bottom_toolbar():
+                entered.append(True)
+
+            # The guest never ran: the display still owns the application and the terminal.
+            assert entered == []
+            assert display.app.is_running is True
+    finally:
+        blocked.set()
+
+
+@pytest.mark.parametrize("returns", [True, False], ids=["returns late", "does not return"])
+def test_a_display_which_comes_back_too_late_does_not_share_the_terminal(toolbar_app, monkeypatch, capsys, returns) -> None:
+    """Its thread would go on, and read the keys meant for the next program which is given the terminal."""
+    app, _, _ = toolbar_app
+    entered, blocked = threading.Event(), threading.Event()
+    given = []
+
+    def blocking_toolbar() -> str:
+        entered.set()
+        assert blocked.wait(5), "test never released the display"
+        return "STATUS"
+
+    def expired(timeout=None) -> bool:
+        assert entered.wait(5), "the display never reached the blocking callback"
+        if returns:
+            blocked.set()
+        return False
+
+    if not returns:
+        monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    try:
+        with app._command_toolbar_context():
+            display = app._command_toolbar
+            with app.suspend_bottom_toolbar():
+                app.main_session.bottom_toolbar = blocking_toolbar
+                monkeypatch.setattr(display._ready, "wait", expired)
+            assert "did not start within" in capsys.readouterr().err
+            if not returns:
+                thread = display._thread
+                with pytest.raises(RuntimeError, match="has not released"), app.suspend_bottom_toolbar():
+                    given.append(True)
+                blocked.set()
+                thread.join(5)
+            with app.suspend_bottom_toolbar():
+                given.append(display.thread_is_alive)
+        assert given == [False]
+    finally:
+        blocked.set()
+
+
+def test_finalization_hooks_run_though_the_display_does_not_stop(toolbar_app, monkeypatch, capsys) -> None:
+    """Such as one which closes a file or a connection. They need no terminal, and later commands have theirs as well."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    restored = mock.Mock()
+    monkeypatch.setattr(app, "_restore_terminal_settings", restored)
+    finalized = []
+
+    def hook(data: cmd2.plugin.CommandFinalizationData) -> cmd2.plugin.CommandFinalizationData:
+        finalized.append(data.statement.command)
+        return data
+
+    app.register_cmdfinalization_hook(hook)
+    try:
+        with app._command_toolbar_context():
+            _block_the_display(app, blocked)
+            assert app.onecmd_plus_hooks("set") is False
+            assert "did not stop" in capsys.readouterr().err
+            assert app.onecmd_plus_hooks("quit") is True
+            assert capsys.readouterr().err == ""
+        assert finalized == ["set", "quit"]
+        # The display still reads keys from the terminal
+        restored.assert_not_called()
+    finally:
+        blocked.set()
+
+
+@pytest.mark.parametrize("suspends", [False, True], ids=["once the command is over", "during the command"])
+def test_a_display_which_does_not_stop_is_waited_for_and_reported_once(toolbar_app, monkeypatch, capsys, suspends) -> None:
+    """Whatever wants the terminal first waits as long as it may, and nothing after it waits as long again."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    waits = []
+
+    def do_work(_) -> None:
+        _block_the_display(app, blocked)
+        thread = app._command_toolbar._thread
+        join = thread.join
+
+        def record(timeout=None) -> None:
+            waits.append(timeout)
+            join(timeout)
+
+        monkeypatch.setattr(thread, "join", record)
+        if suspends:
+            # The command goes on without what it wanted the terminal for, and tells nobody
+            with contextlib.suppress(RuntimeError), app.suspend_bottom_toolbar():
+                pass
+
+    monkeypatch.setattr(app, "do_work", do_work, raising=False)
+    try:
+        with app._command_toolbar_context():
+            app.onecmd_plus_hooks("work")
+        assert sum(waits) == command_toolbar._SHUTDOWN_TIMEOUT
+        assert capsys.readouterr().err.count("Disabling the bottom toolbar during commands") == 1
+    finally:
+        blocked.set()
+
+
+def test_a_finalization_hook_which_finds_the_display_does_not_stop_runs_once(toolbar_app, monkeypatch, capsys) -> None:
+    """An error of its own is reported as any other of a hook's is."""
+    app, _, _ = toolbar_app
+    finalized = []
+
+    def hook(data: cmd2.plugin.CommandFinalizationData) -> cmd2.plugin.CommandFinalizationData:
+        finalized.append(data.statement.command)
+        raise command_toolbar._DisplayStillRunningError("the hook's own")
+
+    app.register_cmdfinalization_hook(hook)
+    with app._command_toolbar_context():
+        app.onecmd_plus_hooks("set")
+    assert finalized == ["set"]
+    assert "the hook's own" in capsys.readouterr().err
+
+
+def test_command_toolbar_that_would_not_stop_is_not_used_again(toolbar_app, monkeypatch) -> None:
+    """The surviving thread outlives this display object, so the refusal has to as well."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+
+    try:
+        with contextlib.suppress(RuntimeError), app._command_toolbar_context():
+            _block_the_display(app, blocked)
+            with contextlib.suppress(RuntimeError), app.suspend_bottom_toolbar():
+                pass
+
+        assert app._command_toolbar_disabled is True
+
+        # A later command must not start a second display over the one still running.
+        with app._command_toolbar_context():
+            assert app._command_toolbar is None
+    finally:
+        blocked.set()
+
+
+def test_command_toolbar_that_would_not_stop_keeps_the_application(toolbar_app, monkeypatch) -> None:
+    """Its layout and bindings are still in use; restoring them would pull them out from under it."""
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+
+    try:
+        with contextlib.suppress(RuntimeError), app._command_toolbar_context():
+            display = app._command_toolbar
+            assert display is not None
+            layout = display.app.layout
+            _block_the_display(app, blocked)
+
+            with contextlib.suppress(RuntimeError), app.suspend_bottom_toolbar():
+                pass
+
+            assert display.app.layout is layout
+    finally:
+        blocked.set()
+
+
+def test_a_surviving_display_blocks_later_handoffs(toolbar_app, expire_startup) -> None:
+    """Disabling future displays is not enough: the old one still owns the terminal."""
+    app, _, _ = toolbar_app
+    blocked = expire_startup(app)
+    entered = []
+
+    try:
+        with app._command_toolbar_context():
+            pass
+
+        # The command display is gone as an object, but its thread is not.
+        assert app._command_toolbar is None
+        with pytest.raises(RuntimeError, match="terminal"), app.suspend_bottom_toolbar():
+            entered.append(True)
+        assert entered == []
+    finally:
+        blocked.set()
+
+
+def test_a_surviving_display_blocks_the_prompt(toolbar_app, expire_startup) -> None:
+    """Two readers on one terminal is not a state to keep prompting in."""
+    app, _, _ = toolbar_app
+    blocked = expire_startup(app)
+
+    try:
+        with app._command_toolbar_context():
+            pass
+
+        with pytest.raises(RuntimeError, match="terminal"):
+            app._read_raw_input("> ", app.main_session)
+    finally:
+        blocked.set()
+
+
+def test_the_refusal_lifts_when_the_display_finally_exits(toolbar_app, expire_startup) -> None:
+    """The thread may yet finish, and the session should not stay broken if it does.
+
+    Lifting the refusal is not the whole of it. The pause that timed out never restored the
+    application it had borrowed, so the prompt that comes next would render with the command
+    display's layout and key bindings unless that teardown is finished first.
+    """
+    app, _, _ = toolbar_app
+    blocked = expire_startup(app)
+
+    prompt_layout = app.main_session.app.layout
+    prompt_bindings = app.main_session.app.key_bindings
+    prompt_erase = app.main_session.app.erase_when_done
+
+    with app._command_toolbar_context():
+        pass
+    surviving = app._display_holding_terminal
+    assert surviving is not None
+    assert app.main_session.app.layout is not prompt_layout
+
+    blocked.set()
+    surviving._thread.join(timeout=5)
+
+    with app.suspend_bottom_toolbar():
+        pass
+
+    assert app._display_holding_terminal is None
+    assert app.main_session.app.layout is prompt_layout
+    assert app.main_session.app.key_bindings is prompt_bindings
+    assert app.main_session.app.erase_when_done == prompt_erase
+
+
+def test_cmdloop_waits_for_a_display_that_would_not_stop(toolbar_app, monkeypatch, capsys) -> None:
+    """A toolbar callback that will not return must not end the session.
+
+    The loop reports the display it gave up on, then waits for the terminal back before
+    prompting on it again rather than failing out of cmdloop().
+    """
+    app, _, _ = toolbar_app
+    blocked = threading.Event()
+    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
+    lines = iter(["wedge", "quit"])
+    holders = []
+
+    def read_command_line(_prompt):
+        holders.append(app._display_holding_terminal)
+        return next(lines)
+
+    def release_once_abandoned():
+        deadline = time.monotonic() + 5
+        while app._display_holding_terminal is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        blocked.set()
+
+    def command(line, **kwargs):
+        if line == "wedge":
+            _block_the_display(app, blocked)
+            threading.Thread(target=release_once_abandoned, daemon=True).start()
+        return line == "quit"
+
+    monkeypatch.setattr(app, "_read_command_line", read_command_line)
+    monkeypatch.setattr(app, "onecmd_plus_hooks", command)
+    try:
+        app._cmdloop()
+    finally:
+        blocked.set()
+
+    assert holders == [None, None]
+    assert app.main_session.app.layout is app.main_session.layout
+    err = capsys.readouterr().err
+    assert "did not stop" in err
+    assert "Waiting for the bottom toolbar" in err
+
+
+def test_cmdloop_gives_up_on_a_stuck_display_at_ctrl_c(toolbar_app, monkeypatch) -> None:
+    """A callback that never returns leaves Ctrl-C as the way out, which ends the loop cleanly."""
+    app, _, _ = toolbar_app
+
+    class Interrupted:
+        @property
+        def thread_is_alive(self) -> bool:
+            raise KeyboardInterrupt
+
+    app._display_holding_terminal = Interrupted()
+    read = mock.Mock()
+    monkeypatch.setattr(app, "_read_command_line", read)
+
+    app._cmdloop()
+    read.assert_not_called()
+
+
+def test_ctrl_c_while_announcing_the_wait_ends_the_loop(toolbar_app, monkeypatch) -> None:
+    """The terminal is cooked before the notice, so Ctrl-C may land while it is still printing."""
+    app, _, _ = toolbar_app
+
+    class Stuck:
+        thread_is_alive = True
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    app._display_holding_terminal = Stuck()
+    monkeypatch.setattr(app, "perror", interrupted)
+    read = mock.Mock()
+    monkeypatch.setattr(app, "_read_command_line", read)
+
+    app._cmdloop()
+    read.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+def test_ctrl_c_reaches_the_wait_for_a_stuck_display(tmp_path) -> None:
+    """A real Ctrl-C, not a simulated KeyboardInterrupt, has to end the wait.
+
+    The stuck display left the terminal in raw mode, where the driver does not turn Ctrl-C
+    into SIGINT. Only the display's own key binding does that, and its event loop is the one
+    blocked in the toolbar callback.
+    """
+    import codecs
+    import os
+    import pty
+    import select
+
+    application = tmp_path / "application.py"
+    application.write_text(
+        "import threading\n"
+        "from cmd2 import Cmd, ToolbarMode, command_toolbar\n"
+        "command_toolbar._SHUTDOWN_TIMEOUT = 0.2\n"
+        "wedged = threading.Event()\n"
+        "entered = threading.Event()\n"
+        "def toolbar():\n"
+        "    if wedged.is_set():\n"
+        "        entered.set()\n"
+        "        threading.Event().wait()\n"
+        "    return 'STATUS'\n"
+        "class App(Cmd):\n"
+        "    def do_wedge(self, _):\n"
+        "        wedged.set()\n"
+        "        self._command_toolbar.app.invalidate()\n"
+        "        assert entered.wait(5)\n"
+        "app = App(bottom_toolbar_mode=ToolbarMode.LEGACY)\n"
+        "app.prompt = 'TEST> '\n"
+        "app.main_session.bottom_toolbar = toolbar\n"
+        "app.cmdloop()\n"
+        "print('LOOP_ENDED', flush=True)\n",
+        encoding="utf-8",
+    )
+    master, slave = pty.openpty()
+    bootstrap = (
+        "import os, fcntl, sys, termios; os.setsid(); "
+        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+        "os.execv(sys.executable, [sys.executable, sys.argv[1]])"
+    )
+    env = dict(os.environ, TERM="xterm-256color")
+    process = subprocess.Popen(
+        [sys.executable, "-c", bootstrap, str(application)], stdin=slave, stdout=slave, stderr=slave, env=env
+    )
+    os.close(slave)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    transcript = ""
+
+    def wait_until(predicate):
+        nonlocal transcript
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    data = decoder.decode(os.read(master, 65536))
+                except OSError:
+                    data = ""
+                transcript += data
+                if "\x1b[6n" in data:
+                    # Answer prompt-toolkit's cursor-position request as a terminal would.
+                    os.write(master, b"\x1b[1;1R")
+            if predicate():
+                return
+        pytest.fail(f"terminal condition timed out:\n{transcript}")
+
+    try:
+        wait_until(lambda: "TEST>" in transcript)
+        os.write(master, b"wedge\r")
+        wait_until(lambda: "Waiting for the bottom toolbar" in transcript)
+        os.write(master, b"\x03")
+        wait_until(lambda: "LOOP_ENDED" in transcript)
+    finally:
+        os.close(master)
+        process.kill()
+        process.wait(timeout=5)
+
+
+def test_a_surviving_display_stops_another_from_starting(toolbar_app, expire_startup) -> None:
+    app, _, _ = toolbar_app
+    blocked = expire_startup(app)
+
+    try:
+        with app._command_toolbar_context():
+            pass
+        with app._command_toolbar_context():
+            assert app._command_toolbar is None
+    finally:
+        blocked.set()
+
+
+def test_installing_the_legacy_proxy_twice_keeps_the_first(toolbar_app) -> None:
+    """Falling back to legacy routing on a display that already routes through a proxy must
+    not replace a proxy whose worker is mid-write; the newcomer is closed instead."""
+    app, _pipe, _output = toolbar_app
+    with app._command_toolbar_context():
+        display = app._command_toolbar
+        assert display is not None
+        proxy = display._proxy
+        assert proxy is not None
+        display._install_legacy_proxy()
+        assert display._proxy is proxy
+        assert all(stream.proxy is proxy for stream in display._streams)
+
+
+def test_legacy_proxy_uses_the_display_session_output_without_an_ambient_session(toolbar_app) -> None:
+    """The fallback can be scheduled onto the loop from a context that never entered the
+    display's app session. The proxy must still resolve its output from that session -- not
+    create a fresh one, which on a console-less platform raises -- so it is built with the
+    session active regardless of the caller's context."""
+    from prompt_toolkit.application.current import AppSession, _current_app_session
+
+    app, _pipe, _output = toolbar_app
+    with app._command_toolbar_context():
+        display = app._command_toolbar
+        assert display is not None
+        session_output = display._app_session.output
+        display._pause()  # drop the proxy so _install_legacy_proxy rebuilds it
+        # Stand in a context with no display session, the way an off-loop callback would.
+        token = _current_app_session.set(AppSession())
+        try:
+            display._install_legacy_proxy()
+        finally:
+            _current_app_session.reset(token)
+        assert display._proxy is not None
+        assert display._proxy._output is session_output
+
+
+def test_restoring_the_legacy_display_on_a_stopped_display_changes_nothing(toolbar_app) -> None:
+    """The fallback can be scheduled just before the display stops; by the time it runs
+    there is no display to switch, and it must not install routing into a closed one."""
+    app, _pipe, _output = toolbar_app
+    with app._command_toolbar_context():
+        display = app._command_toolbar
+        assert display is not None
+    layout = app.main_session.app.layout
+    display._restore_legacy_display()
+    assert display._proxy is None
+    assert app.main_session.app.layout is layout
+
+
+class TestWaitingToKnowOfAnUnfinishedLine:
+    """A pager waits for the terminal to say where the cursor is, and is woken as soon as it has."""
+
+    @staticmethod
+    def waiting(toolbar) -> None:
+        toolbar._line_may_be_unfinished = True
+        toolbar._line_is_known.clear()
+
+    def test_the_answer_ends_the_wait_at_once(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with mock.patch.object(toolbar, "_reserved_bridge", return_value=object()):
+                self.waiting(toolbar)
+                answer = threading.Timer(0.05, toolbar._line_is_known.set)
+                answer.start()
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                answer.join()
+                assert time.monotonic() - started < command_toolbar._CURSOR_REPORT_TIMEOUT
+
+    def test_a_terminal_which_does_not_answer_is_given_up_on(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with (
+                mock.patch.object(toolbar, "_reserved_bridge", return_value=object()),
+                mock.patch.object(command_toolbar, "_CURSOR_REPORT_TIMEOUT", 0.25),
+                mock.patch.object(toolbar, "_check_running") as check_running,
+            ):
+                self.waiting(toolbar)
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                assert time.monotonic() - started >= 0.25
+                # Looked at now and then, and not every few milliseconds
+                assert 1 <= check_running.call_count <= 4
+            toolbar._line_is_known.set()
+
+    def test_a_display_which_has_stopped_ends_the_wait(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with (
+                mock.patch.object(toolbar, "_reserved_bridge", return_value=object()),
+                mock.patch.object(toolbar, "_check_running", side_effect=EOFError),
+            ):
+                self.waiting(toolbar)
+                with pytest.raises(EOFError):
+                    toolbar._wait_to_know_of_an_unfinished_line()
+            toolbar._line_is_known.set()
+
+    def test_there_is_nothing_to_wait_for_without_reserved_rows(self, toolbar_app) -> None:
+        app, _, _ = toolbar_app
+        with app._command_toolbar_context():
+            toolbar = app._command_toolbar
+            with mock.patch.object(toolbar, "_reserved_bridge", return_value=None):
+                self.waiting(toolbar)
+                started = time.monotonic()
+                toolbar._wait_to_know_of_an_unfinished_line()
+                assert time.monotonic() - started < 0.1
+            toolbar._line_is_known.set()

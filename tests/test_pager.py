@@ -524,6 +524,8 @@ def test_output_fits_counts_a_row_for_each_line_the_pager_shows_on_one() -> None
 def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> None:
     app, pipe, _ = toolbar_app
     app.main_session.bottom_toolbar = "STATUS ONE\nSTATUS TWO"
+    # Input and the explicit resize invalidate the display; no periodic redraw is needed.
+    app.main_session.app.refresh_interval = None
     entered, scrolled, resized, returned = (threading.Event() for _ in range(4))
 
     def observe(ui):
@@ -559,7 +561,9 @@ def test_pager_long_line_navigation_resize_and_typeahead(toolbar_app, chop) -> N
         interaction = executor.submit(interact)
         try:
             with app._command_toolbar_context():
-                app._command_toolbar.page("界" * 4000, chop=chop)
+                # Thirty rows at 80 columns: still taller than the initial 24-row
+                # terminal, and longer after the resize, without rendering 100 rows.
+                app._command_toolbar.page("界" * 1200, chop=chop)
         finally:
             returned.set()
         interaction.result(timeout=2)
@@ -3087,6 +3091,8 @@ def test_pager_search_abort_keys(toolbar_app, key) -> None:
     registered explicitly so that they still work when the main prompt uses Vi mode.
     """
     app, pipe, _ = toolbar_app
+    # The pipe sends complete escape sequences; only a bare Escape needs this timer.
+    app.main_session.app.ttimeoutlen = 0.01
     lines = [f"row {index:03d}" for index in range(100)]
 
     def script(keys) -> None:
@@ -3522,6 +3528,8 @@ def test_pager_close_keys(toolbar_app, monkeypatch, key) -> None:
     twice, and the terminal can say where its cursor is at any time, which is not thrown away.
     """
     app, pipe, _ = toolbar_app
+    # The pipe sends complete escape sequences; only a bare Escape needs this timer.
+    app.main_session.app.ttimeoutlen = 0.01
     entered = threading.Event()
     closed = threading.Event()
     reported = threading.Event()

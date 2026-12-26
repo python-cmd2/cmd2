@@ -1,6 +1,7 @@
 """Cmd2 unit/functional testing"""
 
 import gc
+import importlib.metadata
 import io
 import os
 import signal
@@ -37,6 +38,40 @@ from cmd2.utils import StdSim
 # For type hinting decorators
 P = ParamSpec("P")
 T = TypeVar("T")
+
+#: CI's upgrade-candidate lane sets this to the exact prompt-toolkit version it installed, which
+#: is newer than every qualified one. See ``scripts/prompt_toolkit_lanes.py``.
+PROMPT_TOOLKIT_CANDIDATE_VARIABLE = "CMD2_PROMPT_TOOLKIT_CANDIDATE"
+
+
+def prompt_toolkit_candidate() -> str | None:
+    """The prompt-toolkit version this run qualifies as a candidate, if it is the candidate lane."""
+    return os.environ.get(PROMPT_TOOLKIT_CANDIDATE_VARIABLE) or None
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """In the upgrade-candidate lane, check that the candidate is what this run tests.
+
+    Reserved rendering refuses an unqualified prompt-toolkit, so the lane adds the candidate to
+    the set in its own checkout first (``scripts/prompt_toolkit_lanes.py qualify-candidate``).
+    Otherwise it would test the fallback and say nothing about the candidate. The edit is in the
+    source rather than made here because the tests of job control start applications in
+    processes of their own.
+    """
+    candidate = prompt_toolkit_candidate()
+    if candidate is None:
+        return
+    installed = importlib.metadata.version("prompt_toolkit")
+    if installed != candidate:
+        raise pytest.UsageError(
+            f"{PROMPT_TOOLKIT_CANDIDATE_VARIABLE} is {candidate}, but prompt-toolkit {installed} is installed"
+        )
+    from cmd2.toolbar.selection import QUALIFIED_PROMPT_TOOLKIT_VERSIONS
+
+    if candidate not in QUALIFIED_PROMPT_TOOLKIT_VERSIONS:
+        raise pytest.UsageError(
+            f"prompt-toolkit {candidate} is not in the qualified set: run scripts/prompt_toolkit_lanes.py qualify-candidate first"
+        )
 
 
 def verify_help_text(cmd_app: cmd2.Cmd, help_output: str | list[str], verbose_strings: list[str] | None = None) -> None:
@@ -119,6 +154,25 @@ def neutral_color_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     a test's own monkeypatching runs after this fixture.
     """
     for name in COLOR_ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+
+
+#: Environment variables through which the caller's terminal type reaches prompt-toolkit. A VT100
+#: output that names no terminal type of its own reads TERM, and TERM=dumb, as Emacs shells set
+#: it, or PROMPT_TOOLKIT_NO_CPR=1 turns off cursor position reports. Left inherited, TERM=dumb
+#: fails 41 tests whose terminals model one that answers those reports.
+TERMINAL_ENVIRONMENT = ("TERM", "PROMPT_TOOLKIT_NO_CPR")
+
+
+@pytest.fixture(autouse=True)
+def neutral_terminal_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model the same terminal regardless of the caller's environment, as CI does by leaving TERM unset.
+
+    Tests of dumb or non-reporting terminals set these variables explicitly, or give their
+    output its own terminal type, which still works because a test's own monkeypatching runs
+    after this fixture.
+    """
+    for name in TERMINAL_ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
 
 

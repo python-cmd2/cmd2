@@ -138,9 +138,10 @@ Try `slow`, `burst 2000 1`, `shell sleep 5`, or resizing the window while a comm
 `--cmd2-only` to compare it with the toolbar `cmd2` draws itself, without Textual, which is hidden
 for as long as the shell command runs.
 
-Here the `cmd2` application doesn't draw the toolbar at all. It passes `enable_bottom_toolbar=False`
-to [cmd2.Cmd.__init__][] when it is running inside the Textual application, and sends what
-`get_bottom_toolbar()` returns to the Textual application, which shows it in a widget of its own:
+Here the `cmd2` application doesn't draw the toolbar at all. It passes
+`bottom_toolbar_mode=cmd2.ToolbarMode.OFF` to [cmd2.Cmd.__init__][] when it is running inside the
+Textual application, and sends what `get_bottom_toolbar()` returns to the Textual application, which
+shows it in a widget of its own:
 
 ```py
 def compose(self) -> ComposeResult:

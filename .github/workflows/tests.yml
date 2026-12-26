@@ -75,6 +75,16 @@ jobs:
           allow-prereleases: true
       - name: Install the project
         run: uv sync --no-default-groups --group test
+      # Reserved toolbar rendering is qualified for an exact set of prompt-toolkit versions, and
+      # the package requirement lets a newer release in as soon as it is published. So this pins
+      # the newest qualified version, which the steps below use with --no-sync. A newer release is
+      # tested in the prompt-toolkit-lanes job instead.
+      - &pin-qualified-prompt-toolkit
+        name: Pin the newest qualified prompt-toolkit
+        run: |
+          version=$(python -I scripts/prompt_toolkit_lanes.py newest-qualified)
+          uv pip install "prompt-toolkit==$version"
+          uv run --no-sync python -I scripts/prompt_toolkit_lanes.py verify "$version"
       - name: Verify the base installation has no MCP SDK
         run:
           uv run --no-sync python -c "from importlib.util import find_spec; assert find_spec('mcp')
@@ -83,7 +93,7 @@ jobs:
       # faulthandler_timeout in pyproject.toml makes pytest print the stack of every thread once a
       # test has run for a minute. A test which hangs keeps the job going until its timeout, above.
       - name: Run tests
-        run: uv run --no-default-groups --group test python -Xutf8 -m pytest tests
+        run: uv run --no-sync python -Xutf8 -m pytest tests
 
       # With use_oidc, the Codecov action asks GitHub for the OIDC token once, and a request which
       # times out fails the job. So the token is fetched here, with retries, and given to the
@@ -157,6 +167,7 @@ jobs:
           allow-prereleases: true
       - name: Install the project with the MCP extra
         run: uv sync --no-default-groups --group test --extra mcp
+      - *pin-qualified-prompt-toolkit
 
       - name: Run MCP server and example tests
         run: >-
@@ -170,14 +181,115 @@ jobs:
           flags: unittests
           token: ${{ steps.codecov-token.outputs.token }}
 
+  # The other lanes of the prompt-toolkit qualification policy: each qualified version other than
+  # the newest, which the tests job pins, and an upgrade candidate. The candidate is the newest
+  # release, when it is not qualified. Its tests run with the candidate added to the qualified set
+  # in this job's checkout only, so they exercise reserved rendering rather than its fallback. A
+  # failing candidate does not fail the run: it stays unqualified, and the record says so. It joins
+  # the set only by a reviewed change to cmd2/toolbar/selection.py, after this lane and the rest of
+  # the qualification pass.
+  prompt-toolkit-lanes:
+    strategy:
+      matrix:
+        # macOS runners are scarce (see the tests job), and the tests job covers macOS at the pinned
+        # version. Between them these two have both of the backends which reserved rendering qualifies.
+        os: [ubuntu-latest, windows-latest]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Needed for setuptools_scm to work correctly
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+          allow-prereleases: true
+      - name: Install the project
+        run: uv sync --no-default-groups --group test
+
+      - name: Test the other qualified versions
+        run: |
+          others=$(python -I scripts/prompt_toolkit_lanes.py other-qualified)
+          if [ -z "$others" ]; then
+            echo "The qualified set has one version, which the Tests job pins." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for version in $others; do
+            uv pip install "prompt-toolkit==$version"
+            uv run --no-sync python -I scripts/prompt_toolkit_lanes.py verify "$version"
+            uv run --no-sync python -Xutf8 -m pytest tests -p no:cacheprovider --no-cov
+            echo "Qualified prompt-toolkit $version: passed" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Find the upgrade candidate
+        id: candidate
+        run: |
+          uv pip install --upgrade prompt-toolkit
+          version=$(uv run --no-sync python -c 'import importlib.metadata as m; print(m.version("prompt_toolkit"))')
+          mkdir -p prompt-toolkit-lanes
+          if python -I scripts/prompt_toolkit_lanes.py is-qualified "$version"; then
+            echo "No upgrade candidate: the newest release, prompt-toolkit $version, is qualified." \
+              | tee -a "$GITHUB_STEP_SUMMARY" > prompt-toolkit-lanes/candidate.txt
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test the upgrade candidate
+        id: candidate-tests
+        if: steps.candidate.outputs.version != ''
+        # A test which hangs has to end here. The job's own limit is no error of a step's, and would
+        # fail the run.
+        timeout-minutes: 5
+        continue-on-error: true
+        env:
+          CMD2_PROMPT_TOOLKIT_CANDIDATE: ${{ steps.candidate.outputs.version }}
+        run: |
+          uv run --no-sync python -I scripts/prompt_toolkit_lanes.py verify "$CMD2_PROMPT_TOOLKIT_CANDIDATE"
+          python -I scripts/prompt_toolkit_lanes.py qualify-candidate "$CMD2_PROMPT_TOOLKIT_CANDIDATE"
+          uv run --no-sync python -Xutf8 -m pytest tests -p no:cacheprovider --no-cov \
+            --junitxml=prompt-toolkit-lanes/candidate-junit.xml
+
+      - name: Record the candidate's result
+        if: steps.candidate.outputs.version != '' && !cancelled()
+        env:
+          CANDIDATE: ${{ steps.candidate.outputs.version }}
+          OUTCOME: ${{ steps.candidate-tests.outcome }}
+          RUNNER: ${{ matrix.os }}
+        run: |
+          python_version=$(uv run --no-sync python -c 'import platform; print(platform.python_version())')
+          {
+            echo "Upgrade candidate prompt-toolkit $CANDIDATE on $RUNNER, Python $python_version: $OUTCOME."
+            echo "It stays unqualified until it is added to QUALIFIED_PROMPT_TOOLKIT_VERSIONS."
+          } | tee -a "$GITHUB_STEP_SUMMARY" > prompt-toolkit-lanes/candidate.txt
+          uv pip freeze > prompt-toolkit-lanes/installed.txt
+
+      - name: Keep the record
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prompt-toolkit-lanes-${{ matrix.os }}
+          path: prompt-toolkit-lanes/
+          if-no-files-found: ignore
+
   # Single stable status check for the whole test matrix, so branch protection
   # doesn't need updating every time the OS/Python matrix changes.
   all-tests-passed:
     name: All Tests Passed
     if: always()
-    needs: [tests, mcp-tests]
+    needs: [tests, mcp-tests, prompt-toolkit-lanes]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any matrix job did not succeed
-        if: needs.tests.result != 'success' || needs.mcp-tests.result != 'success'
+        if: >-
+          needs.tests.result != 'success' || needs.mcp-tests.result != 'success' ||
+          needs.prompt-toolkit-lanes.result != 'success'
         run: exit 1

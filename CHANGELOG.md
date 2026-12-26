@@ -6,6 +6,25 @@
       arguments, shortcuts, aliases, and macros. The server offers one tool, `help`, which answers
       in plain text. It is read-only and disabled by default. The
       [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
+    - **Reserved rows for the bottom toolbar.** With `bottom_toolbar_mode=cmd2.ToolbarMode.AUTO`,
+      the toolbar now has a terminal row of its own, which is withheld from scrolling, on terminals
+      where that is known to work. Command output scrolls above it, so the toolbar is no longer
+      erased and drawn again for each write, which could make it flicker. Elsewhere it is rendered
+      as in 4.5.0, which `LEGACY` always does. `RESERVED` raises a `ValueError` where rows cannot be
+      reserved. Reserved rendering is experimental, and the default is still `OFF`. Rows are
+      reserved only with prompt-toolkit 3.0.53, and only where prompt-toolkit writes with its VT100
+      output, as on Linux and macOS, or its Windows 10 output, as in Windows Terminal and the
+      Windows console host. See
+      [Where Reserved Rendering Is Used](docs/features/prompt.md#where-reserved-rendering-is-used)
+      and the [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar) documentation for details.
+    - Added a `bottom_toolbar_reserved_lines` parameter to `Cmd`, for reserved rendering of a
+      toolbar with up to three lines. The default is `1`, and `0` disables the toolbar. See
+      [Number of Toolbar Lines](docs/features/prompt.md#number-of-toolbar-lines).
+    - With reserved rendering, `Cmd.select()` keeps the toolbar visible while it waits, as
+      `Cmd.read_input()` and `Cmd.read_secret()` do.
+    - With reserved rendering, Ctrl-Z gives the reserved rows back to the shell before the process
+      stops and takes them again when it resumes, and the built-in pager keeps the toolbar visible
+      while it prepares a large first page.
 
 - Bug Fixes
     - Commands which are made by the same function, such as a factory which returns a `do_*`
@@ -14,6 +33,79 @@
     - With the bottom toolbar enabled, the last line of output from a shell command, a pipeline, or
       another program which was given the terminal is no longer erased if it does not end with a
       newline, as in `!printf foo`. What follows, such as the next prompt, starts on a new line.
+    - The built-in pager (used by `Cmd.ppaged()`) now appears at once in reserved toolbar mode. Its
+      first page had waited for the next toolbar refresh, and without a `refresh_interval` did not
+      appear until a key was pressed.
+    - A line of command output left unfinished before `Cmd.ppaged()` opens the built-in pager is no
+      longer deleted in reserved toolbar mode.
+    - The built-in pager now uses the terminal's alternate screen in reserved toolbar mode, as it
+      does in legacy mode. It was drawn over the main screen, and left a page of paged rows, its key
+      summary and a second toolbar row in the scrollback.
+    - In reserved toolbar mode, a page of the built-in pager which fails on its way to the terminal
+      is no longer followed by one drawn over the main screen, where it covered the command's
+      earlier output. When it cannot be known whether the switch to the alternate screen was made,
+      the terminal is sent back to the main screen and the next page switches again.
+    - Command output wider than the terminal wraps in reserved toolbar mode on Windows, as it does
+      in legacy mode. Everything past the last column of such a line was lost.
+    - In reserved toolbar mode, output written while a frame of the built-in pager or a prompt is
+      being prepared no longer leaves that frame, which is never shown, as the one the next frame is
+      compared with. The next frame could draw nothing and leave the screen as it was.
+    - In reserved toolbar mode, output written after such a frame is prepared and before it is shown
+      no longer leaves the cursor recorded where that frame would have put it. The next frame could
+      be drawn in the wrong rows.
+    - The reserved bottom toolbar is drawn as a reverse-video bar, as the toolbar is in legacy mode.
+      It was drawn as plain text. Theme rules for `bottom-toolbar` and `bottom-toolbar.text` now
+      apply to its text as well as to the rest of the row.
+    - Resizing the terminal while a command is printing no longer leaves parts of the toolbar in the
+      command's output in reserved toolbar mode, or has lines of output written over each other. The
+      size of the terminal is now looked at before each write, and the old toolbar is cleared from
+      wherever the terminal has moved it. Output which is still on its way to the terminal at the
+      moment of the resize can be affected.
+    - Background output printed above an active reserved prompt through `run_in_terminal()` or
+      `patch_stdout()` is preserved when the prompt redraws.
+    - Reserved rendering preserves unfinished command output when the main prompt returns by
+      starting the prompt on a fresh line. Trailing control sequences do not count as unfinished
+      output, and a line another program finished during a terminal handoff is not given an extra
+      blank line.
+    - Falling back from reserved rendering during a command restores the native toolbar layout and
+      stdout proxy, so a recovered toolbar remains visible during the command, including when the
+      fallback happens while the command has handed the terminal to another program or while the
+      built-in pager is open. A fallback during paging no longer flashes the command output through
+      the pager, and the pager's exit restores the display even if that exit fails.
+    - Resuming the reserved command display after a terminal handoff preserves the cursor column of
+      unfinished guest output, so later command output continues the same line.
+    - A reserved toolbar started in a terminal below the minimum height now activates when the
+      terminal grows, including during a quiet command.
+    - Reserved bottom toolbars now indicate clipped content with a right-edge ellipsis (`…`). Long
+      lines are truncated without wrapping, and lines beyond the reserved rows are indicated instead
+      of silently hiding content, including when the first line is empty. Trailing whitespace and a
+      trailing newline are not marked, since nothing visible is lost.
+    - Reserved bottom toolbars display control characters in caret notation, as legacy rendering
+      does, instead of sending them to the terminal.
+    - Resizing the terminal while a reserved toolbar is active now reinstalls the reserved rows for
+      the new size and repaints the toolbar at the new bottom row, instead of leaving the renderer
+      wrapping to the old width. A stale toolbar is no longer left behind when the terminal grows.
+    - Command output that does not end in a newline (for example a progress line updated with a
+      carriage return) is no longer erased by a reserved toolbar's redraw, its shutdown, or a
+      terminal resize. The line in progress is preserved and the next write continues it. When
+      shrinking leaves that line in the rows the toolbar takes, the line and its cursor are moved up
+      into the usable region before the toolbar is painted.
+    - Reserved rendering is no longer left suppressed, and the main prompt invisible, when a
+      terminal that shrank below the two-row minimum during a command grows back afterward.
+    - The built-in pager (used by `Cmd.ppaged()`) again displays its content in reserved toolbar
+      mode. It had rendered nothing while still accepting its keys, because the command display's
+      renderer frames were being suppressed.
+    - Command output that does not end in a newline is no longer erased when a command finishes in
+      reserved toolbar mode. The command display's shutdown had cleared the line still in progress.
+    - Resizing the terminal during a quiet command is now detected on its own, through
+      prompt-toolkit's terminal-size poll, instead of only when another event forces a redraw.
+    - Growing the terminal back after it had shrunk below the two-row minimum now reacquires the
+      reserved rows. A 24-to-2-to-24 resize sequence had left reserved rendering inactive.
+
+- Breaking Changes
+    - Replaced `enable_bottom_toolbar` with `bottom_toolbar_mode` in `Cmd.__init__()`. The default,
+      `cmd2.ToolbarMode.OFF`, disables the toolbar. Use `cmd2.ToolbarMode.AUTO` where you previously
+      passed `enable_bottom_toolbar=True`.
 
 ## 4.5.0 (2026-12-22)
 

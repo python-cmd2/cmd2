@@ -324,7 +324,7 @@ def session(session_server, tmp_path) -> Iterator[Session]:
         pytest.param("exit_sigint", 2, True, "sh", "shell", "worker", id="wrapper-stop-and-interrupt-busy-shell-producer"),
         pytest.param("read_input", 0, False, "direct", "command", "main", id="nested-prompt"),
         pytest.param("shell_input", 0, True, "direct", "command", "main", id="shell-input"),
-        pytest.param("direct_input", 0, False, "sh", "command", "main", id="wrapper-direct-input"),
+        pytest.param("direct_input", 0, False, "sh", "command", "main", id="direct-input-with-toolbar-off"),
         pytest.param("direct_input", 0, False, "exec", "command", "main", id="direct-input-in-orphaned-session"),
         pytest.param("interrupts", 0, False, "exec", "command", "main", id="orphaned-job-control"),
     ],
@@ -396,7 +396,7 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
     interrupt_request = tmp_path / "interrupt.request"
     last_result = tmp_path / "last_result"
     application = (
-        "from cmd2 import Cmd\n"
+        "from cmd2 import Cmd, ToolbarMode\n"
         "from cmd2.plugin import CommandFinalizationData\n"
         "import getpass, os, pathlib, signal, threading, time\n"
         "signal.signal(signal.SIGTSTP, signal.SIG_DFL)\n"
@@ -426,10 +426,11 @@ def test_pipeline_stops_with_cmd2_and_returns_terminal(
         "    def record_result(self, data: CommandFinalizationData) -> CommandFinalizationData:\n"
         f"        pathlib.Path({str(last_result)!r}).write_text(repr(self.last_result))\n"
         "        return data\n"
-        "app = App()\n"
+        f"app = App(bottom_toolbar_mode=ToolbarMode.{'OFF' if finish == 'direct_input' else 'RESERVED'})\n"
         "app.register_cmdfinalization_hook(app.record_result)\n"
         "app.prompt = 'TEST> '\n"
         "app.debug = True\n"
+        "app.main_session.bottom_toolbar = 'STATUS'\n"
         f"if {finish in INTERRUPTS!r}:\n"
         "    def interrupt_from_worker():\n"
         f"        request = pathlib.Path({str(interrupt_request)!r})\n"
@@ -657,7 +658,7 @@ def test_pipeline_from_worker_thread_stays_isolated(session) -> None:
     session.quit()
 
 
-def suspend_and_resume(session, command_source, command, waiting, finish) -> None:
+def suspend_and_resume(session, mode, command_source, command, waiting, finish) -> None:
     """Start a command under an interactive bash, stop it with Ctrl-Z, resume it with fg, and let it finish.
 
     The display thread sends the stop signal, which the kernel may hand to the main
@@ -665,18 +666,19 @@ def suspend_and_resume(session, command_source, command, waiting, finish) -> Non
     before the job has stopped, the shell puts its own modes back on fg, and every
     cursor-position query afterwards is echoed as ^[[row;colR.
 
+    :param mode: the bottom toolbar mode to run the application with
     :param command_source: source of the application's ``do_`` method for the command
     :param command: the command to type
     :param waiting: returns whether the screen it is given shows the command waiting
     :param finish: given ``send``, makes the waiting command finish
     """
     session.start(
-        "from cmd2 import Cmd\n"
+        "from cmd2 import Cmd, ToolbarMode\n"
         "class App(Cmd):\n"
         f"{command_source}"
         # A refreshing toolbar, as in the examples: its periodic redraws are what turn a cooked terminal into a stream of
         # echoed cursor reports.
-        "app = App(enable_bottom_toolbar=True, refresh_interval=0.02)\n"
+        f"app = App(bottom_toolbar_mode=ToolbarMode.{mode.upper()}, refresh_interval=0.02)\n"
         "app.prompt = 'TEST> '\n"
         "app.main_session.bottom_toolbar = 'STATUS'\n"
         "app.cmdloop()\n"
@@ -703,7 +705,8 @@ def suspend_and_resume(session, command_source, command, waiting, finish) -> Non
     session.quit()
 
 
-def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, session) -> None:
+@pytest.mark.parametrize("mode", ["reserved", "legacy"])
+def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, session, mode) -> None:
     """Ctrl-Z while a command runs under the toolbar, then fg, must leave the terminal raw.
 
     The command keeps printing, and the display asks the terminal where its cursor is as it
@@ -716,6 +719,7 @@ def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, session) -> N
 
     suspend_and_resume(
         session,
+        mode,
         "    def do_wait(self, statement):\n"
         "        import os, time\n"
         f"        while not os.path.exists({str(release)!r}):\n"
@@ -727,10 +731,12 @@ def test_command_resumes_with_raw_terminal_after_suspend(tmp_path, session) -> N
     )
 
 
-def test_pager_resumes_with_raw_terminal_after_suspend(session) -> None:
+@pytest.mark.parametrize("mode", ["reserved", "legacy"])
+def test_pager_resumes_with_raw_terminal_after_suspend(session, mode) -> None:
     """Ctrl-Z in the built-in pager, then fg, must bring the pager back, not echoed cursor reports."""
     suspend_and_resume(
         session,
+        mode,
         "    def do_page(self, statement):\n        self.ppaged('\\n'.join(f'line {n:04d}' for n in range(400)))\n",
         "page",
         lambda screen: any("q: quit" in line for line in screen.display),
@@ -739,8 +745,9 @@ def test_pager_resumes_with_raw_terminal_after_suspend(session) -> None:
     )
 
 
+@pytest.mark.parametrize("mode", ["off", "reserved"])
 @pytest.mark.parametrize("parent_delay", [False, True])
-def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, session, parent_delay) -> None:
+def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, session, mode, parent_delay) -> None:
     """A pager such as less puts the terminal in raw mode as it starts, before reading its pipe.
 
     It has to own the terminal by then. A background tcsetattr() stops it with SIGTTOU, and
@@ -775,7 +782,7 @@ def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, session, par
     )
     session.start(
         "import pathlib, time\n"
-        "from cmd2 import Cmd, utils\n"
+        "from cmd2 import Cmd, ToolbarMode, utils\n"
         # The pipeline's first wait is cmd2's 0.2s startup check. Hold it open until the pager has reported, so the test does
         # not race that timer on a busy CI runner: what it checks is that the pager owns the terminal throughout the check,
         # however slowly it starts.
@@ -795,8 +802,9 @@ def test_pipeline_pager_can_set_terminal_modes_at_startup(tmp_path, session, par
         "        time.sleep(0.1)\n"
         "        return start_job_control(reader)\n"
         "    utils.ProcReader._manage_terminal = late_job_control\n"
-        "app = Cmd()\n"
+        f"app = Cmd(bottom_toolbar_mode=ToolbarMode.{mode.upper()})\n"
         "app.prompt = 'TEST> '\n"
+        "app.main_session.bottom_toolbar = 'STATUS'\n"
         "app.cmdloop()\n",
     )
     session.command(f"help -v | {PYTHON} {shlex.quote(str(pager))}")

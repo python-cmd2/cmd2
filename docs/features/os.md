@@ -82,6 +82,9 @@ scrollback to read or copy afterwards. The default external pager on POSIX syste
 leaves the last page it showed. Applications whose users rely on that can set
 `self.use_builtin_pager = False`, as [External pagers](#external-pagers) describes.
 
+Where the toolbar has [reserved rows](./prompt.md#enabling-the-toolbar), a line which earlier output
+left unfinished is ended before the pager opens, and later output starts on a new line.
+
 | Keys                               | Action                                            |
 | ---------------------------------- | ------------------------------------------------- |
 | `Space`, `PageDown`, `f`, `Ctrl-F` | Forward one page                                  |
@@ -194,6 +197,8 @@ pager opens its own display as needed and shows the toolbar if enabled. Even wit
   main prompt, `read_input()`, `read_secret()`, or `select()`.
 - **The application has suspended the toolbar.** [cmd2.Cmd.suspend_bottom_toolbar][] also prevents
   the built-in pager from opening its own display, even without a toolbar.
+- **Rows are reserved for the toolbar, and the command toolbar is not running.** This can happen
+  when another thread calls `ppaged()` between two commands.
 - **The terminal uses a [plain prompt](./prompt.md#commands-that-take-over-the-terminal).** This
   includes terminals where `prompt-toolkit` treats `TERM=dumb` or `TERM=unknown` as a signal to
   avoid cursor movement.
