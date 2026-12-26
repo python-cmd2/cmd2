@@ -140,14 +140,21 @@ class Settable:
         :param completer: completion function that provides choices for this argument
         """
         if val_type is bool:
-            from .completion import Choices
-
-            def get_bool_choices(_cmd2_self: CmdOrSet) -> Choices:
-                """Tab complete lowercase boolean values."""
-                return Choices.from_values(["true", "false"])
-
             val_type = to_bool
-            choices_provider = get_bool_choices
+
+            # Only provide the default true/false completion when the caller
+            # did not supply their own completion setting. Overwriting a
+            # caller's choices_provider would silently discard it, and
+            # adding one alongside choices or a completer would create a
+            # combination which completion rejects.
+            if choices is None and choices_provider is None and completer is None:
+                from .completion import Choices
+
+                def get_bool_choices(_cmd2_self: CmdOrSet) -> Choices:
+                    """Tab complete lowercase boolean values."""
+                    return Choices.from_values(["true", "false"])
+
+                choices_provider = get_bool_choices
 
         self.name = name
         self.val_type = val_type

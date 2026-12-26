@@ -143,6 +143,38 @@ def test_settable_choices_remain_mutable() -> None:
     assert obj.value == "second"
 
 
+def test_bool_settable_keeps_caller_completion_settings() -> None:
+    obj = SimpleNamespace(flag=True)
+
+    def choices_provider(_cmd2_self: object) -> object:
+        return None
+
+    def completer(*_args: object) -> object:
+        return None
+
+    # A caller's choices_provider must not be replaced by the default
+    # true/false provider.
+    setting = cu.Settable("flag", bool, "Flag", obj, choices_provider=choices_provider)
+    assert setting.choices_provider is choices_provider
+
+    # The default provider must not be added alongside choices or a
+    # completer, since completion rejects those combinations.
+    setting = cu.Settable("flag", bool, "Flag", obj, choices=[True, False])
+    assert setting.choices == [True, False]
+    assert setting.choices_provider is None
+
+    setting = cu.Settable("flag", bool, "Flag", obj, completer=completer)
+    assert setting.completer is completer
+    assert setting.choices_provider is None
+
+    # Control: with no completion setting of their own, a bool settable
+    # still gets the default true/false provider and to_bool conversion.
+    setting = cu.Settable("flag", bool, "Flag", obj)
+    assert setting.choices_provider is not None
+    setting.value = "false"
+    assert obj.flag is False
+
+
 @pytest.fixture
 def stdout_sim():
     return cu.StdSim(sys.stdout, echo=True)
