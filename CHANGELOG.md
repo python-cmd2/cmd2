@@ -8,9 +8,9 @@
       [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
 
 - Bug Fixes
-    - A `bool` `Settable` no longer replaces a caller-supplied `choices_provider` with the
-      default true/false provider, nor adds that provider alongside caller-supplied `choices`
-      or a `completer`, which completion of the `set` value would reject.
+    - A `bool` `Settable` no longer replaces a caller-supplied `choices_provider` with the default
+      true/false provider, nor adds that provider alongside caller-supplied `choices` or a
+      `completer`, which completion of the `set` value would reject.
     - Commands which are made by the same function, such as a factory which returns a `do_*`
       function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
       of whichever of them was used first.
