@@ -5,10 +5,12 @@ are: where the region ends, how short a terminal may be, that the rows are given
 back together, and that each line of the toolbar stays on the row which is its own.
 """
 
+import itertools
 import re
 import signal
 import sys
 import threading
+import time
 from unittest import mock
 
 import pyte
@@ -18,10 +20,11 @@ from prompt_toolkit.shortcuts import PromptSession
 
 from cmd2 import command_toolbar
 from cmd2 import rich_utils as ru
+from cmd2.toolbar import prompt_toolkit_bridge
 from cmd2.toolbar_mode import ToolbarMode
 
 from .support import ApplicationHarness
-from .test_integration_terminal import EmulatedTerminal, resize, run_pager, wait_for
+from .test_integration_terminal import EmulatedTerminal, OnePlace, resize, run_pager, wait_for
 
 COUNTS = [1, 2, 3]
 
@@ -416,6 +419,115 @@ class TestResizedBetweenWrites:
                 patched.setattr(terminal, "physical_size", mock.Mock(side_effect=OSError("no size")))
                 rows.write("still here\n")
             assert "still here" in rows.shown
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+class TestDraggedDuringOutput:
+    """The edge of the window is dragged while a command prints, and only some of the steps are told of.
+
+    iTerm2 resizes its screen at each step, which sets the scroll region back to the whole screen. It
+    tells the application no more often than every 0.2 seconds, and the terminal has its old size until then.
+    """
+
+    DRAGS = (
+        [(23, 80), (22, 80), (21, 80), (20, 80)],
+        [(25, 80), (26, 80), (27, 80), (28, 80)],
+        [(24, 78), (24, 76), (24, 74), (24, 72)],
+        [(24, 82), (24, 84), (24, 86), (24, 88)],
+    )
+
+    @staticmethod
+    def drag_on(rows: Rows, height: int, width: int) -> None:
+        """Make one more step which nothing tells of."""
+        rows.terminal.screen.resize(lines=height, columns=width)
+        rows.terminal.screen.set_margins()
+
+    @pytest.mark.parametrize("drag", DRAGS, ids=["shorter", "taller", "narrower", "wider"])
+    @pytest.mark.parametrize("writes", [["{}\n"], ["{}", "\n"], ["{}\n{}\n{}\n"]], ids=["lines", "ends apart", "several"])
+    @pytest.mark.parametrize("back", [False, True], ids=["", "rows come back"])
+    def test_no_line_is_written_over_the_toolbar(self, make_rows, lines, drag, writes, back) -> None:
+        rows = make_rows(lines)
+        rows.terminal.screen.brings_rows_back = back
+        # To the right of all that the command prints, which would hide it otherwise
+        rows.content = "\n".join(name.rjust(60) for name in rows.names)
+        numbers = itertools.count()
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+
+            def write_some() -> None:
+                for _ in range(4):
+                    for write in writes:
+                        rows.write(re.sub("{}", lambda _: f"out {next(numbers)}", write))
+
+            for _ in range(8):
+                write_some()
+            rows.resize(*drag[0])
+            assert wait_for(lambda: rows.band == rows.content.split("\n"))
+            for step in drag[1:]:
+                self.drag_on(rows, *step)
+                write_some()
+                # It is drawn again with the output, and not some time after it
+                assert rows.band == rows.content.split("\n")
+            rows.resize(*drag[-1])
+            write_some()
+            assert wait_for(lambda: rows.band == rows.content.split("\n"))
+            assert rows.terminal.screen.margins == pyte.screens.Margins(0, drag[-1][0] - lines - 1)
+            shown = [row for row in rows.scrolled_off + rows.shown[:-lines] if row]
+            assert shown == [f"out {number}" for number in range(next(numbers))]
+
+    def test_output_is_written_even_if_the_toolbar_cannot_be_drawn_again(self, make_rows, monkeypatch, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.resize(23)
+            failing = mock.Mock(side_effect=OSError("no toolbar"))
+            with monkeypatch.context() as patched:
+                patched.setattr(rows.app.reserved_toolbar.bridge, "_band_lost_handler", failing)
+                rows.write("still here\n")
+            assert failing.called
+            assert "still here" in rows.shown
+            assert wait_for(lambda: rows.is_reserved(23))
+
+    @pytest.mark.parametrize(
+        "pieces",
+        [["\x1b[3", "1mred\x1b[0m\n"], list("\x1b[31mred\x1b[0m\n"), ["\x1b[3", "1mr\x1b7old", "\x1b8ed\x1b[K\n"]],
+        ids=["halves", "bytes", "and saves the cursor"],
+    )
+    def test_a_color_which_comes_in_pieces_stays_whole(self, make_rows, lines, pieces) -> None:
+        rows = make_rows(lines)
+        rows.terminal.screen.savepoints = OnePlace()
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.resize(23)
+            for piece in pieces:
+                rows.write(piece)
+            assert "red" in rows.shown
+
+    @pytest.mark.parametrize("noticed", ["earlier", "by the write"])
+    def test_the_cursor_which_the_command_saved_is_left_alone(self, make_rows, lines, noticed) -> None:
+        """Taking the rows again takes the place of it, and the command is still to go back to it."""
+        rows = make_rows(lines)
+        rows.terminal.screen.savepoints = OnePlace()
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            if noticed == "earlier":
+                rows.resize(23)
+                assert wait_for(lambda: rows.is_reserved(23))
+            else:
+                resize(rows.harness, rows.terminal, 23, 80)
+            rows.write("step \x1b71")
+            assert rows.terminal.screen.margins == pyte.screens.Margins(0, 23 - lines - 1)
+            for step in (2, 3, 4):
+                rows.write(f"\x1b8{step}")
+            assert "step 4" in rows.shown
+
+    def test_output_is_as_the_command_wrote_it_once_the_drag_is_over(self, make_rows, monkeypatch, lines) -> None:
+        now = time.monotonic()
+        monkeypatch.setattr(prompt_toolkit_bridge, "monotonic", lambda: now)
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.resize(23)
+            assert wait_for(lambda: rows.is_reserved(23))
+            now += 1
+            written = len(rows.terminal.getvalue())
+            rows.write("one\n")
+            assert rows.terminal.getvalue()[written:] == "one\n"
 
 
 @pytest.mark.parametrize("lines", COUNTS)

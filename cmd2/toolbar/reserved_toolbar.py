@@ -236,6 +236,7 @@ class ReservedToolbar:
                 default_style="class:bottom-toolbar",
                 text_style="class:bottom-toolbar class:bottom-toolbar.text",
             )
+            self._bridge.set_band_lost_handler(self._painter.repaint)
             # Strict on the way in: a band that cannot be painted at all is a reservation
             # that cannot be established, and the rollback below hands the terminal back
             # rather than leaving the caller with rows nothing can draw in. Once established,
