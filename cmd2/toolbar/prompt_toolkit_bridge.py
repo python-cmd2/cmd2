@@ -344,7 +344,7 @@ class PromptToolkitBridge:
             # The renderer's cursor is likewise where the dropped frame would have left it.
             # The next frame moves from there, so it goes back to where it was before.
             self._renderer._cursor_pos = dropped.cursor_before
-        if self._display.band_may_be_lost and not self._command_saved_the_cursor and not self._sequence_start:
+        if self._display.band_may_be_lost and not self.toolbar_has_to_wait:
             # What cannot be done now is done with the next frame
             with suppress(Exception):
                 self._display.renew_region()
@@ -358,15 +358,19 @@ class PromptToolkitBridge:
         return self._unfinished_command_output
 
     @property
-    def command_saved_the_cursor(self) -> bool:
-        """Whether the command which runs may still go back to where it saved the cursor.
+    def toolbar_has_to_wait(self) -> bool:
+        """Whether painting the toolbar now would damage what the command which runs writes.
 
-        A terminal keeps one saved cursor, and painting the toolbar takes the place of it. How often
-        the command goes back to it cannot be known, so this holds until a prompt or another
-        program has the terminal, or it is resized. Going back once does not end it: a script saves the cursor once,
-        and goes back for each step of the progress which it shows.
+        It may still go back to where it saved the cursor. A terminal keeps one saved cursor, and
+        painting the toolbar takes the place of it. How often the command goes back to it cannot be
+        known, so this holds until a prompt or another program has the terminal, or it is resized.
+        Going back once does not end it: a script saves the cursor once, and goes back for each step
+        of the progress which it shows.
+
+        Or it has written only the start of a sequence, and what comes next has to be the rest of it.
+        Anything else ends the sequence, and the terminal then shows the rest as text.
         """
-        return self._command_saved_the_cursor
+        return self._command_saved_the_cursor or bool(self._sequence_start)
 
     def forget_unfinished_command_output(self) -> None:
         """Drop the verdict about a line in progress: the cursor is no longer where it left it.
@@ -434,8 +438,8 @@ class PromptToolkitBridge:
         # What cannot be done now is done by the next frame. It is not the command's to fail for.
         with suppress(Exception):
             self.reconfigure_if_resized()
-            saves_cursor = self._command_saved_the_cursor or _CURSOR_SAVE.search(data)
-            if monotonic() < self._may_be_resized_until and not saves_cursor and not self._sequence_start:
+            has_to_wait = self.toolbar_has_to_wait or _CURSOR_SAVE.search(data)
+            if monotonic() < self._may_be_resized_until and not has_to_wait:
                 self._display.clear_band_for_output()
 
     def finish_command_output(self) -> None:
@@ -878,8 +882,9 @@ class PromptToolkitBridge:
         the reservation must be reacquired, so a released-but-leased display is remeasured here
         too, distinct from a display whose loop has ended and holds no lease at all.
         """
-        geometry = self._display.geometry
         with self._lock.transaction("resize"):
+            # Read in here: whoever had the lock can have dealt with the same resize
+            geometry = self._display.geometry
             if geometry is None:
                 # Released owner: the loop has ended and there is nothing to reacquire. A
                 # display still holding its lease is only temporarily below the floor, and

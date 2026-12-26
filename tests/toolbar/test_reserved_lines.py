@@ -11,6 +11,8 @@ import signal
 import sys
 import threading
 import time
+from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pyte
@@ -436,6 +438,13 @@ class TestDraggedDuringOutput:
         [(24, 82), (24, 84), (24, 86), (24, 88)],
     )
 
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch) -> SimpleNamespace:
+        """Time stands still, so that all of a test is soon after its resize, however slow the computer is."""
+        clock = SimpleNamespace(now=time.monotonic())
+        monkeypatch.setattr(prompt_toolkit_bridge, "monotonic", lambda: clock.now)
+        return clock
+
     @staticmethod
     def drag_on(rows: Rows, height: int, width: int) -> None:
         """Make one more step which nothing tells of."""
@@ -498,6 +507,7 @@ class TestDraggedDuringOutput:
             rows.resize(23)
             for piece in pieces:
                 rows.write(piece)
+                rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
             assert "red" in rows.shown
 
     @pytest.mark.parametrize("noticed", ["earlier", "by the write"])
@@ -517,14 +527,32 @@ class TestDraggedDuringOutput:
                 rows.write(f"\x1b8{step}")
             assert "step 4" in rows.shown
 
-    def test_output_is_as_the_command_wrote_it_once_the_drag_is_over(self, make_rows, monkeypatch, lines) -> None:
-        now = time.monotonic()
-        monkeypatch.setattr(prompt_toolkit_bridge, "monotonic", lambda: now)
+    def test_a_resize_is_not_acted_on_again_by_a_thread_which_had_to_wait(self, make_rows, monkeypatch, lines) -> None:
+        """The display's thread notices a resize too, and can get its turn once the command has saved the cursor."""
+        rows = make_rows(lines)
+        rows.terminal.screen.savepoints = OnePlace()
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            bridge = rows.app.reserved_toolbar.bridge
+            transaction = bridge._lock.transaction
+            waits = iter([True])
+
+            def let_the_command_go_first(operation: str, **kwargs: Any) -> Any:
+                if operation == "resize" and next(waits, False):
+                    resize(rows.harness, rows.terminal, 23, 80)
+                    rows.write("step \x1b71")
+                return transaction(operation, **kwargs)
+
+            monkeypatch.setattr(bridge._lock, "transaction", let_the_command_go_first)
+            bridge.reconfigure_if_resized()
+            rows.write("\x1b82")
+            assert "step 2" in rows.shown
+
+    def test_output_is_as_the_command_wrote_it_once_the_drag_is_over(self, make_rows, clock, lines) -> None:
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
             rows.resize(23)
             assert wait_for(lambda: rows.is_reserved(23))
-            now += 1
+            clock.now += 1
             written = len(rows.terminal.getvalue())
             rows.write("one\n")
             assert rows.terminal.getvalue()[written:] == "one\n"
