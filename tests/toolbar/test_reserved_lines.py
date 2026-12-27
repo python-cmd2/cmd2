@@ -670,6 +670,8 @@ class TestLinesInPieces:
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
             with rows.app.suspend_bottom_toolbar():
                 rows.terminal.write("g" * 20)
+            # Output does not wait until the terminal has said where that line ends, but this test is about what follows
+            assert rows.app._command_toolbar._line_is_known.wait(5)
             for at in range(0, len(text), 10):
                 rows.write(text[at : at + 10])
                 rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
