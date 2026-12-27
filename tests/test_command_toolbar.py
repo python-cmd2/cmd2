@@ -3470,11 +3470,13 @@ def test_command_which_ends_on_another_thread_leaves_the_terminal_to_a_stuck_dis
 def test_suspension_does_not_wait_for_good_for_a_pager_which_cannot_close(toolbar_app, monkeypatch) -> None:
     """A pager closes on the display's thread, which a toolbar callback that does not return holds."""
     app, _, _ = toolbar_app
-    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.05)
+    wait = app._pager_condition.wait_for
     with app._command_toolbar_context():
         display = app._command_toolbar
         another_thread = -1
         display._paging.append(another_thread)
+        # Only the wait for the pager is cut short. The display does stop, in its own time.
+        monkeypatch.setattr(app._pager_condition, "wait_for", lambda closed, timeout=None: wait(closed, timeout and 0.01))
         with app.suspend_bottom_toolbar():
             assert not display.app.is_running
         display._paging.remove(another_thread)
@@ -5925,12 +5927,13 @@ def test_a_display_which_comes_back_too_late_does_not_share_the_terminal(toolbar
             blocked.set()
         return False
 
-    if not returns:
-        monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
     try:
         with app._command_toolbar_context():
             display = app._command_toolbar
             with app.suspend_bottom_toolbar():
+                # Not before the display has stopped, which it does in its own time
+                if not returns:
+                    monkeypatch.setattr(command_toolbar, "_SHUTDOWN_TIMEOUT", 0.01)
                 app.main_session.bottom_toolbar = blocking_toolbar
                 monkeypatch.setattr(display._ready, "wait", expired)
             assert "did not start within" in capsys.readouterr().err

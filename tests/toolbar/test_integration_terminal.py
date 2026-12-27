@@ -908,6 +908,8 @@ class TestDraggedWindow:
         harness.app.main_session.bottom_toolbar = "\n".join(["STATUS"] * lines)
         terminal.screen.brings_rows_back = brings_rows_back
         ui = harness.app.main_session.app
+        # On a slow computer it would ask for the cursor again, of a terminal which is not reading
+        ui.terminal_size_polling_interval = None
         answer, read = terminal.screen.write_process_input, terminal.write
         unread: list[str] = []
         errors: list[BaseException] = []
