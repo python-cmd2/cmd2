@@ -699,7 +699,8 @@ class TestLinesInPieces:
         before = ui.min_redraw_interval
         with rows.app._reserved_toolbar_context():
             with rows.app._command_toolbar_context():
-                assert ui.min_redraw_interval == command_toolbar._SHORTEST_REFRESH
+                # It is longer by now if the first frame took long
+                assert ui.min_redraw_interval >= command_toolbar._SHORTEST_REFRESH
             assert ui.min_redraw_interval == before
 
     @pytest.mark.parametrize(
@@ -726,8 +727,8 @@ class TestLinesInPieces:
         ui = rows.app.main_session.app
 
         def slow() -> str:
-            end = time.thread_time() + 0.02
-            while time.thread_time() < end:
+            processor, clock = time.thread_time() + 0.02, time.perf_counter() + 0.02
+            while time.thread_time() < processor or time.perf_counter() < clock:
                 pass
             return "BAR 1"
 
@@ -740,6 +741,28 @@ class TestLinesInPieces:
             # Nor is it measured while a prompt is drawn
             assert rows.read_prompt() == "next"
             assert ui.min_redraw_interval == before
+
+    def test_a_fast_toolbar_is_not_slow_where_the_processor_s_time_is_counted_in_large_steps(
+        self, make_rows, monkeypatch
+    ) -> None:
+        """Windows counts it in steps of 1/64 second, and any frame can be the one in which it goes on by one."""
+        rows = make_rows(1)
+        steps = itertools.count()
+        spent: list[float] = []
+
+        def record(seconds: float, *_: Any) -> float:
+            spent.append(seconds)
+            return command_toolbar._SHORTEST_REFRESH
+
+        monkeypatch.setattr(command_toolbar, "_redraw_interval", record)
+        monkeypatch.setattr(command_toolbar.time, "thread_time", lambda: next(steps) / 64)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            for _ in range(5):
+                seen = len(spent)
+                rows.write("output\n")
+                assert wait_for(lambda seen=seen: len(spent) > seen)
+        # The first is what the display starts with
+        assert min(spent[1:]) < 1 / 64
 
     def test_a_toolbar_which_prints_is_not_asked_for_again_because_of_that(self, make_rows) -> None:
         rows = make_rows(1)

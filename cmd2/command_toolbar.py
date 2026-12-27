@@ -804,15 +804,17 @@ class CommandToolbar:
         :param stack: undoes this as the display stops
         :param own_interval: the shortest time between two redraws which the application has set, if any
         """
-        began = 0.0
+        began = began_on_processor = 0.0
 
         def frame_begins(_app: Application[str]) -> None:
-            nonlocal began
-            began = time.thread_time()
+            nonlocal began, began_on_processor
+            began, began_on_processor = time.perf_counter(), time.thread_time()
 
         def frame_ends(app: Application[str]) -> None:
-            # Of the processor's time, since that is what the command goes without
-            app.min_redraw_interval = _redraw_interval(time.thread_time() - began, app.refresh_interval, own_interval)
+            # What the command goes without is the processor's time. That can be counted in steps much longer than a
+            # frame, as on Windows, but is never more than the time which has passed.
+            spent = min(time.perf_counter() - began, time.thread_time() - began_on_processor)
+            app.min_redraw_interval = _redraw_interval(spent, app.refresh_interval, own_interval)
 
         self.app.before_render += frame_begins
         stack.callback(self.app.before_render.remove_handler, frame_begins)
