@@ -504,7 +504,7 @@ class TestFirstPaint:
 
 class TestStartupFailure:
     def test_a_failed_first_paint_leaves_no_reservation_behind(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Review finding: __enter__ raising means __exit__ never runs, so start must roll back."""
+        """``__enter__`` raising means ``__exit__`` never runs, so start must undo what it did."""
 
         def boom(self: Any, prepared: Any) -> bool:
             raise OSError("terminal went away")
@@ -564,7 +564,7 @@ class TestStartupFailure:
 
 class TestRestorationOwnership:
     def test_the_renderer_gets_its_own_original_output_back(self) -> None:
-        """Review finding: the renderer's output need not be the application's."""
+        """The renderer's output need not be the application's."""
         harness = Harness()
         try:
             other = Vt100_Output(TtyStringIO(), lambda: Size(rows=24, columns=80))
@@ -579,7 +579,7 @@ class TestRestorationOwnership:
             harness.close()
 
     def test_a_filter_installed_while_reserved_survives_teardown(self) -> None:
-        """Review finding: restoring unconditionally discards whatever replaced ours."""
+        """Putting the original back regardless would discard whatever has replaced ours."""
         harness = Harness()
         try:
             container = native_toolbar_container(harness.session)
@@ -633,7 +633,7 @@ class PartialWriteStream(TtyStringIO):
 
 class TestPartialStartupPaint:
     def test_a_half_written_first_paint_leaves_no_state_behind(self) -> None:
-        """Review finding: rollback released the margins over a cursor still in the band."""
+        """The cursor can still be in the band then, and has to leave it before the region is released."""
         harness = Harness()
         try:
             harness.stream = PartialWriteStream()

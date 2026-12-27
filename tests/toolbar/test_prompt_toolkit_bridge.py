@@ -1,9 +1,8 @@
 """Tests for preparing, committing and recovering renderer frames.
 
-Several of these are the named regressions from design section 13.2. The property underneath
-all of them is that a frame the terminal never received must never become the baseline the
-next frame is diffed against: upstream advances its own state while it renders, so discarding
-the *output* is only half of discarding the frame.
+The property underneath many of them is that a frame the terminal never received must never
+become the baseline the next frame is diffed against: upstream advances its own state while it
+renders, so discarding the *output* is only half of discarding the frame.
 
 The renderer here is a real prompt-toolkit renderer driving a real application, so the
 recorded operations and the flags left behind are the ones production would see.
@@ -154,7 +153,7 @@ class TestPreparation:
         assert harness.written() == ""
 
     def test_render_callbacks_run_before_terminal_commit(self) -> None:
-        """Named test 13.2: layout and style callbacks must not run inside the transaction."""
+        """Layout and style callbacks are application code, and must not run while the terminal is held."""
         seen: list[object] = []
 
         def content() -> str:
@@ -203,8 +202,8 @@ class TestPreparation:
 
 class TestCommitValidation:
     def test_stale_prepared_frame_never_becomes_diff_baseline(self) -> None:
-        """Named test 13.2: intervening output drops the batch without emitting it, and the
-        screen the uncommitted frame advanced to never becomes the next frame's baseline."""
+        """Output written in between drops the batch without emitting it, and the screen the
+        uncommitted frame advanced to never becomes the next frame's baseline."""
         harness = Harness()
         assert harness.render() is True
         committed = harness.renderer._last_screen
@@ -265,7 +264,7 @@ class TestCommitValidation:
         assert harness.bridge.needs_resynchronization is False
 
     def test_uncommitted_frame_metadata_is_not_dispatched(self) -> None:
-        """Named test 13.2: provisional handlers and windows stay invisible until commit."""
+        """The handlers and windows of a prepared frame are provisional, and unused until it is committed."""
         harness = Harness()
         assert harness.bridge.can_dispatch_input is True
         prepared = harness.prepare()
@@ -279,7 +278,7 @@ class TestCommitValidation:
 
 class TestPartialCommitFailure:
     def test_partial_commit_failure_does_not_replay_frame(self) -> None:
-        """Named test 13.2: some bytes are already out; replaying would duplicate them."""
+        """Some of its bytes are already out, and writing it again would duplicate them."""
         harness = Harness()
         prepared = harness.prepare()
         assert prepared is not None
@@ -453,7 +452,7 @@ class TestPartialCommitFailure:
 
 class TestRecovery:
     def test_discarded_frame_resynchronizes_terminal_modes(self) -> None:
-        """Named test 13.2: a latched flag never re-emits its sequence on its own."""
+        """The renderer remembers a mode as set, and never sends its sequence again on its own."""
         harness = Harness()
         prepared = harness.prepare()
         assert prepared is not None
@@ -484,7 +483,7 @@ class TestRecovery:
         assert "hello" in harness.written()
 
     def test_discarded_frame_recovers_current_prompt_origin(self) -> None:
-        """Named test 13.2: intervening output scrolled the prompt; the stale cursor is wrong."""
+        """Output written in between scrolled the prompt, so where the renderer left the cursor is wrong."""
         harness = Harness()
         prepared = harness.prepare()
         assert prepared is not None
@@ -574,7 +573,7 @@ class TestRecovery:
         assert calls == []
 
     def test_the_narrow_reset_names_fields_this_prompt_toolkit_has(self) -> None:
-        """A version contract: a renamed upstream field must fail here, not silently do nothing."""
+        """A field which prompt-toolkit renames must fail here, not silently do nothing."""
         harness = Harness()
         for name in (
             "_last_screen",
@@ -593,7 +592,7 @@ class TestRecovery:
 
 class TestInvalidationCoalescing:
     def test_repeated_invalidation_yields_to_managed_output(self) -> None:
-        """Named test 13.2: contention coalesces into one redraw and does not spin."""
+        """Many writes in a row lead to one redraw, not to one each."""
         harness = Harness()
         scheduled: list[int] = []
         harness.bridge.set_redraw_scheduler(lambda: scheduled.append(1))
@@ -634,7 +633,7 @@ class TestCursorPositionReports:
         ("reserved", "row", "upstream_height"), [(1, 24, 0), (2, 23, 0), (2, 24, -1), (3, 22, 0), (3, 23, -1), (3, 24, -2)]
     )
     def test_cpr_in_reserved_band_is_rejected(self, reserved: int, row: int, upstream_height: int) -> None:
-        """Named test 13.1: the upstream formula gives zero at U+1 and negative below it."""
+        """prompt-toolkit counts the rows from the cursor down: none on the band's first row, fewer than none below."""
         harness = Harness(rows=24, reserved_rows=reserved)
         harness.bridge.request_cursor_position()
         assert (24 - reserved) - row + 1 == upstream_height
@@ -771,7 +770,7 @@ class TestCursorPositionReports:
         assert harness.renderer._min_available_height == 0
 
     def test_a_stale_generation_reply_cannot_satisfy_a_newer_request(self) -> None:
-        """Named test 13.2: replies correlate by order, and the wire carries no generation."""
+        """A reply does not say which request it answers. They are matched by their order."""
         harness = Harness()
         harness.bridge.request_cursor_position()
         harness.size = Size(rows=12, columns=40)
@@ -1003,9 +1002,9 @@ class TestBookkeeping:
         assert harness.prepare() is None
 
 
-class TestReviewRegressions:
+class TestStaleState:
     def test_a_batch_prepared_against_a_stale_size_is_not_committed(self, monkeypatch: Any) -> None:
-        """Review finding 1: facts and generations must describe the same terminal."""
+        """The size a frame was prepared for and its generation must describe the same terminal."""
         harness = Harness(rows=24)
         capture = PreflightFacts.capture
 
@@ -1024,7 +1023,7 @@ class TestReviewRegressions:
         assert harness.written() == ""
 
     def test_a_frame_is_not_committed_while_recovery_is_owed(self) -> None:
-        """Review finding 1: an invalidated preparation must not become committable.
+        """A preparation which has been invalidated must not become committable.
 
         Owing a recovery retires the frame in flight, and that retirement is the single
         mechanism commit checks -- so this asserts it happened, not only that the commit was
@@ -1048,7 +1047,7 @@ class TestReviewRegressions:
         assert harness.bridge.commit(prepared) is False
 
     def test_input_cannot_be_dispatched_while_a_frame_is_being_prepared(self) -> None:
-        """Review finding 2: the renderer's state is provisional from the first callback on."""
+        """The renderer's state is provisional from the first callback on."""
         seen: list[bool] = []
         harness = Harness(content=lambda: seen.append(harness.bridge.can_dispatch_input) or "hello")
         harness.prepare()
@@ -1056,7 +1055,7 @@ class TestReviewRegressions:
         assert not any(seen)
 
     def test_a_recursive_preparation_is_refused(self) -> None:
-        """Review finding 2: two provisional frames would both claim the renderer's state."""
+        """Two provisional frames would both claim the renderer's state."""
         recursive: list[Any] = []
 
         def content() -> str:
@@ -1153,7 +1152,7 @@ class TestReviewRegressions:
         assert "\x1b[7;1H" in harness.written()
 
     def test_a_resize_below_the_floor_and_back_reacquires_the_reservation(self) -> None:
-        """Review finding: a terminal shrunk below the two-row floor is released but still
+        """A terminal shrunk below the two-row floor is released but still
         leased. When it grows back, a render must remeasure and reacquire, not give up because
         the geometry is momentarily gone."""
         harness = Harness(rows=24)
@@ -1177,7 +1176,7 @@ class TestReviewRegressions:
         assert harness.display.geometry is None
 
     def test_recovery_refuses_an_anchor_outside_the_usable_region(self) -> None:
-        """Review finding 5: a shrunken terminal makes a remembered row point into the band."""
+        """A shrunken terminal makes a remembered row point into the band."""
         harness = Harness(rows=24)
         harness.bridge.set_prompt_anchor(20)
         harness.resize(12)
@@ -1257,9 +1256,9 @@ class RetiringLock:
         self._lock.release()
 
 
-class TestReviewRegressionsRoundTwo:
+class TestStaleOriginsAndRetiredFrames:
     def test_a_managed_write_without_an_origin_forgets_the_old_one(self) -> None:
-        """Review finding 1: the output moved the cursor, so the remembered row is stale."""
+        """The output moved the cursor, so the remembered row is stale."""
         harness = Harness()
         harness.render()
         assert harness.bridge.prompt_anchor == 1
@@ -1276,7 +1275,7 @@ class TestReviewRegressionsRoundTwo:
         assert harness.bridge.prompt_anchor is None
 
     def test_a_frame_prepared_after_emission_stopped_is_not_published(self) -> None:
-        """Review finding 2: stopping is not the same state as owing a recovery."""
+        """Stopping is not the same state as owing a recovery."""
 
         def content() -> str:
             harness.bridge.stop_reserved_emission(OSError("terminal went away"))
@@ -1288,7 +1287,7 @@ class TestReviewRegressionsRoundTwo:
         assert harness.bridge.reserved_emission_stopped is True
 
     def test_a_frame_retired_while_the_commit_waits_is_not_emitted(self) -> None:
-        """Review finding 3: retirement only replaces an explicit guard if read under the lock."""
+        """Whether a frame has been retired is only known for sure once the lock is held."""
         handover = RetiringLock()
         harness = Harness(lock=TerminalLock(lock=handover))
         prepared = harness.prepare()
@@ -1301,7 +1300,7 @@ class TestReviewRegressionsRoundTwo:
         assert harness.bridge.needs_resynchronization is True
 
     def test_recovery_uses_the_origin_it_finds_after_taking_the_terminal(self) -> None:
-        """Review finding: an origin read before the wait describes a terminal someone held."""
+        """An origin read before the wait is that of a terminal which someone else was writing to."""
         handover = RetiringLock()
         harness = Harness(lock=TerminalLock(lock=handover))
         harness.bridge.set_prompt_anchor(1)
@@ -1332,7 +1331,7 @@ class TestReviewRegressionsRoundTwo:
         assert seen == [False]
 
     def test_a_cursor_report_invalidated_by_managed_output_is_rejected(self) -> None:
-        """Review finding: the write moved the cursor the terminal was sampling."""
+        """The write moved the cursor whose place the terminal had been asked for."""
         harness = Harness()
         harness.bridge.request_cursor_position()
         harness.bridge.note_managed_write(prompt_anchor=7)
@@ -1353,7 +1352,7 @@ class TestReviewRegressionsRoundTwo:
         assert harness.renderer._min_available_height == 23 - 5 + 1
 
     def test_a_reply_cannot_overtake_a_write_that_lands_while_it_waits(self) -> None:
-        """Review finding: validating a reply and publishing its origin must be one step."""
+        """Accepting a reply and recording the origin it gives must be one step."""
         handover = RetiringLock()
         harness = Harness(lock=TerminalLock(lock=handover))
         harness.bridge.request_cursor_position()
@@ -1374,7 +1373,7 @@ class TestReviewRegressionsRoundTwo:
         assert harness.bridge.prompt_anchor == 4
 
     def test_recovery_that_finds_emission_stopped_writes_nothing(self) -> None:
-        """Review finding: rendering can be abandoned while recovery queues for the terminal."""
+        """Rendering can be abandoned while recovery waits for the terminal."""
         handover = RetiringLock()
         harness = Harness(lock=TerminalLock(lock=handover))
         harness.bridge.require_resynchronization("test")
@@ -1387,7 +1386,7 @@ class TestReviewRegressionsRoundTwo:
         assert harness.bridge.needs_resynchronization is True
 
     def test_an_unknown_origin_request_that_finds_emission_stopped_writes_nothing(self) -> None:
-        """Review finding: recovery's second transaction is a second chance to be abandoned.
+        """Rendering can also be abandoned between the two times recovery takes the terminal.
 
         Recovery without an anchor releases the terminal and asks for it again to send the
         cursor request. Emission can be given up in between, and the request would otherwise
@@ -1409,7 +1408,7 @@ class TestReviewRegressionsRoundTwo:
         assert harness.bridge.report_cursor_row(4) is False
 
     def test_a_frame_is_not_published_over_an_abandonment(self) -> None:
-        """Review finding: checking and publishing must be one step, or one overwrites the other."""
+        """Checking and publishing must be one step, or one overwrites the other."""
         handover = RetiringLock()
         harness = Harness(lock=TerminalLock(lock=handover))
         # Skip the preflight acquisition; abandon emission as the publication takes the lock.
@@ -1984,7 +1983,7 @@ class AlwaysFailingTtyStream(TtyStringIO):
         raise OSError("terminal went away")
 
 
-class TestReviewRegressionsRoundThree:
+class TestAbandonedRenderingAndClearedScreens:
     def bound(self, content: Any = "hello") -> Harness:
         """Build a harness whose renderer is intercepted by the bridge."""
         harness = Harness(content=content)
@@ -1994,7 +1993,7 @@ class TestReviewRegressionsRoundThree:
         return harness
 
     def test_abandoned_emission_renders_nothing_until_the_owner_releases(self) -> None:
-        """Review finding: compatibility rendering starts after the release, not before it."""
+        """Legacy rendering starts once the rows are released, not before."""
         harness = self.bound()
         harness.bridge.stop_reserved_emission(OSError("terminal went away"))
         with set_app(harness.app):
@@ -2010,7 +2009,7 @@ class TestReviewRegressionsRoundThree:
         assert [str(error) for error in released] == ["terminal went away"]
 
     def test_a_failed_erase_still_invalidates(self) -> None:
-        """Review finding: it emitted something before it raised, and moved the cursor."""
+        """It can have written something before it raised, and moved the cursor."""
         harness = self.bound()
         with set_app(harness.app):
             harness.renderer.render(harness.app, harness.app.layout)
@@ -2032,7 +2031,7 @@ class TestReviewRegressionsRoundThree:
         assert harness.bridge.needs_resynchronization is True
 
     def test_clearing_forgets_where_the_prompt_was(self) -> None:
-        """Review finding: the clear moved the cursor, so the remembered row is not it."""
+        """The clear moves the cursor, so the remembered row is no longer where it is."""
         harness = self.bound()
         harness.renderer.request_absolute_cursor_position = lambda: None  # type: ignore[method-assign]
         harness.bridge.set_prompt_anchor(7)
@@ -2057,7 +2056,7 @@ class TestReviewRegressionsRoundThree:
         assert harness.bridge.prompt_anchor is None
 
     def test_unbinding_leaves_a_newer_method_alone(self) -> None:
-        """Review finding: restoring unconditionally discards whatever replaced ours."""
+        """Putting the original back regardless would discard whatever has replaced ours."""
         harness = self.bound()
         replacement = lambda *args, **kwargs: None  # noqa: E731
         harness.renderer.render = replacement  # type: ignore[method-assign]
@@ -2084,7 +2083,7 @@ class TestReviewRegressionsRoundThree:
         assert [str(error) for error in released] == ["terminal went away"]
 
     def test_a_failed_cleanup_tells_the_owner_to_release(self) -> None:
-        """Review finding: the one path that really abandons emission skipped the transition."""
+        """Not only a call to stop: a cleanup which fails abandons reserved rendering as well."""
         released: list[BaseException] = []
         harness = self.bound()
         harness.bridge.set_emission_stopped_handler(released.append)
@@ -2099,7 +2098,7 @@ class TestReviewRegressionsRoundThree:
 
     @pytest.mark.parametrize("operation", ["clear", "erase"])
     def test_a_reply_in_transit_when_the_screen_cleared_is_not_reused(self, operation) -> None:
-        """Review finding: emptying the queue lets the next reply answer the wrong request."""
+        """If its request were forgotten, the reply would answer the next request instead."""
         harness = self.bound()
         harness.renderer.request_absolute_cursor_position = lambda: None  # type: ignore[method-assign]
         harness.bridge.set_prompt_anchor(7)
@@ -2169,7 +2168,7 @@ class TestCursorReportInterception:
         assert harness.renderer._min_available_height == 23 - 4 + 1
 
     def test_a_reply_delivered_by_upstream_is_validated(self) -> None:
-        """Named regression 13.1: a row in the band must not set a height at all."""
+        """A row in the band must not set a height at all."""
         harness = self.bound()
         harness.renderer.request_absolute_cursor_position()
         harness.renderer.report_absolute_cursor_row(24)
@@ -2344,7 +2343,7 @@ class TestDelegatingWrappers:
         return harness
 
     def test_a_wrapper_delegating_to_the_bridge_still_renders_after_unbinding(self) -> None:
-        """Review finding: the wrapper is kept, so what it delegates to has to keep working."""
+        """The wrapper is kept, so what it delegates to has to keep working."""
         harness = self.bound()
         calls: list[int] = []
         delegate = harness.renderer.render

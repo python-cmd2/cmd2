@@ -433,7 +433,7 @@ class TestPainting:
         assert "abX" not in written
 
     def test_nothing_is_cleared_before_painting(self) -> None:
-        """An erase before the write is exactly the flicker this design exists to remove."""
+        """An erase before the write is exactly the flicker that reserved rows exist to remove."""
         harness = Harness()
         harness.paint("abcd")
         harness.paint("z")
@@ -637,7 +637,7 @@ class TestOwnershipValidation:
 
 class TestContentEvaluation:
     def test_the_callback_runs_outside_the_terminal_transaction(self) -> None:
-        """Named rule 13.2: a content callback must never run while the terminal is held."""
+        """A content callback is application code, and must never run while the terminal is held."""
         harness = Harness()
         seen: list[object] = []
         harness.painter.prepare(lambda: seen.append(current_transaction()) or "hi")
@@ -752,7 +752,7 @@ class BlockingStream(io.StringIO):
 
 class TestBackpressure:
     def test_paint_preserves_transaction_order_with_blocked_sink(self) -> None:
-        """Named test 13.2: a blocked writer holds the terminal, and nothing slips past it."""
+        """A blocked writer holds the terminal, and nothing slips past it."""
         stream = BlockingStream()
         screen = {"rows": 24, "columns": 5}
         output = Vt100_Output(stream, lambda: Size(rows=screen["rows"], columns=screen["columns"]))

@@ -239,8 +239,8 @@ class TestCprCoordinateContract:
         assert stream.getvalue() == "\x1bD\x1b[1A\x1b7\x1b[1;23r\x1b8"
 
     def test_a_cursor_in_the_reserved_band_gives_a_nonpositive_height(self) -> None:
-        """The R5 hazard, stated in geometry terms: rejecting it belongs to the bridge, but
-        the arithmetic that makes it detectable is settled here."""
+        """Rejecting such a cursor report belongs to the bridge, but the arithmetic that makes it
+        detectable is settled here."""
         geometry = Geometry(generation=1, physical_rows=24, columns=80, reserved_rows=1)
         assert geometry.usable_rows - 24 + 1 == 0
         two_reserved = Geometry(generation=1, physical_rows=24, columns=80, reserved_rows=2)

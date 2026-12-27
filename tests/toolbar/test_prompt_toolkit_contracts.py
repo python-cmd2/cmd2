@@ -1,10 +1,10 @@
-"""Contract tests for the prompt_toolkit internals the reserved-row design depends on.
+"""Contract tests for the prompt_toolkit internals which reserved toolbar rendering depends on.
 
 These lock assumptions that are *not* part of prompt_toolkit's public API. They exist so a
 dependency upgrade fails loudly here rather than silently breaking terminal rendering, and
 so the Windows-only facts are exercised by CI, which is the only place they can run.
 
-Each test names the design requirement it protects.
+Each class says what depends on the facts it tests.
 """
 
 import asyncio
@@ -54,7 +54,7 @@ class TestCursorPositionArithmetic:
         assert renderer._min_available_height == output.get_size().rows - 5 + 1
 
     def test_cursor_in_the_reserved_band_yields_nonpositive_height(self) -> None:
-        """The R5 hazard: a CPR answered from the reserved row reports no usable height.
+        """A cursor report answered from the reserved row gives no usable height.
 
         With the region anchored at row 1, a virtual height of U and a physical cursor on
         row H > U gives a nonpositive result. On a VT backend -- where there is no native
@@ -80,7 +80,7 @@ class TestCursorPositionArithmetic:
         assert not renderer.height_is_known
 
     def test_a_cursor_inside_the_usable_region_keeps_height_known(self) -> None:
-        """Positive pair for the hazard above: the same setup, cursor in the usable area."""
+        """The counterpart of the test above: the same setup, with the cursor in the usable area."""
         physical_rows, reserved = 24, 1
         usable = physical_rows - reserved
 
@@ -118,7 +118,7 @@ class TestCursorPositionArithmetic:
 
 
 class TestEraseInterceptionPoints:
-    """Protects the bounded-erase design: both destructive paths go through Output."""
+    """Protects the toolbar from erases: both of the renderer's go through Output, where they can be bounded."""
 
     def test_output_interface_exposes_both_erase_operations(self) -> None:
         assert callable(getattr(Output, "erase_down", None))
@@ -148,7 +148,7 @@ class TestEraseInterceptionPoints:
 
 
 class TestDiffBaseline:
-    """Protects the discarded-frame recovery contract (design section 7.2.1)."""
+    """After a frame is discarded the next one is drawn in full, which takes a renderer with no last screen."""
 
     def test_renderer_starts_with_no_diff_baseline(self) -> None:
         assert make_renderer(DummyOutput())._last_screen is None
@@ -162,7 +162,7 @@ class TestDiffBaseline:
 
 @WINDOWS_ONLY
 class TestWindowsBackendContract:
-    """Windows facts the design relies on. CI is the only place these can run."""
+    """Windows facts which reserved rendering relies on. CI is the only place these can run."""
 
     def test_windows10_output_is_a_registered_virtual_subclass(self) -> None:
         """isinstance succeeds, but it is not in the MRO -- capability checks must not
@@ -203,7 +203,7 @@ class TestWindowsBackendContract:
 
 
 class TestDiscardedFrameRecoveryContract:
-    """Protects the section 7.2.1 recovery contract against a dependency upgrade.
+    """Why recovering from a discarded frame takes what it does, in case a new prompt-toolkit changes that.
 
     Each test proves one of the reasons recovery is what it is: why clearing the diff baseline
     is not sufficient, and why upstream's own ``reset()`` is not an acceptable substitute for

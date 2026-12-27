@@ -1,8 +1,8 @@
 """Tests for geometry snapshots, backend capability and reservation ownership.
 
-Several of these are the named regressions from design section 13.1. Where one is, its
-docstring says which mutation it has to catch -- a test that passes both with and without the
-defect it is named for is worse than no test, because it reports coverage that is not there.
+Where a test guards against a particular defect, its docstring says which change to the code it
+has to catch -- a test that passes both with and without the defect it is named for is worse than
+no test, because it reports coverage that is not there.
 """
 
 import io

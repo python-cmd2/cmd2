@@ -200,8 +200,8 @@ class TestCommandOutputRouting:
             harness.close()
 
     def test_command_output_tells_the_bridge_inside_the_write(self) -> None:
-        """The Stage 3 contract: the bridge learns of the output as part of the emitting
-        transaction, so its generation advances and any remembered origin is forgotten."""
+        """The bridge learns of the output as part of the emitting transaction, so its
+        generation advances and any remembered origin is forgotten."""
         harness = ApplicationHarness(mode="reserved")
         try:
             with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
