@@ -360,7 +360,36 @@ def test_erasing_a_fresh_row_does_not_start_in_the_corner() -> None:
     output, stream = make_output()
     PhysicalTerminal(output).erase_below_cursor(cursor_row_is_fresh=True)
     assert "\x1b[J" in stream.getvalue()
-    assert stream.getvalue() == "\x1b[K\x1b[C\x1b[J\x1b[D"
+    assert stream.getvalue() == "\x1b7\x1b[0m\x1b[K\x1b[C\x1b[J\x1b8"
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_rows_are_not_cleared_in_the_colors_of_a_command(fresh: bool) -> None:
+    """A terminal clears in the background color it was last told, which a command can have left on."""
+    import pyte
+
+    output, stream = make_output()
+    PhysicalTerminal(output).erase_below_cursor(cursor_row_is_fresh=fresh)
+
+    screen = pyte.Screen(80, 24)
+    terminal = pyte.Stream(screen)
+    terminal.feed(f"\x1b[23;1H{BAND}\x1b[24;1H{BAND}")
+    terminal.feed("\x1b[23;1H" if fresh else "\x1b[22;1Houtput")
+    terminal.feed("\x1b[1;37;44m")
+    terminal.feed(stream.getvalue())
+    terminal.feed(" goes on")
+
+    row, text = (22, " goes on") if fresh else (21, "output goes on")
+    assert [line.rstrip() for line in screen.display[21:]] == [text if number == row else "" for number in (21, 22, 23)]
+    written = [screen.buffer[row][column] for column in range(len(text) - len(" goes on"), len(text))]
+    assert {(cell.fg, cell.bg, cell.bold) for cell in written} == {("white", "blue", True)}, "the command's colors were lost"
+    cleared = [
+        screen.buffer[number][column]
+        for number in (21, 22, 23)
+        for column in range(80)
+        if (number, column) >= (row, len(text))
+    ]
+    assert {cell.bg for cell in cleared} == {"default"}
 
 
 #: A screen of 24 rows which command output has filled, and the toolbar on its last row.
@@ -382,7 +411,7 @@ class TestResize:
         # A resize starts from full-screen margins, makes room for the new band, erases what
         # is below the cursor's row -- the old band's stale toolbar, wherever the terminal has
         # put it -- and installs the new region.
-        assert stream.getvalue() == "\x1b7\x1b[r\x1b8\x1bD\x1b[1A\x1b7\x1b[B\r\x1b[J\x1b8\x1b7\x1b[1;39r\x1b8"
+        assert stream.getvalue() == "\x1b7\x1b[r\x1b8\x1bD\x1b[1A\x1b7\x1b[0m\x1b[B\r\x1b[J\x1b8\x1b7\x1b[1;39r\x1b8"
 
     @pytest.mark.parametrize(
         ("moved", "rows", "columns", "before", "cursor_row"),

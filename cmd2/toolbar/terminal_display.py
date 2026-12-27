@@ -313,12 +313,12 @@ class PhysicalTerminal:
         :param cursor_row_is_fresh: whether the cursor is at the start of a row which command
             output has just moved on to, and has written nothing on
         """
-        if cursor_row_is_fresh:
-            # From the second column, with the first cleared separately: iTerm2 saves a screen
-            # which is erased from its top-left corner to its scrollback, band and all.
-            self._output.write_raw("\x1b[K\x1b[C\x1b[J\x1b[D")
-        else:
-            self._output.write_raw(f"{cursor_save_sequence()}\x1b[B\r\x1b[J{cursor_restore_sequence()}")
+        # A fresh row is erased from its second column, with the first cleared separately: iTerm2 saves
+        # a screen which is erased from its top-left corner to its scrollback, band and all.
+        erase = "\x1b[K\x1b[C\x1b[J" if cursor_row_is_fresh else "\x1b[B\r\x1b[J"
+        # A terminal erases in the background color it was last told, which can be one that a command
+        # has left on. Restoring the cursor brings the command's colors back with it.
+        self._output.write_raw(f"{cursor_save_sequence()}\x1b[0m{erase}{cursor_restore_sequence()}")
         self._output.flush()
 
     def install_region(self, geometry: Geometry) -> None:
