@@ -24,7 +24,7 @@ from cmd2.toolbar.reserved_toolbar import ReservedToolbar, native_toolbar_contai
 from cmd2.toolbar.terminal_transaction import TerminalTransactionViolationError
 from cmd2.toolbar.toolbar_painter import ToolbarPainter
 
-from .support import TtyStringIO
+from .support import LAST_BLANK, TtyStringIO
 
 
 class Harness:
@@ -406,7 +406,7 @@ class TestFirstPaint:
         try:
             harness.toolbar.start()
             reverse = "\x1b[0;7m"
-            assert f"{reverse}STATUS{reverse}{' ' * 74}" in harness.written()
+            assert f"{reverse}STATUS{reverse}{' ' * 73}{LAST_BLANK}" in harness.written()
         finally:
             harness.close()
 

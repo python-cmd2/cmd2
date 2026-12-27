@@ -34,8 +34,9 @@ becomes ``<85>``, exactly as the renderer shows them, so a stray sequence in a p
 is displayed inside the band rather than executed there.
 """
 
+import sys
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from prompt_toolkit.formatted_text import to_formatted_text
@@ -80,6 +81,12 @@ _BLANK = " \t\r"
 
 #: A row number which is past the end of any terminal. The cursor stops at its last row.
 _PAST_THE_LAST_ROW = 9999
+
+#: What is written for a space in the band's last column and row. The pseudo console of Windows, through
+#: which mintty shows a program, sends the window's last row again whenever output scrolls. It skips the
+#: spaces that row ends in then, even highlighted ones, so the bar would end where its text does. It does
+#: not take a no-break space for one, and so sends the whole row.
+_LAST_BLANK = "\N{NO-BREAK SPACE}" if sys.platform == "win32" else " "
 
 
 @dataclass(frozen=True)
@@ -485,9 +492,12 @@ class ToolbarPainter:
                 self._output.write_raw(cursor_save_sequence())
                 saved_cursor = True
                 self._output.disable_autowrap()
-                for row_index, column, cells in runs:
+                for row_index, column, changed in runs:
                     self._output.write_raw(_cursor_position_sequence(last_index - row_index, column + 1))
                     style: str | None = None
+                    cells = changed
+                    if row_index == last_index and column + len(changed) == geometry.columns and changed[-1].char == " ":
+                        cells = (*changed[:-1], replace(changed[-1], char=_LAST_BLANK))
                     for cell in cells:
                         if cell.is_continuation:
                             continue

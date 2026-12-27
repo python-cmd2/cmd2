@@ -8,6 +8,7 @@ a wide character is never split across the right edge.
 
 import io
 import re
+import sys
 import threading
 from typing import Any
 
@@ -23,7 +24,7 @@ from cmd2.toolbar.terminal_display import TerminalDisplay
 from cmd2.toolbar.terminal_transaction import TerminalLock
 from cmd2.toolbar.toolbar_painter import Cell, ToolbarFrame, ToolbarPainter
 
-from .support import current_transaction
+from .support import LAST_BLANK, current_transaction
 
 
 def text_of(frame: ToolbarFrame, row: int = 0) -> str:
@@ -361,7 +362,7 @@ class TestPainting:
         harness = Harness()
         assert harness.paint("hi") is True
         assert "\x1b[9999;1H" in harness.visible()
-        assert "hi   " in harness.visible()
+        assert f"hi  {LAST_BLANK}" in harness.visible()
 
     def test_a_multirow_band_writes_each_row_as_far_above_the_last_as_it_is(self) -> None:
         harness = Harness(columns=2, reserved=2)
@@ -402,7 +403,7 @@ class TestPainting:
         harness.display.band_may_be_lost = True
         harness.clear()
         assert harness.paint("hi") is True
-        assert "\x1b[9999;1Hhi   " in harness.visible()
+        assert f"\x1b[9999;1Hhi  {LAST_BLANK}" in harness.visible()
         assert harness.paint("hi") is False
 
     def test_a_paint_of_what_changed_leaves_the_region_alone(self) -> None:
@@ -456,6 +457,49 @@ class TestPainting:
         # The final column was already blank in the previous frame, so it is not rewritten:
         # the run stops where the difference does.
         assert "\x1b[9999;1Hz   " in harness.visible()
+
+    def test_only_windows_is_sent_a_no_break_space(self) -> None:
+        harness = Harness()
+        harness.paint("hi")
+        last = "\xa0" if sys.platform == "win32" else " "
+        assert f"hi  {last}\x1b[" in harness.visible()
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param("one\ntwo", ["one  ", "two \xa0"], id="padding"),
+            pytest.param("one", ["one  ", "    \xa0"], id="an empty last row"),
+            pytest.param([("", "one\n"), ("bold", "two  ")], ["one  ", "two \xa0"], id="blanks of the content"),
+            pytest.param("one\nabcde", ["one  ", "abcde"], id="text up to the edge"),
+        ],
+    )
+    def test_the_band_ends_in_no_blank_which_windows_would_skip(self, monkeypatch, content, expected) -> None:
+        """Its pseudo console skips the blanks a window's last row ends in, highlighted or not."""
+        monkeypatch.setattr(toolbar_painter, "_LAST_BLANK", "\xa0")
+        harness = Harness(reserved=2)
+        harness.paint(content)
+        painted = re.findall(r"\x1b\[9999;1H(?:\x1b\[1A)?([^\x1b]+)", harness.visible())
+        assert painted == expected
+
+    def test_the_last_blank_is_not_a_change_of_the_frame(self, monkeypatch) -> None:
+        monkeypatch.setattr(toolbar_painter, "_LAST_BLANK", "\xa0")
+        harness = Harness()
+        harness.paint("ab")
+        assert harness.painter.last_frame == ToolbarFrame.build("ab", width=5, height=1)
+        harness.clear()
+        assert harness.paint("ab") is False
+        harness.paint("abcde")
+        harness.clear()
+        harness.paint("ab")
+        assert "\x1b[9999;3H  \xa0" in harness.visible()
+
+    def test_a_blank_before_the_last_column_is_written_as_it_is(self, monkeypatch) -> None:
+        monkeypatch.setattr(toolbar_painter, "_LAST_BLANK", "\xa0")
+        harness = Harness()
+        harness.paint("abcde")
+        harness.clear()
+        harness.paint("a cde")
+        assert "\x1b[9999;2H \x1b[" in harness.visible()
 
     def test_a_style_only_change_repaints_those_cells(self) -> None:
         # A real style, not DummyStyle: under DummyStyle "bold" and "" resolve to the same
@@ -516,7 +560,7 @@ class TestPainting:
         harness.painter.invalidate()
         harness.clear()
         assert harness.paint("hi") is True
-        assert "\x1b[9999;1Hhi   " in harness.visible()
+        assert f"\x1b[9999;1Hhi  {LAST_BLANK}" in harness.visible()
 
     def test_a_geometry_change_forces_a_full_repaint(self) -> None:
         """The band moved; cells matching the old frame are not on the screen any more."""
@@ -525,7 +569,7 @@ class TestPainting:
         harness.display.resize(12)
         harness.clear()
         assert harness.paint("hi") is True
-        assert "\x1b[9999;1Hhi   " in harness.visible()
+        assert f"\x1b[9999;1Hhi  {LAST_BLANK}" in harness.visible()
 
     @pytest.mark.parametrize("prepare_while_inactive", [False, True])
     def test_reacquiring_the_same_band_repaints_all_cells(self, prepare_while_inactive: bool) -> None:
@@ -539,7 +583,7 @@ class TestPainting:
         harness.display.resize(3)
         harness.clear()
         assert harness.paint("hi") is True
-        assert "\x1b[9999;1Hhi   " in harness.visible()
+        assert f"\x1b[9999;1Hhi  {LAST_BLANK}" in harness.visible()
         harness.clear()
         assert harness.paint("hi") is False
         assert harness.written() == ""
@@ -852,7 +896,7 @@ class TestPartialPaint:
         assert again is not None
         assert painter.paint(again) is True
         # The whole band, from its first column: not just the cells that differ from "hi".
-        assert "\x1b[9999;1Hhi   " in re.sub(r"\x1b\[[0-9;]*m", "", stream.getvalue())
+        assert f"\x1b[9999;1Hhi  {LAST_BLANK}" in re.sub(r"\x1b\[[0-9;]*m", "", stream.getvalue())
 
     @pytest.mark.parametrize(
         ("containing", "expected"),
