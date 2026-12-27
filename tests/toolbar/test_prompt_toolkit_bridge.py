@@ -1146,6 +1146,43 @@ class TestStaleState:
         harness.bridge.note_managed_write(data=pieces[1])
         assert harness.bridge.has_unfinished_command_output is False
 
+    @pytest.mark.parametrize("pieces", [("done\n", "\x1b(B\x1b[m"), ("done\n\x1b(B\x1b[m",), ("done\n\x1b(", "B")])
+    def test_a_reset_which_chooses_a_character_set_is_not_text(self, pieces) -> None:
+        """As "tput sgr0" writes it for most terminals."""
+        harness = Harness()
+        for data in pieces:
+            harness.bridge.note_managed_write(data=data)
+        assert harness.bridge.has_unfinished_command_output is False
+        assert harness.bridge.toolbar_has_to_wait is False
+
+    @pytest.mark.parametrize(
+        ("line", "mark", "written"),
+        [
+            (["x" * 39 + "e"], "\u0301", "\x1b[40Ge"),
+            (["x" * 39 + "e", "\u0323"], "\u0302", "\x1b[40Ge\u0323"),
+            (["\u5e83" * 20], "\u3099", "\x1b[39G\u5e83"),
+            # Nothing says any more what it looked like
+            (["x" * 39 + "e\x1b[0m"], "\u0301", ""),
+            # It is not in the last column
+            (["x" * 38 + "e"], "\u0301", ""),
+            # The next character does need another row
+            (["x" * 39 + "e"], "n\u0303", "\r\n"),
+            # A color alone does not say yet
+            (["x" * 39 + "e"], "\x1b[31m", ""),
+            # This is the rest of a color
+            (["x" * 39 + "e", "\x1b["], "31mred", ""),
+        ],
+    )
+    def test_an_accent_goes_on_the_character_in_the_last_column(self, line, mark, written) -> None:
+        """A terminal which has forgotten that the row is full puts it on the one before that, or drops it."""
+        harness = Harness(columns=40)
+        for data in line:
+            harness.bridge.note_managed_write(data=data)
+        harness.display.terminal.cursor_was_moved = True
+        harness.clear()
+        harness.bridge.before_managed_write(mark)
+        assert harness.written() == written
+
     def test_the_toolbar_waits_where_a_row_may_be_full(self) -> None:
         """Terminals do not agree on the width of some emoji, and so on where the next character goes."""
         harness = Harness(columns=40)
@@ -1623,7 +1660,9 @@ class TestRenderInterception:
             (True, ["one\ntwo\n", "\x1b[2", "A"], False),
             (True, ["one\ntwo\n\x1b[2A", "new\n"], False),
             (True, ["one\ntwo\n\x1b[Hnew\n"], False),
-            (True, ["one\ntwo\n\x1bMnew\n"], False),
+            (True, ["one\ntwo\n\x1bM\x1bMnew\n"], False),
+            # One row up is the last which it wrote on, and the one after that is as empty as before.
+            (True, ["one\ntwo\n\x1bMnew\n"], True),
             # The line is still in progress, so the cursor's row is the command's.
             (True, ["one\n", "two"], False),
             # Nothing is known of where the cursor is: no output yet, or a guest has had it.
@@ -1670,6 +1709,37 @@ class TestRenderInterception:
             harness.bridge.reconfigure_if_resized()
         reconfigure.assert_called_once_with(cursor_row_is_fresh=False)
 
+    @pytest.mark.parametrize(
+        ("written", "fresh"),
+        [
+            # Up to a row which has been written on, and down again
+            (["one\ntwo\n", "\x1b[2A", "ONE\n"], False),
+            (["one\ntwo\n", "\x1b[2A", "ONE\n", "TWO\n"], True),
+            (["one\ntwo\n", "\x1b[2AONE\nTWO\n"], True),
+            (["one\n", "\x1b[AONE\ntwo"], False),
+            (["one\ntwo", "\x1b[A", "ONE\n"], False),
+            (["one\ntwo", "\x1b[1A", "ONE\n", "\n"], True),
+            (["one\ntwo\n", "\x1bM\x1b[1F", "\n"], False),
+            (["one\ntwo\n", "\x1bM\x1b[1F", "\n\n"], True),
+            # A progress display which is drawn over itself again and again, and what is logged after it
+            (["1\n2", *["\r\x1b[2K\x1b[1A\x1b[2K1\n2"] * 50, "\n"], True),
+            # Anywhere at all, so that any row of the screen can be below
+            (["\x1b[2J\x1b[H", "one\n"], False),
+            (["\x1b[2J\x1b[H", *["line\n"] * 23], False),
+            (["\x1b[2J\x1b[H", *["line\n"] * 24], True),
+            (["\x1b8", "line\n" * 24], True),
+        ],
+    )
+    def test_a_row_is_fresh_again_below_all_which_the_command_went_back_to(self, written, fresh) -> None:
+        harness = self.bound()
+        harness.bridge.set_render_suppressed(True)
+        for data in written:
+            harness.bridge.note_managed_write(data=data)
+        with mock.patch.object(harness.display, "reconfigure", wraps=harness.display.reconfigure) as reconfigure:
+            harness.size = Size(rows=30, columns=80)
+            harness.bridge.reconfigure_if_resized()
+        reconfigure.assert_called_once_with(cursor_row_is_fresh=fresh)
+
     def test_a_row_can_be_fresh_again_once_a_prompt_has_been_drawn(self) -> None:
         """It clears what is below it, which is where the cursor of the command before had been."""
         harness = self.bound()
@@ -1694,6 +1764,18 @@ class TestRenderInterception:
         with set_app(harness.app):
             harness.renderer.render(harness.app, harness.app.layout)
         assert len(redraws) == 2
+
+    def test_what_the_toolbar_s_callback_prints_does_not_ask_for_another_redraw(self) -> None:
+        """The callback would be called for that again, and print again, for as long as a command runs."""
+        redraws: list[int] = []
+        harness = self.bound()
+        harness.bridge.set_redraw_scheduler(lambda: redraws.append(1))
+        harness.bridge.set_render_suppressed(True)
+        with harness.bridge.evaluating_content():
+            harness.bridge.note_managed_write(data="debug\n")
+        assert redraws == []
+        harness.bridge.note_managed_write(data="output\n")
+        assert redraws == [1]
 
     def test_output_while_a_prompt_waits_for_the_cursor_s_position_does_not_ask_again(self) -> None:
         """A thread which prints a lot would have the terminal send as many replies, all but the last out of date."""

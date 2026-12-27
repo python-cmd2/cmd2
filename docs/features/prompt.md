@@ -192,6 +192,10 @@ The toolbar is also redrawn when a command writes output, whether or not you set
 command which keeps a count or a state in the toolbar has it shown as it goes. If a command clears
 the screen or resets the terminal, that is what brings the toolbar back.
 
+So that this does not hold up the command, a `get_bottom_toolbar()` which takes long is called less
+often, down to once a second. If you set an interval, it is still called that often. What it prints
+itself does not have it called again.
+
 See the
 [getting_started.py](https://github.com/python-cmd2/cmd2/blob/main/examples/getting_started.py)
 example for a demonstration of this technique. Run its `work 5` command to see the clock update

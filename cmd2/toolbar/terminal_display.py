@@ -146,6 +146,8 @@ class PhysicalTerminal:
         #: Whether the cursor has been moved away and back since the last output. A terminal can have
         #: forgotten by that to start another row for the next character of a line which fills its row.
         self.cursor_was_moved = False
+        #: Whether the command which runs has set a scroll region of its own in place of the one here
+        self.command_has_margins = False
 
     @property
     def output(self) -> "Output":
@@ -273,6 +275,7 @@ class PhysicalTerminal:
         :param sequence: the margin sequence to emit
         """
         self.cursor_was_moved = True
+        self.command_has_margins = False
         self._output.write_raw(f"{cursor_save_sequence()}{sequence}{cursor_restore_sequence()}")
         # write_raw only appends to the backend's own buffer; the terminal has to see this
         # now rather than whenever something else happens to flush.
@@ -579,9 +582,10 @@ class TerminalDisplay:
         """Install the region again as it is, for a terminal which may have lost it.
 
         Nothing changes in one which has not: the cursor is above the band, and making room for
-        that moves it down into the band and back.
+        that moves it down into the band and back. Nor in one where a command has set a region of
+        its own, which is that command's to keep for as long as it runs.
         """
-        if self._geometry is None:
+        if self._geometry is None or self._terminal.command_has_margins:
             return
         self._terminal.show_drawn_part()
         self._terminal.release_region()

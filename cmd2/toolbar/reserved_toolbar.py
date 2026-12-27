@@ -548,7 +548,8 @@ class ReservedToolbar:
         bridge, painter = self._bridge, self._painter
         if bridge is None or painter is None:
             return False
-        prepared = painter.prepare(self.content)
+        with bridge.evaluating_content():
+            prepared = painter.prepare(self.content)
         if prepared is None:
             return False
         with self._lock.transaction("paint", generation=prepared.generation):

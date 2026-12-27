@@ -52,6 +52,12 @@ _SHUTDOWN_TIMEOUT = 10.0
 #: How soon after one redraw the next can follow while a command runs, however much it writes. No eye can follow more.
 _SHORTEST_REFRESH = 0.02
 
+#: What part of its time a command may lose to a toolbar which is drawn again because of what the command writes
+_TOOLBAR_SHARE = 0.1
+
+#: How long a slow toolbar waits at the most. One which is slow only once, as when it is first asked for, is soon back.
+_LONGEST_REFRESH = 1.0
+
 #: How long a pager waits for the terminal to say where its cursor is, which is as long as prompt-toolkit does
 _CURSOR_REPORT_TIMEOUT = 1.0
 
@@ -253,6 +259,17 @@ def pipe_target(stream: Any) -> Any:
         # io.UnsupportedOperation, raised by streams like io.StringIO, subclasses OSError.
         return None
     return stream
+
+
+def _redraw_interval(spent: float, refresh_interval: float | None, own_interval: float | None) -> float:
+    """Return how soon after one redraw the next can follow while a command runs.
+
+    :param spent: how long the last redraw took, most of which is the application's get_bottom_toolbar()
+    :param refresh_interval: how often the application has the toolbar drawn again, which is not made longer
+    :param own_interval: the shortest time between two redraws which the application has set, if any
+    """
+    longest = min(refresh_interval or _LONGEST_REFRESH, _LONGEST_REFRESH)
+    return max(min(spent / _TOOLBAR_SHARE, longest), _SHORTEST_REFRESH, own_interval or 0.0)
 
 
 class _DisplayStillRunningError(RuntimeError):
@@ -781,6 +798,27 @@ class CommandToolbar:
                 return
             self._check_running()
 
+    def _limit_redraws(self, stack: contextlib.ExitStack, own_interval: float | None) -> None:
+        """Have a toolbar which takes long drawn less often, for as long as a command display runs.
+
+        :param stack: undoes this as the display stops
+        :param own_interval: the shortest time between two redraws which the application has set, if any
+        """
+        began = 0.0
+
+        def frame_begins(_app: Application[str]) -> None:
+            nonlocal began
+            began = time.thread_time()
+
+        def frame_ends(app: Application[str]) -> None:
+            # Of the processor's time, since that is what the command goes without
+            app.min_redraw_interval = _redraw_interval(time.thread_time() - began, app.refresh_interval, own_interval)
+
+        self.app.before_render += frame_begins
+        stack.callback(self.app.before_render.remove_handler, frame_begins)
+        self.app.after_render += frame_ends
+        stack.callback(self.app.after_render.remove_handler, frame_ends)
+
     def _display_started(self, app: Application[str]) -> None:  # noqa: ARG002
         """Report that the display is up and has finished its first frame."""
         self._note_toolbar_height()
@@ -933,9 +971,10 @@ class CommandToolbar:
         stack.callback(setattr, self.app, "layout", self.app.layout)
         self._apply_display_layout()
         settings: list[tuple[str, object]] = [("key_bindings", self._bindings), ("erase_when_done", erase_when_done)]
+        own_interval = self.app.min_redraw_interval
         if bridge is not None:
             # Each write asks for the toolbar to be drawn again, and get_bottom_toolbar() is called for that
-            settings.append(("min_redraw_interval", _SHORTEST_REFRESH))
+            settings.append(("min_redraw_interval", _redraw_interval(0.0, self.app.refresh_interval, own_interval)))
         # A display started for the pager draws on the terminal's alternate screen from its start to its stop. On the
         # screen the pager was opened from, it would draw from the first column of the cursor's row and erase from there
         # as it stopped, taking with it a line which earlier output left unfinished. Leaving the alternate screen puts
@@ -947,6 +986,8 @@ class CommandToolbar:
         for name, value in settings:
             stack.callback(setattr, self.app, name, getattr(self.app, name))
             setattr(self.app, name, value)
+        if bridge is not None:
+            self._limit_redraws(stack, own_interval)
         if own_screen:
             renderer = self.app.renderer
             stack.callback(setattr, renderer, "full_screen", renderer.full_screen)

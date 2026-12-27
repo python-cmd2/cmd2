@@ -26,8 +26,10 @@ and :mod:`tests.test_prompt_toolkit_bridge` holds it to that version by name.
 
 import asyncio
 import re
+import sys
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
@@ -36,13 +38,14 @@ from prompt_toolkit.data_structures import Point
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.renderer import CPR_Support
+from prompt_toolkit.utils import get_cwidth
 
-from .line_in_progress import LineInProgress
+from .line_in_progress import LineInProgress, first_shown
 from .output_recorder import OperationBatch, PreflightFacts, RecordingOutput
 from .terminal_transaction import TerminalLock, assert_no_terminal_transaction
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from prompt_toolkit.application import Application
     from prompt_toolkit.key_binding.key_processor import KeyProcessor
@@ -60,32 +63,44 @@ _LAST_FRAME_ATTEMPTS = 5
 #: screen at each step of a window which is being dragged, but tells of it only every 0.2 seconds.
 _RESIZE_GOES_ON = 0.5
 
+#: Whether the application's get_bottom_toolbar() is being called, in the thread which asks
+_evaluates_content: ContextVar[bool] = ContextVar("evaluates_content", default=False)
+
 #: Control that moves nothing the user can see: carriage returns, CSI sequences such as an SGR
-#: reset, and OSC sequences such as a window title. Removed before deciding whether output ended
+#: reset, OSC sequences such as a window title, and the choice of a character set, which some
+#: terminals' reset of the attributes begins with. Removed before deciding whether output ended
 #: on a fresh line, so a reset emitted after the newline does not count as text on a new line,
 #: and a write made only of control says nothing about the line at all. It matches one sequence
 #: at a time. A pattern for a whole run of them at the end of the text would be tried again from
 #: each sequence of every run, which takes a time that goes up with the square of its length.
-_INVISIBLE_CONTROL = re.compile(r"\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-
-#: Output which begins with a character that is shown, after no more than colors and strings such as a link
-_TEXT_FIRST = re.compile(r"(?:\x1b\[[0-9;:]*m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*[^\x00-\x1f\x7f]")
+_INVISIBLE_CONTROL = re.compile(r"\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]+[0-~]")
 
 #: What saves the cursor: DECSC, and the form of it which SCO's console had
 _CURSOR_SAVE = re.compile(r"\x1b7|\x1b\[s")
 
-#: What takes the cursor back to a row which may have been written on: CUU, CPL, CUP, HVP, VPA, RI, and
-#: going back to a saved cursor
-_CURSOR_RETURN = re.compile(r"\x1b\[[0-9;]*[AFHfdu]|\x1b[M8]")
+#: What takes the cursor back to a row which may have been written on. CUU, CPL and RI say how far that is.
+#: CUP, HVP, VPA and going back to a saved cursor do not.
+_CURSOR_UP = r"\x1b\[(?P<rows>\d*)[AF]|\x1bM"
+_CURSOR_ANYWHERE = r"\x1b\[[0-9;]*[Hfdu]|\x1b8"
+_CURSOR_RETURN = re.compile(f"{_CURSOR_UP}|{_CURSOR_ANYWHERE}")
+
+#: What output is made of, for following the cursor from row to row
+_ROW_STEP = re.compile(
+    rf"(?P<line_end>\n)|(?P<up>{_CURSOR_UP})|(?P<anywhere>{_CURSOR_ANYWHERE})"
+    rf"|(?P<control>{_INVISIBLE_CONTROL.pattern})|(?P<text>[^\x00-\x1f]+)"
+)
 
 #: What can take the toolbar off the screen, or the scroll region away: erasing down to the end of the
-#: screen or all of it, resetting the terminal or only its modes, setting the region back to the whole
-#: screen, and switching to the alternate screen or back
-_TOOLBAR_LOSS = re.compile(r"\x1b\[[02]?J|\x1bc|\x1b\[!p|\x1b\[;?r|\x1b\[\?(?:47|1047|1049)[hl]")
+#: screen or all of it, resetting the terminal or only its modes, and switching to the alternate screen
+#: or back. Setting the region is another: see below.
+_TOOLBAR_LOSS = re.compile(r"\x1b\[[02]?J|\x1bc|\x1b\[!p|\x1b\[\?(?:47|1047|1049)[hl]")
+
+#: What sets the scroll region, or sets it back to the whole screen
+_MARGINS = re.compile(r"\x1b\[(\d*);?(\d*)r|\x1bc|\x1b\[!p")
 
 #: The start of a sequence which a write can end with, for the next write to finish. One which holds a
 #: string, such as a window title, a link or a picture, goes on until it is ended by BEL or ST.
-_SEQUENCE_START = re.compile(r"(\x1b[]P_])[^\x07\x1b]*(\x1b?)\Z|\x1b(?:\[[0-?]*[ -/]*)?\Z")
+_SEQUENCE_START = re.compile(r"(\x1b[]P_])[^\x07\x1b]*(\x1b?)\Z|\x1b(?:\[[0-?]*[ -/]*|[ -/]+)?\Z")
 
 
 class ReservedModeFailureError(RuntimeError):
@@ -213,10 +228,10 @@ class PromptToolkitBridge:
         self._after_render_installed: Any = None
         self._render_suppressed = False
         self._unfinished_command_output = False
-        # Whether the last thing to move the cursor was command output ending a line, which
-        # leaves it at the start of a row holding none of that output. Not the opposite of the
-        # flag above: after a guest program neither is known. An erase clears only the flag above.
-        self._command_output_ended_a_line = False
+        # How many rows, from the cursor's down, may hold what has been written. None do once output
+        # has ended a line, and one more does for each row the command then moves back up. It is 1
+        # when nothing is known, as after a guest program, and an erase leaves it as it is.
+        self._rows_written_on = 1
         # Whether the cursor's column, once it is known, is to say if a line is in progress
         self._cursor_column_awaited = False
         # Whether a command display ran for as long as the last command did, so that all of its output is known of
@@ -228,9 +243,6 @@ class PromptToolkitBridge:
         self._prompt_is_drawn = False
         self._key_processor: KeyProcessor | None = None
         self._command_saved_the_cursor = False
-        # Whether the command has moved the cursor back to where it may have written before. A line which
-        # ends there leaves the cursor on a row which can hold some of its output.
-        self._command_moved_back = False
         self._line_in_progress = LineInProgress()
         # Until when the terminal may have been resized again without anything here knowing of it
         self._may_be_resized_until = 0.0
@@ -358,7 +370,18 @@ class PromptToolkitBridge:
                 self._display.renew_region()
                 if self._band_lost_handler is not None:
                     self._band_lost_handler()
-        self._request_redraw()
+        if not _evaluates_content.get():
+            # The callback would be called for what it prints itself, and print again, without end
+            self._request_redraw()
+
+    @contextmanager
+    def evaluating_content(self) -> "Generator[None]":
+        """Have what the application's toolbar callback prints in the block not ask for another redraw."""
+        token = _evaluates_content.set(True)
+        try:
+            yield
+        finally:
+            _evaluates_content.reset(token)
 
     def _examine_output(self, data: str) -> None:
         """Learn from command output where it has left the cursor, and what has become of the toolbar.
@@ -376,34 +399,72 @@ class PromptToolkitBridge:
         visible = _INVISIBLE_CONTROL.sub("", written)
         if visible:
             self._unfinished_command_output = not visible.endswith("\n")
-            self._command_output_ended_a_line = visible.endswith("\n")
             self._cursor_column_awaited = False
             self._display.terminal.cursor_was_moved = False
+        if self._rows_written_on > 1 or _CURSOR_RETURN.search(written):
+            self._follow_rows(written)
+        elif visible:
+            self._rows_written_on = 0 if visible.endswith("\n") else 1
         geometry = self._display.geometry
         if geometry is not None:
             self._line_in_progress.add(written, geometry.columns)
+        else:
+            # The window is too short for the toolbar, and the line is not followed meanwhile
+            self._line_in_progress.lose()
         if _CURSOR_SAVE.search(written):
             self._command_saved_the_cursor = True
-        if _CURSOR_RETURN.search(written):
-            self._command_moved_back = True
         if _TOOLBAR_LOSS.search(written):
             self._display.band_may_be_lost = True
+        for margins in _MARGINS.finditer(written):
+            top, bottom = (int(number or 0) for number in margins.groups())
+            usable_rows = geometry.usable_rows if geometry is not None else 0
+            is_whole_screen = top <= 1 and (bottom == 0 or bottom >= usable_rows)
+            self._display.terminal.command_has_margins = not is_whole_screen
+            if is_whole_screen:
+                self._display.band_may_be_lost = True
+
+    def _follow_rows(self, written: str) -> None:
+        """Count the rows below the cursor which may have been written on, once a command has moved back up.
+
+        :param written: the text which was written
+        """
+        geometry = self._display.geometry
+        every_row = geometry.physical_rows if geometry is not None else sys.maxsize
+        rows = self._rows_written_on
+        for step in _ROW_STEP.finditer(written):
+            if step.lastgroup == "line_end":
+                rows = max(rows - 1, 0)
+            elif step.lastgroup == "text":
+                rows = max(rows, 1)
+            elif step.lastgroup == "up":
+                rows = min(rows + int(step["rows"] or 1), every_row)
+            elif step.lastgroup == "anywhere":
+                rows = every_row
+        self._rows_written_on = rows
 
     def _start_the_next_row(self, data: str) -> None:
         """Go on to another row if output is about to, and the terminal may no longer know that it has to.
+
+        An accent, or anything else which belongs to the character before it, needs that one to be the
+        last which was written. So that is written again in its place.
 
         :param data: the text which is about to be written
         """
         geometry = self._display.geometry
         if (
-            geometry is not None
-            and self._display.terminal.cursor_was_moved
-            and self._line_in_progress.fills_its_row(geometry.columns)
-            and not self._sequence_start
-            and _TEXT_FIRST.match(data)
+            geometry is None
+            or not self._display.terminal.cursor_was_moved
+            or not self._line_in_progress.fills_its_row(geometry.columns)
+            or self._sequence_start
         ):
+            return
+        first, last_cell = first_shown(data), self._line_in_progress.last_cell
+        if first and get_cwidth(first) > 0:
             self._end_line()
             self._line_in_progress.clear()
+        elif first and last_cell:
+            self._display.output.write_raw(f"\x1b[{geometry.columns - get_cwidth(last_cell) + 1}G{last_cell}")
+            self._display.output.flush()
 
     @property
     def has_unfinished_command_output(self) -> bool:
@@ -443,7 +504,7 @@ class PromptToolkitBridge:
         cursor is once the guest is done tells of it: see ``note_cursor_column``.
         """
         self._unfinished_command_output = False
-        self._command_output_ended_a_line = False
+        self._rows_written_on = 1
         self._command_saved_the_cursor = False
         self._sequence_start = ""
         self._line_in_progress.clear()
@@ -457,7 +518,8 @@ class PromptToolkitBridge:
         """
         with self._lock.transaction("await the cursor's column"):
             self._cursor_column_awaited = True
-            self._command_output_ended_a_line = False
+            self._rows_written_on = 1
+            self._line_in_progress.begin_in_unknown_column()
 
     def note_cursor_column(self, column: int) -> None:
         """Take the column the cursor was in as the command display started.
@@ -467,11 +529,14 @@ class PromptToolkitBridge:
 
         Output does not wait for the terminal's reply. If any has been visible since the display
         started, or the screen has been erased, what is known of that is right and the reply is
-        out of date.
+        out of date. It still says where the line began which that output is in.
 
         :param column: the one-based column
         """
         with self._lock.transaction("cursor column"):
+            geometry = self._display.geometry
+            if geometry is not None:
+                self._line_in_progress.place(column - 1, geometry.columns)
             if self._cursor_column_awaited:
                 self._cursor_column_awaited = False
                 self._unfinished_command_output = column > 1
@@ -518,7 +583,9 @@ class PromptToolkitBridge:
         with self._lock.transaction("finish command output"):
             self._command_saved_the_cursor = False
             # Whatever starts here clears the rows below the cursor
-            self._command_moved_back = False
+            self._rows_written_on = 1
+            # The region here is installed again as the prompt is drawn
+            self._display.terminal.command_has_margins = False
             self._sequence_start = ""
             self._line_in_progress.clear()
             self._cursor_column_awaited = False
@@ -967,11 +1034,7 @@ class PromptToolkitBridge:
             else:
                 # While a command has the terminal, the row output has just moved on to may be
                 # the old band's: the terminal dropped the scroll region when it was resized.
-                self._display.reconfigure(
-                    cursor_row_is_fresh=self._render_suppressed
-                    and self._command_output_ended_a_line
-                    and not self._command_moved_back
-                )
+                self._display.reconfigure(cursor_row_is_fresh=self._render_suppressed and self._rows_written_on == 0)
         self._may_be_resized_until = monotonic() + _RESIZE_GOES_ON
         self.forget_prompt_anchor()
         # Installing the region has just taken the place of it, and the band is blank until it is painted
