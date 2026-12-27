@@ -1115,6 +1115,44 @@ class TestStaleState:
             harness.bridge.note_managed_write(data=piece)
         assert harness.bridge.toolbar_has_to_wait is False
 
+    @pytest.mark.parametrize("introducer", ["\x1b]2;", "\x1bP", "\x1b_"], ids=["OSC", "DCS", "APC"])
+    @pytest.mark.parametrize("end", [["\x07"], ["\x1b\\"], ["\x1b", "\\"]], ids=["BEL", "ST", "ST in two"])
+    def test_the_toolbar_waits_for_the_end_of_a_string_which_a_command_sends(self, introducer, end) -> None:
+        """A window title, a link or a picture can come in pieces, and anything else in between ends it."""
+        harness = Harness()
+        for piece in [f"A{introducer}a ti", "tle", *end[:-1]]:
+            harness.bridge.note_managed_write(data=piece)
+            assert harness.bridge.toolbar_has_to_wait is True
+        harness.bridge.note_managed_write(data=end[-1])
+        assert harness.bridge.toolbar_has_to_wait is False
+
+    def test_a_long_string_in_many_pieces_is_examined_quickly(self) -> None:
+        """A picture can be megabytes, so what has come of it is not looked at again with each piece."""
+        harness = Harness()
+        started = time.thread_time()
+        harness.bridge.note_managed_write(data="\x1bP")
+        for _ in range(300):
+            harness.bridge.note_managed_write(data="x" * 4000)
+        assert time.thread_time() - started < 0.25
+        assert harness.bridge.toolbar_has_to_wait is True
+
+    @pytest.mark.parametrize(
+        "pieces", [("\x1b[", "0m"), ("\x1b", "[0m"), ("\x1b]2;a ti", "tle\x07"), ("\x1b]2;title\x1b", "\\")]
+    )
+    def test_a_sequence_in_pieces_after_the_newline_leaves_the_line_finished(self, pieces) -> None:
+        """Nothing of it is visible, so the next prompt does not need a line of its own."""
+        harness = Harness()
+        harness.bridge.note_managed_write(data="line\n" + pieces[0])
+        harness.bridge.note_managed_write(data=pieces[1])
+        assert harness.bridge.has_unfinished_command_output is False
+
+    def test_the_toolbar_waits_where_a_row_may_be_full(self) -> None:
+        """Terminals do not agree on the width of some emoji, and so on where the next character goes."""
+        harness = Harness(columns=40)
+        for data, waits in [("\u2764\ufe0f" + "x" * 30, False), ("x" * 8, True), ("x" * 8, False), ("\n", False)]:
+            harness.bridge.note_managed_write(data=data)
+            assert harness.bridge.toolbar_has_to_wait is waits
+
     def test_the_start_of_a_cursor_save_is_forgotten_with_the_line(self) -> None:
         """After a prompt or another program, a 7 is only a 7."""
         harness = Harness()
@@ -1579,6 +1617,13 @@ class TestRenderInterception:
             # of a row it has written nothing on, which may be the old band's.
             (True, ["one\n"], True),
             (True, ["one\n", "\x1b[0m"], True),
+            (True, ["one\n", "\x1b[?25h\x1b[K"], True),
+            # It has gone back to rows which it wrote before, and a line which ends there moves on to another.
+            (True, ["one\ntwo\n\x1b[2A"], False),
+            (True, ["one\ntwo\n", "\x1b[2", "A"], False),
+            (True, ["one\ntwo\n\x1b[2A", "new\n"], False),
+            (True, ["one\ntwo\n\x1b[Hnew\n"], False),
+            (True, ["one\ntwo\n\x1bMnew\n"], False),
             # The line is still in progress, so the cursor's row is the command's.
             (True, ["one\n", "two"], False),
             # Nothing is known of where the cursor is: no output yet, or a guest has had it.
@@ -1624,6 +1669,45 @@ class TestRenderInterception:
             harness.size = Size(rows=30, columns=80)
             harness.bridge.reconfigure_if_resized()
         reconfigure.assert_called_once_with(cursor_row_is_fresh=False)
+
+    def test_a_row_can_be_fresh_again_once_a_prompt_has_been_drawn(self) -> None:
+        """It clears what is below it, which is where the cursor of the command before had been."""
+        harness = self.bound()
+        harness.bridge.note_managed_write(data="one\ntwo\n\x1b[2A")
+        harness.bridge.finish_command_output()
+        harness.bridge.set_render_suppressed(True)
+        harness.bridge.note_managed_write(data="output\n")
+        with mock.patch.object(harness.display, "reconfigure", wraps=harness.display.reconfigure) as reconfigure:
+            harness.size = Size(rows=30, columns=80)
+            harness.bridge.reconfigure_if_resized()
+        reconfigure.assert_called_once_with(cursor_row_is_fresh=True)
+
+    def test_a_suppressed_render_serves_the_redraw_which_asked_for_it(self) -> None:
+        """What is written while the toolbar is drawn asks for another, or the toolbar would stay as it is."""
+        redraws: list[int] = []
+        harness = self.bound()
+        harness.bridge.set_redraw_scheduler(lambda: redraws.append(1))
+        harness.bridge.set_render_suppressed(True)
+        harness.bridge.note_managed_write(data="output\n")
+        assert len(redraws) == 1
+        harness.bridge.set_frame_committed_handler(lambda: harness.bridge.note_managed_write(data="more\n"))
+        with set_app(harness.app):
+            harness.renderer.render(harness.app, harness.app.layout)
+        assert len(redraws) == 2
+
+    def test_output_while_a_prompt_waits_for_the_cursor_s_position_does_not_ask_again(self) -> None:
+        """A thread which prints a lot would have the terminal send as many replies, all but the last out of date."""
+        harness = self.bound()
+        redraws: list[int] = []
+        harness.bridge.set_redraw_scheduler(lambda: redraws.append(1))
+        harness.bridge.forget_prompt_anchor()
+        harness.bridge.require_resynchronization("test")
+        for _ in range(5):
+            harness.bridge.note_managed_write(data="output\n")
+            with set_app(harness.app):
+                harness.renderer.render(harness.app, harness.app.layout)
+        assert harness.bridge.needs_resynchronization is True
+        assert len(redraws) == 1
 
     def test_a_suppressed_render_below_the_floor_is_a_no_op(self) -> None:
         """With no reservation there is nothing to remeasure and nothing of its own to draw."""

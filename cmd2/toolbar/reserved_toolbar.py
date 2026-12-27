@@ -235,6 +235,7 @@ class ReservedToolbar:
                 color_depth=lambda: app.color_depth,
                 default_style="class:bottom-toolbar",
                 text_style="class:bottom-toolbar class:bottom-toolbar.text",
+                style_transformation=lambda: app.style_transformation,
             )
             self._bridge.set_band_lost_handler(self._painter.repaint)
             # Strict on the way in: a band that cannot be painted at all is a reservation

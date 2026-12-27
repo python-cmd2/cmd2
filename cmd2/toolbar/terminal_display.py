@@ -143,6 +143,9 @@ class PhysicalTerminal:
         if getattr(output, "is_reserved_adapter", False):
             raise TypeError("PhysicalTerminal must wrap the original backend, not the reserved adapter")
         self._output = output
+        #: Whether the cursor has been moved away and back since the last output. A terminal can have
+        #: forgotten by that to start another row for the next character of a line which fills its row.
+        self.cursor_was_moved = False
 
     @property
     def output(self) -> "Output":
@@ -269,6 +272,7 @@ class PhysicalTerminal:
 
         :param sequence: the margin sequence to emit
         """
+        self.cursor_was_moved = True
         self._output.write_raw(f"{cursor_save_sequence()}{sequence}{cursor_restore_sequence()}")
         # write_raw only appends to the backend's own buffer; the terminal has to see this
         # now rather than whenever something else happens to flush.

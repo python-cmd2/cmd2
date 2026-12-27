@@ -53,6 +53,14 @@ class TerminalScreen(pyte.HistoryScreen):
         finally:
             self.margins = margins
 
+    def cursor_up(self, count: int | None = None) -> None:
+        """Move up, and forget to start another row for the next character if the cursor's row was full.
+
+        pyte forgets it when the cursor is restored, as tmux does, but not here, where every terminal does.
+        """
+        super().cursor_up(count)
+        self.cursor.x = min(self.cursor.x, self.columns - 1)
+
     #: Private mode 1049, which switches to the alternate screen and back. pyte ignores it,
     #: and draws what a full-screen application sends over the main screen.
     ALTERNATE_SCREEN = 1049
@@ -849,6 +857,28 @@ class TestResize:
             harness.app.poutput("after")
             assert terminal.screen.display[-1].startswith("STATUS")
         assert terminal.screen.margins is None
+
+    def test_a_resize_keeps_the_row_which_a_command_has_gone_back_up_to(self, terminal_harness) -> None:
+        """Only the rows below the cursor are cleared, and this one is not the empty row after a line of output."""
+        harness, terminal = terminal_harness
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            ui = harness.app._command_toolbar.app
+            harness.app.stdout.write("block one\nblock two\n\x1b[2A")
+            resize(harness, terminal, 30, 80)
+            ui.loop.call_soon_threadsafe(ui._on_resize)
+            assert wait_for(lambda: terminal.screen.margins == pyte.screens.Margins(0, 28))
+            assert any(row.startswith("block one") for row in terminal.screen.display)
+
+    def test_the_toolbar_follows_each_write_of_a_command(self, terminal_harness) -> None:
+        """Without a refresh interval, output is all that has the toolbar drawn again."""
+        harness, terminal = terminal_harness
+        step = [0]
+        harness.app.main_session.bottom_toolbar = lambda: f"STEP {step[0]}"
+        with harness.app._reserved_toolbar_context(), harness.app._command_toolbar_context():
+            for number in range(1, 5):
+                step[0] = number
+                harness.app.poutput("done")
+                assert wait_for(lambda number=number: terminal.screen.display[-1].startswith(f"STEP {number}"))
 
     def test_a_resize_at_the_prompt_reinstalls_the_region_and_keeps_the_prompt_usable(self, terminal_harness) -> None:
         harness, terminal = terminal_harness
