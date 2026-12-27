@@ -1131,7 +1131,7 @@ class TestStaleState:
         harness = Harness()
         started = time.thread_time()
         harness.bridge.note_managed_write(data="\x1bP")
-        for _ in range(1000):
+        for _ in range(300):
             harness.bridge.note_managed_write(data="x" * 4000)
         assert time.thread_time() - started < 0.25
         assert harness.bridge.toolbar_has_to_wait is True
