@@ -16,7 +16,10 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
 
 import cmd2
-from cmd2.toolbar import terminal_transaction
+from cmd2.toolbar import terminal_transaction, toolbar_painter
+
+#: What this platform is sent for a space in the last column of the toolbar's last row.
+LAST_BLANK = toolbar_painter._LAST_BLANK
 
 
 def current_transaction() -> terminal_transaction.TransactionState | None:

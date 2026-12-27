@@ -30,7 +30,7 @@ from cmd2.toolbar.reserved_toolbar import ReservedToolbar
 from cmd2.toolbar_mode import ToolbarMode
 from cmd2.utils import StdSim
 
-from .support import ApplicationHarness
+from .support import LAST_BLANK, ApplicationHarness
 
 
 class TerminalScreen(pyte.HistoryScreen):
@@ -306,7 +306,7 @@ def test_clipped_toolbar_survives_commands_and_prompt_refresh(terminal_harness, 
         # A shorter dynamic replacement must remove the old text and indicator.
         harness.app.main_session.bottom_toolbar = "OK"
         assert harness.app.reserved_toolbar.refresh()
-        assert terminal.screen.display[-1] == "OK" + " " * 78
+        assert terminal.screen.display[-1] == "OK" + " " * 77 + LAST_BLANK
     assert terminal.screen.margins is None
     assert terminal.screen.display[-1].strip() == ""
 
