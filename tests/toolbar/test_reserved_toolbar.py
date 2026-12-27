@@ -15,7 +15,7 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.layout import HSplit, Layout, Window
-from prompt_toolkit.output import ColorDepth
+from prompt_toolkit.output import ColorDepth, DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
 from prompt_toolkit.styles import Style
@@ -1037,6 +1037,19 @@ class TestNestedPrompts:
                 pass
             assert nested.app.output is harness.backend
             assert harness.toolbar.bridge is main_bridge
+        finally:
+            harness.close()
+
+    def test_a_prompt_on_the_output_the_application_was_given_can_use_the_rows(self, monkeypatch) -> None:
+        """On Windows what is written goes through another object than that one."""
+        harness = Harness()
+        try:
+            harness.toolbar.start()
+            nested: PromptSession[str] = PromptSession(input=harness.pipe, output=harness.backend, bottom_toolbar="NESTED")
+            monkeypatch.setattr(harness.toolbar.display.terminal, "_output", DummyOutput())
+            assert harness.toolbar.can_manage(nested) is True
+            nested.app.output = DummyOutput()
+            assert harness.toolbar.can_manage(nested) is False
         finally:
             harness.close()
 

@@ -358,7 +358,7 @@ class ReservedToolbar:
             self._display is not None
             and not self._display.handoff_active
             and session.input is self._session.input
-            and session.app.output in (self._bound_output, self._display.terminal.output)
+            and session.app.output in (self._bound_output, self._display.terminal.backend)
             and native_toolbar_container(session) is not None
         )
 

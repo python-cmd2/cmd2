@@ -483,6 +483,34 @@ class TestDraggedDuringOutput:
             shown = [row for row in rows.scrolled_off + rows.shown[:-lines] if row]
             assert shown == [f"out {number}" for number in range(next(numbers))]
 
+    @pytest.mark.parametrize("steps", [1, 2])
+    def test_a_line_is_not_written_over_the_toolbar_which_the_cursor_was_put_on(self, make_rows, lines, steps) -> None:
+        """Windows Terminal can move everything up as its window gets shorter, but for the cursor.
+
+        That is on a row of the old toolbar then. The display hears of each step but the last, so that the
+        write finds the size which it expects.
+        """
+        rows = make_rows(lines)
+        rows.content = "\n".join(name.rjust(60) for name in rows.names)
+        screen = rows.terminal.screen
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            for number in range(30):
+                rows.write(f"out {number}\n")
+            for step in range(steps):
+                rows.resize(23 - step)
+                assert wait_for(lambda: rows.band == rows.content.split("\n"))
+            row = screen.cursor.y
+            screen.history.top.append(screen.buffer.pop(0))
+            for y in sorted(screen.buffer):
+                screen.buffer[y - 1] = screen.buffer.pop(y)
+            self.drag_on(rows, screen.lines - 1, 80)
+            screen.cursor.y = row
+            assert "BAR 1" in rows.shown[row]
+            rows.write("out 30\n")
+            rows.write("out 31\n")
+            assert rows.band == rows.content.split("\n")
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == [f"out {number}" for number in range(32)]
+
     def test_output_is_written_even_if_the_toolbar_cannot_be_drawn_again(self, make_rows, monkeypatch, lines) -> None:
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():

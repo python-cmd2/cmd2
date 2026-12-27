@@ -345,9 +345,9 @@ rendering does not do:
   much shorter. iTerm2 moves the top lines of the window into its history then, even if there are
   empty rows above the toolbar, and a program cannot move back up to what is in the history.
 - A copy of the toolbar can be left in the output, and a line or two of the output be lost, when the
-  corner of the window is dragged so fast that the window gets much shorter in a single step. iTerm2
-  can leave the cursor on the last row of the toolbar then, and what a command prints next is
-  written there. This has only been seen in iTerm2.
+  corner of the window is dragged very fast. The terminal can leave the cursor on a row of the
+  toolbar then, and what a command prints next is written there. This has been seen in iTerm2, when
+  the window gets much shorter in a single step, and rarely in Windows Terminal.
 - The last lines above the prompt can be erased when the window's edge is dragged very quickly. This
   is rare, and has only been seen in iTerm2.
 

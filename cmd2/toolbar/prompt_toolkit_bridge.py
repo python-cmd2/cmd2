@@ -407,7 +407,7 @@ class PromptToolkitBridge:
             self._rows_written_on = 0 if visible.endswith("\n") else 1
         geometry = self._display.geometry
         if geometry is not None:
-            self._line_in_progress.add(written, geometry.columns)
+            self._line_in_progress.add(written, geometry.row_columns)
         else:
             # The window is too short for the toolbar, and the line is not followed meanwhile
             self._line_in_progress.lose()
@@ -454,7 +454,7 @@ class PromptToolkitBridge:
         if (
             geometry is None
             or not self._display.terminal.cursor_was_moved
-            or not self._line_in_progress.fills_its_row(geometry.columns)
+            or not self._line_in_progress.fills_its_row(geometry.row_columns)
             or self._sequence_start
         ):
             return
@@ -463,7 +463,7 @@ class PromptToolkitBridge:
             self._end_line()
             self._line_in_progress.clear()
         elif first and last_cell:
-            self._display.output.write_raw(f"\x1b[{geometry.columns - get_cwidth(last_cell) + 1}G{last_cell}")
+            self._display.output.write_raw(f"\x1b[{geometry.row_columns - get_cwidth(last_cell) + 1}G{last_cell}")
             self._display.output.flush()
 
     @property
@@ -491,7 +491,7 @@ class PromptToolkitBridge:
         return (
             self._command_saved_the_cursor
             or bool(self._sequence_start)
-            or (geometry is not None and self._line_in_progress.may_fill_its_row(geometry.columns))
+            or (geometry is not None and self._line_in_progress.may_fill_its_row(geometry.row_columns))
         )
 
     def forget_unfinished_command_output(self) -> None:
@@ -536,7 +536,7 @@ class PromptToolkitBridge:
         with self._lock.transaction("cursor column"):
             geometry = self._display.geometry
             if geometry is not None:
-                self._line_in_progress.place(column - 1, geometry.columns)
+                self._line_in_progress.place(column - 1, geometry.row_columns)
             if self._cursor_column_awaited:
                 self._cursor_column_awaited = False
                 self._unfinished_command_output = column > 1
@@ -571,7 +571,7 @@ class PromptToolkitBridge:
             self.reconfigure_if_resized()
             has_to_wait = self.toolbar_has_to_wait or _CURSOR_SAVE.search(data)
             if monotonic() < self._may_be_resized_until and not has_to_wait:
-                self._display.clear_band_for_output()
+                self._display.clear_band_for_output(cursor_row_is_fresh=self._rows_written_on == 0)
             self._start_the_next_row(data)
 
     def finish_command_output(self) -> None:

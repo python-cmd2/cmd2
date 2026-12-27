@@ -36,6 +36,7 @@ from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 from .pager import Pager, output_fits, text_columns, writable
 from .toolbar.managed_output import OutputHold, SerializedTerminalWriter
 from .toolbar.reserved_output import ReservedOutput
+from .toolbar.terminal_display import columns_before_wrapping
 
 if TYPE_CHECKING:
     from .cmd2 import Cmd
@@ -407,16 +408,8 @@ class _ContextStdoutProxy(StdoutProxy):
         return is_legacy_console(self._output)
 
     def _wrap_columns(self) -> int:
-        """Return how many columns the terminal fits on a row before it wraps a line.
-
-        prompt-toolkit's Windows outputs report one column fewer than the console has, which
-        keeps what prompt-toolkit draws out of the last column. Text written raw is wrapped by
-        the console itself, at the width of its screen buffer.
-        """
-        screen_buffer_info = getattr(self._output, "get_win32_screen_buffer_info", None)
-        if screen_buffer_info is not None:
-            return max(1, int(screen_buffer_info().dwSize.X))
-        return max(1, self._output.get_size().columns)
+        """Return how many columns the terminal fits on a row before it wraps a line."""
+        return columns_before_wrapping(self._output)
 
     @staticmethod
     def _width(line: str) -> int:

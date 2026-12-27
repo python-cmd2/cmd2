@@ -58,7 +58,8 @@ class NativeCursorOutput(Vt100_Output):
         return SimpleNamespace(
             dwCursorPosition=SimpleNamespace(X=self.column - 1),
             srWindow=SimpleNamespace(Left=0, Top=0),
-            dwSize=SimpleNamespace(X=size.columns, Y=size.rows),
+            # prompt-toolkit's size leaves out the last column, for the console not to wrap what it draws
+            dwSize=SimpleNamespace(X=size.columns + 1, Y=size.rows),
         )
 
     def write_raw(self, data: str) -> None:
@@ -1182,6 +1183,42 @@ class TestStaleState:
         harness.clear()
         harness.bridge.before_managed_write(mark)
         assert harness.written() == written
+
+    @pytest.mark.usefixtures("qualified_native_double")
+    @pytest.mark.parametrize(
+        ("line", "following", "written"),
+        [
+            pytest.param("x" * 40, "y", "\r\n", id="full"),
+            pytest.param("x" * 39, "y", "", id="one column is free"),
+            pytest.param("x" * 39 + "e", "\u0301", "\x1b[40Ge", id="an accent"),
+        ],
+    )
+    def test_a_row_is_as_long_as_the_windows_console_makes_it(self, line, following, written) -> None:
+        """That is one column more than the size which prompt-toolkit gives for such a console."""
+        harness = Harness(columns=39, backend_type=NativeCursorOutput)
+        harness.bridge.note_managed_write(data=line)
+        harness.display.terminal.cursor_was_moved = True
+        harness.clear()
+        harness.bridge.before_managed_write(following)
+        assert harness.written() == written
+
+    @pytest.mark.usefixtures("qualified_native_double")
+    def test_a_line_whose_start_is_told_later_fills_a_row_of_the_windows_console(self) -> None:
+        harness = Harness(columns=39, backend_type=NativeCursorOutput)
+        harness.bridge.await_cursor_column()
+        harness.bridge.note_managed_write(data="x" * 35)
+        harness.bridge.note_cursor_column(6)
+        harness.display.terminal.cursor_was_moved = True
+        harness.clear()
+        harness.bridge.before_managed_write("y")
+        assert harness.written() == "\r\n"
+
+    @pytest.mark.usefixtures("qualified_native_double")
+    def test_the_toolbar_waits_where_a_row_of_a_windows_console_may_be_full(self) -> None:
+        harness = Harness(columns=39, backend_type=NativeCursorOutput)
+        for data, waits in [("\u2764\ufe0f" + "x" * 37, False), ("x", True), ("xx", False)]:
+            harness.bridge.note_managed_write(data=data)
+            assert harness.bridge.toolbar_has_to_wait is waits, data
 
     def test_the_toolbar_waits_where_a_row_may_be_full(self) -> None:
         """Terminals do not agree on the width of some emoji, and so on where the next character goes."""

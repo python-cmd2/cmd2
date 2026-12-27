@@ -44,6 +44,7 @@ from .scroll_region import (
     reset_scroll_region_sequence,
     scroll_region_sequence,
 )
+from .windows_output import keep_wrapping
 
 if TYPE_CHECKING:  # pragma: no cover
     from prompt_toolkit.output import Output
@@ -66,6 +67,21 @@ _DISQUALIFIED_BACKENDS = {
     "prompt_toolkit.output.DummyOutput": "dummy output is not a terminal",
     "prompt_toolkit.output.base.DummyOutput": "dummy output is not a terminal",
 }
+
+
+def columns_before_wrapping(output: "Output") -> int:
+    """Return how many columns the terminal fits on a row before it goes on in the next one.
+
+    prompt-toolkit's Windows outputs report one column fewer than the console has, which keeps what
+    prompt-toolkit draws out of the last column. Text written raw is wrapped by the console itself, at
+    the width of its screen buffer.
+
+    :param output: the output of the terminal
+    :return: the number of columns, at least 1
+    """
+    screen_buffer_info = getattr(output, "get_win32_screen_buffer_info", None)
+    columns = output.get_size().columns if screen_buffer_info is None else screen_buffer_info().dwSize.X
+    return max(1, int(columns))
 
 
 def _class_name(obj: object) -> str:
@@ -100,10 +116,19 @@ class Geometry:
     #: Rows withheld from the scroll region at the bottom of the screen.
     reserved_rows: int
 
+    #: Columns which output fills before the terminal goes on in the next row, if that is not
+    #: ``columns``. A Windows console has one more than prompt-toolkit draws in.
+    columns_before_wrapping: int | None = None
+
     #: Identity of the screen buffer and viewport origin. A viewport-origin change invalidates
     #: the generation even when width and height are identical, because absolute row numbers
     #: then address different cells. ``None`` where the backend exposes no such notion.
     buffer_id: object = None
+
+    @property
+    def row_columns(self) -> int:
+        """How many columns of output a row holds."""
+        return self.columns_before_wrapping or self.columns
 
     @property
     def usable_rows(self) -> int:
@@ -142,7 +167,8 @@ class PhysicalTerminal:
         """
         if getattr(output, "is_reserved_adapter", False):
             raise TypeError("PhysicalTerminal must wrap the original backend, not the reserved adapter")
-        self._output = output
+        self._backend = output
+        self._output = keep_wrapping(output)
         #: Whether the cursor has been moved away and back since the last output. A terminal can have
         #: forgotten by that to start another row for the next character of a line which fills its row.
         self.cursor_was_moved = False
@@ -150,14 +176,19 @@ class PhysicalTerminal:
         self.command_has_margins = False
 
     @property
+    def backend(self) -> "Output":
+        """The original backend object, which the application was given."""
+        return self._backend
+
+    @property
     def output(self) -> "Output":
-        """The original backend object."""
+        """What to write to the terminal through: the backend, except for how a Windows console is flushed."""
         return self._output
 
     @property
     def backend_name(self) -> str:
         """Fully qualified class name of the selected backend."""
-        return _class_name(self._output)
+        return _class_name(self._backend)
 
     def capability(self) -> tuple[bool, str]:
         """Decide whether this backend supports a reserved row, and say why.
@@ -262,6 +293,7 @@ class PhysicalTerminal:
             generation=generation,
             physical_rows=size.rows,
             columns=size.columns,
+            columns_before_wrapping=columns_before_wrapping(self._output),
             reserved_rows=reserved_rows,
             buffer_id=self.buffer_id(),
         )
@@ -565,18 +597,21 @@ class TerminalDisplay:
         # prompt redraws itself after a resize.
         self._terminal.erase_below_cursor(cursor_row_is_fresh=cursor_row_is_fresh)
 
-    def clear_band_for_output(self) -> None:
+    def clear_band_for_output(self, *, cursor_row_is_fresh: bool = False) -> None:
         """Give a write the whole screen, on a terminal which may have a size it has not told of.
 
         No region fits then. Output would run on to the toolbar past the end of one which is too long, and
         stop scrolling below the end of one which is too short. :meth:`renew_region` ends this, and is to
         be called as soon as the output is written.
+
+        :param cursor_row_is_fresh: as for :meth:`reconfigure`. The band can be on that row: Windows Terminal
+            can move everything up as its window gets shorter, but for the cursor.
         """
         if self._geometry is None:
             return
         self.band_may_be_lost = True
         self._terminal.show_drawn_part()
-        self._clear_old_band(self._geometry.reserved_rows)
+        self._clear_old_band(self._geometry.reserved_rows, cursor_row_is_fresh=cursor_row_is_fresh)
 
     def renew_region(self) -> None:
         """Install the region again as it is, for a terminal which may have lost it.
