@@ -188,6 +188,10 @@ class App(cmd2.Cmd):
         super().__init__(refresh_interval=0.5)
 ```
 
+The toolbar is also redrawn when a command writes output, whether or not you set an interval, so a
+command which keeps a count or a state in the toolbar has it shown as it goes. If a command clears
+the screen or resets the terminal, that is what brings the toolbar back.
+
 See the
 [getting_started.py](https://github.com/python-cmd2/cmd2/blob/main/examples/getting_started.py)
 example for a demonstration of this technique. Run its `work 5` command to see the clock update

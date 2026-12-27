@@ -1032,7 +1032,7 @@ class TestHandoffReturnRestoresEverything:
         stream.truncate(0), stream.seek(0)
         display.output.erase_down()
         display.output.flush()
-        assert stream.getvalue() == "\x1b[23M"
+        assert stream.getvalue() == "\x1b[0m\x1b[23M"
         assert "\x1b[J" not in stream.getvalue()
 
     def test_an_unqualified_backend_is_still_unqualified_after_a_handoff(self) -> None:

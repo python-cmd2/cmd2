@@ -70,7 +70,7 @@ class TestBoundedErases:
         adapter, stream, _ = make_reserved(rows=24)
         adapter.erase_down()
         adapter.flush()
-        assert stream.getvalue() == "\x1b[23M"
+        assert stream.getvalue() == "\x1b[0m\x1b[23M"
         assert "\x1b[J" not in stream.getvalue()
 
     def test_erase_down_clears_the_whole_usable_region(self) -> None:
@@ -78,7 +78,7 @@ class TestBoundedErases:
         adapter, stream, _ = make_reserved(rows=24, reserved=2)
         adapter.erase_down()
         adapter.flush()
-        assert stream.getvalue() == "\x1b[22M"
+        assert stream.getvalue() == "\x1b[0m\x1b[22M"
 
     def test_erase_screen_homes_inside_the_region_first(self) -> None:
         """Ctrl-L reaches erase_screen. DL clears downward, so covering the usable area
@@ -86,15 +86,24 @@ class TestBoundedErases:
         adapter, stream, _ = make_reserved(rows=24)
         adapter.erase_screen()
         adapter.flush()
-        assert stream.getvalue() == "\x1b[1;1H\x1b[23M"
+        assert stream.getvalue() == "\x1b[0m\x1b[1;1H\x1b[23M"
         assert "\x1b[2J" not in stream.getvalue()
+
+    @pytest.mark.parametrize("erase", ["erase_down", "erase_screen"])
+    def test_an_erase_is_not_in_a_color_which_a_command_has_left_on(self, erase) -> None:
+        """The rows which take the place of deleted ones have the background color the terminal was last told."""
+        adapter, stream, _ = make_reserved(rows=24)
+        adapter.write_raw("\x1b[41mred")
+        getattr(adapter, erase)()
+        adapter.flush()
+        assert stream.getvalue().startswith("\x1b[41mred\x1b[0m\x1b[")
 
     def test_the_erase_count_follows_a_resize(self) -> None:
         adapter, stream, display = make_reserved(rows=24)
         display._geometry = Geometry(generation=2, physical_rows=40, columns=80, reserved_rows=1)
         adapter.erase_down()
         adapter.flush()
-        assert stream.getvalue() == "\x1b[39M"
+        assert stream.getvalue() == "\x1b[0m\x1b[39M"
 
     def test_erase_end_of_line_is_left_alone(self) -> None:
         """It is bounded by the line it is on, so the reservation has nothing to add."""
@@ -446,7 +455,7 @@ class TestSuspendedReservation:
         stream.truncate(0), stream.seek(0)
         adapter.erase_down()
         adapter.flush()
-        assert stream.getvalue() == "\x1b[23M"
+        assert stream.getvalue() == "\x1b[0m\x1b[23M"
 
     def test_a_stale_adapter_stays_safe_after_the_terminal_shrinks(self) -> None:
         """The guest resized the window below the floor. Anything still holding the adapter

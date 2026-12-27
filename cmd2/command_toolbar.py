@@ -49,6 +49,9 @@ _STARTUP_TIMEOUT = 10.0
 #: callback blocked inside it would otherwise hold whoever is tearing the display down.
 _SHUTDOWN_TIMEOUT = 10.0
 
+#: How soon after one redraw the next can follow while a command runs, however much it writes. No eye can follow more.
+_SHORTEST_REFRESH = 0.02
+
 #: How long a pager waits for the terminal to say where its cursor is, which is as long as prompt-toolkit does
 _CURSOR_REPORT_TIMEOUT = 1.0
 
@@ -930,6 +933,9 @@ class CommandToolbar:
         stack.callback(setattr, self.app, "layout", self.app.layout)
         self._apply_display_layout()
         settings: list[tuple[str, object]] = [("key_bindings", self._bindings), ("erase_when_done", erase_when_done)]
+        if bridge is not None:
+            # Each write asks for the toolbar to be drawn again, and get_bottom_toolbar() is called for that
+            settings.append(("min_redraw_interval", _SHORTEST_REFRESH))
         # A display started for the pager draws on the terminal's alternate screen from its start to its stop. On the
         # screen the pager was opened from, it would draw from the first column of the cursor's row and erase from there
         # as it stopped, taking with it a line which earlier output left unfinished. Leaving the alternate screen puts

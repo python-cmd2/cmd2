@@ -547,6 +547,20 @@ class TestDraggedDuringOutput:
             rows.write("\x1b82")
             assert "step 2" in rows.shown
 
+    @pytest.mark.parametrize("size", [(24, 78), (23, 80)], ids=["narrower", "shorter"])
+    @pytest.mark.parametrize("length", [1, 7, 39])
+    def test_a_long_line_which_comes_in_pieces_is_all_there(self, make_rows, lines, size, length) -> None:
+        """After a full row, the terminal starts another for the next character, and forgets to if the cursor is moved."""
+        rows = make_rows(lines)
+        text = "abcdefghijklmnopqrstuvwxyz" * 10
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.resize(*size)
+            for start in range(0, len(text), length):
+                rows.write(text[start : start + length])
+            assert "".join(rows.shown[:-lines]) == text
+            rows.write("\n")
+            assert rows.band == rows.names
+
     def test_output_is_as_the_command_wrote_it_once_the_drag_is_over(self, make_rows, clock, lines) -> None:
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
@@ -556,6 +570,139 @@ class TestDraggedDuringOutput:
             written = len(rows.terminal.getvalue())
             rows.write("one\n")
             assert rows.terminal.getvalue()[written:] == "one\n"
+
+
+class TestLinesInPieces:
+    """A long line is written a piece at a time, and the toolbar is drawn again after each of them."""
+
+    @staticmethod
+    def shown_after(rows: Rows, pieces: list[str]) -> list[str]:
+        """Write as a command whose toolbar changes all the time, and tell what is on the screen above it."""
+        contents = itertools.count()
+        rows.app.main_session.bottom_toolbar = lambda: f"BAR {next(contents)}"
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            for piece in pieces:
+                rows.write(piece)
+                rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
+            return [row for row in rows.shown[:-1] if row]
+
+    @pytest.mark.parametrize("length", [1, 7, 40, 80, 200])
+    @pytest.mark.parametrize("color", ["", "\x1b[31m"], ids=["plain", "colored"])
+    def test_none_of_it_is_lost(self, make_rows, length, color) -> None:
+        text = "abcdefghijklmnopqrstuvwxyz" * 10
+        shown = self.shown_after(make_rows(1), [color + text[at : at + length] for at in range(0, len(text), length)])
+        assert shown == [text[:80], text[80:160], text[160:240], text[240:]]
+
+    def test_none_of_one_with_wide_characters_is_lost(self, make_rows) -> None:
+        text = "ab広い画面cd" * 20
+        assert re.sub(r"\s", "", "".join(self.shown_after(make_rows(1), list(text)))) == text
+
+    def test_a_full_row_which_is_drawn_again_stays_on_its_row(self, make_rows) -> None:
+        """What comes next starts with a carriage return, and does not need another row."""
+        assert self.shown_after(make_rows(1), [f"\r{number:080}" for number in range(5)]) == [f"{4:080}"]
+
+    def test_a_line_is_left_to_the_terminal_while_the_toolbar_stays_as_it_is(self, make_rows) -> None:
+        """Nothing has moved the cursor, and a line which the terminal wraps itself can be copied as one."""
+        rows = make_rows(1)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            for text in ("x" * 80, "next"):
+                written = len(rows.terminal.getvalue())
+                rows.write(text)
+                assert rows.terminal.getvalue()[written:] == text
+
+    def test_a_resize_which_the_write_itself_notices_moves_the_cursor_too(self, make_rows) -> None:
+        rows = make_rows(1)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("x" * 80)
+            resize(rows.harness, rows.terminal, 23, 80)
+            rows.write("next")
+            assert [row for row in rows.shown[:-1] if row] == ["x" * 80, "next"]
+
+    def test_the_toolbar_is_not_asked_for_with_each_of_many_writes(self, make_rows) -> None:
+        """get_bottom_toolbar() can take a while, and would hold up a command which writes a lot."""
+        rows = make_rows(1)
+        ui = rows.app.main_session.app
+        before = ui.min_redraw_interval
+        with rows.app._reserved_toolbar_context():
+            with rows.app._command_toolbar_context():
+                assert ui.min_redraw_interval == command_toolbar._SHORTEST_REFRESH
+            assert ui.min_redraw_interval == before
+
+    def test_a_row_which_ends_when_it_is_full_is_followed_by_the_next(self, make_rows) -> None:
+        assert self.shown_after(make_rows(1), ["x" * 80, "\n", "next"]) == ["x" * 80, "next"]
+
+    def test_the_toolbar_is_drawn_while_a_full_row_stays_unfinished(self, make_rows) -> None:
+        """As with a display which a command goes on drawing over: it may be a long time until there is more."""
+        rows = make_rows(1)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write("x" * 80)
+            rows.content = "LATER"
+            rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
+            assert rows.band == ["LATER"]
+
+
+@pytest.mark.parametrize("lines", COUNTS)
+class TestWipedByACommand:
+    """What a command writes can take the toolbar off the screen, or the region away."""
+
+    @pytest.mark.parametrize(
+        "pieces",
+        [
+            ["\x1b[2J\x1b[H"],
+            ["\x1b[H\x1b[J"],
+            ["\x1b[H\x1b[0J"],
+            ["\x1bc"],
+            ["\x1b[r"],
+            ["\x1b[2", "J\x1b[H"],
+            ["\x1b", "c"],
+        ],
+    )
+    def test_the_toolbar_is_drawn_again_with_the_same_write(self, make_rows, lines, pieces) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            for piece in pieces:
+                rows.write(piece)
+            assert rows.is_reserved(24)
+            rows.write("new content")
+            assert rows.shown[0] == "new content"
+            for number in range(30):
+                rows.write(f"\nline {number}")
+            assert rows.is_reserved(24)
+            assert rows.shown[-lines - 1] == "line 29"
+
+    @pytest.mark.parametrize("switch", ["\x1b[?1049h", "\x1b[?1049h\x1b[?1049l"], ids=["there", "and back"])
+    def test_the_toolbar_is_on_the_screen_which_the_command_switches_to(self, make_rows, lines, switch) -> None:
+        rows = make_rows(lines)
+        rows.terminal.screen.models_alternate_screen = True
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write(switch)
+            assert rows.is_reserved(24)
+
+    def test_a_scroll_region_of_the_command_s_own_is_left_alone(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("\x1b[3;9rits own")
+            rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
+            assert rows.terminal.screen.margins == pyte.screens.Margins(2, 8)
+            rows.write("\x1b[r")
+            assert rows.is_reserved(24)
+
+    def test_the_toolbar_is_not_drawn_in_the_middle_of_a_link(self, make_rows, lines) -> None:
+        """The terminal would end the link there, and show the rest of its address as text."""
+        rows = make_rows(lines)
+        contents = itertools.count()
+        rows.harness.app.main_session.bottom_toolbar = lambda: f"BAR {next(contents)}"
+        pieces = ["see \x1b]8;;http://example.com/a", "b", "c\x1b", "\\link\x1b]8;;\x1b\\\n"]
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            for piece in pieces:
+                rows.write(piece)
+                rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
+            assert "".join(pieces) in rows.terminal.getvalue()
 
 
 @pytest.mark.parametrize("lines", COUNTS)

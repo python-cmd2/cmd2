@@ -15,6 +15,7 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.layout import HSplit, Layout, Window
+from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.shortcuts import PromptSession
 from prompt_toolkit.styles import Style
@@ -407,6 +408,26 @@ class TestFirstPaint:
             harness.toolbar.start()
             reverse = "\x1b[0;7m"
             assert f"{reverse}STATUS{reverse}{' ' * 73}{LAST_BLANK}" in harness.written()
+        finally:
+            harness.close()
+
+    def test_the_band_follows_the_application_s_style_transformation(self) -> None:
+        """One which swaps light and dark colors changes the prompt, so the toolbar has to go with it."""
+        harness = Harness()
+        try:
+            harness.session.bottom_toolbar = [("noreverse fg:#202020 bg:#ffff80", "STATUS")]
+            harness.session.color_depth = ColorDepth.DEPTH_24_BIT
+            harness.toolbar.start()
+            assert "38;2;32;32;32;48;2;255;255;128mSTATUS" in harness.written()
+            harness.clear()
+            harness.session.swap_light_and_dark_colors = True
+            harness.toolbar.refresh()
+            swapped = harness.app.style_transformation.transform_attrs(
+                harness.app.renderer.style.get_attrs_for_style_str("noreverse fg:#202020 bg:#ffff80")
+            )
+            red, green, blue = (int(swapped.bgcolor[at : at + 2], 16) for at in (0, 2, 4))
+            assert (red, green, blue) != (255, 255, 128)
+            assert f"48;2;{red};{green};{blue}mSTATUS" in harness.written()
         finally:
             harness.close()
 

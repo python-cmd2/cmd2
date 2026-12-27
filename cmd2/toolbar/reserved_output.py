@@ -124,11 +124,15 @@ class ReservedOutput(Output):
         left of a nonzero cursor column, which ``ED`` would have preserved. The substitution
         is only sound inside an active reservation, so outside one the backend's own erase is
         what runs.
+
+        The rows which take the place of deleted ones have the background color which the terminal
+        was last told, which can be one that a command has left on. It is reset first.
         """
         geometry = self._display.geometry
         if geometry is None:
             self._wrapped.erase_down()
             return
+        self._wrapped.reset_attributes()
         self._wrapped.write_raw(bounded_erase_down_sequence(geometry.usable_rows))
 
     def erase_screen(self) -> None:
@@ -145,6 +149,7 @@ class ReservedOutput(Output):
         if geometry is None:
             self._wrapped.erase_screen()
             return
+        self._wrapped.reset_attributes()
         self._wrapped.write_raw(bounded_erase_screen_sequence(geometry.usable_rows))
 
     def erase_end_of_line(self) -> None:

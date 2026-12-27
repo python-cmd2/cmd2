@@ -43,6 +43,7 @@ from prompt_toolkit.formatted_text import to_formatted_text
 from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.output import ColorDepth
+from prompt_toolkit.styles import DummyStyleTransformation
 from prompt_toolkit.utils import get_cwidth
 
 from .scroll_region import cursor_restore_sequence, cursor_save_sequence
@@ -52,7 +53,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Callable, Mapping
 
     from prompt_toolkit.formatted_text import AnyFormattedText, StyleAndTextTuples
-    from prompt_toolkit.styles import Attrs, BaseStyle
+    from prompt_toolkit.styles import Attrs, BaseStyle, StyleTransformation
 
     from .terminal_display import TerminalDisplay
 
@@ -339,6 +340,7 @@ class ToolbarPainter:
         color_depth: "Callable[[], ColorDepth]",
         default_style: str = "",
         text_style: str = "",
+        style_transformation: "Callable[[], StyleTransformation]" = DummyStyleTransformation,
     ) -> None:
         """Bind a painter to the display that owns the reservation.
 
@@ -356,6 +358,8 @@ class ToolbarPainter:
         :param color_depth: returns the color depth to render attributes at, which can change
         :param default_style: the style for padding and truncation-indicator cells
         :param text_style: the style under every fragment's own
+        :param style_transformation: returns what changes styles once they are resolved, as one
+            does which swaps light and dark colors
         """
         self._display = display
         self._output = display.terminal.output
@@ -364,6 +368,7 @@ class ToolbarPainter:
         self._color_depth = color_depth
         self._default_style = default_style
         self._text_style = text_style
+        self._style_transformation = style_transformation
         self._last: PreparedFrame | None = None
         self._last_band: tuple[int, int, int, object, int] | None = None
         self._pending_error: BaseException | None = None
@@ -422,7 +427,8 @@ class ToolbarPainter:
                 text_style=self._text_style,
             )
             styles = {cell.style for row in frame.rows for cell in row}
-            attrs = {style: self._style.get_attrs_for_style_str(style) for style in styles}
+            transform = self._style_transformation().transform_attrs
+            attrs = {style: transform(self._style.get_attrs_for_style_str(style)) for style in styles}
             color_depth = self._color_depth()
         except Exception as error:  # noqa: BLE001 - a toolbar callback must not end a command
             # The last good frame stays on screen. A toolbar that blanks itself because a
@@ -491,6 +497,7 @@ class ToolbarPainter:
                 # both, so the renderer's next write lands where and how it expects.
                 self._output.write_raw(cursor_save_sequence())
                 saved_cursor = True
+                self._display.terminal.cursor_was_moved = True
                 self._output.disable_autowrap()
                 for row_index, column, changed in runs:
                     self._output.write_raw(_cursor_position_sequence(last_index - row_index, column + 1))

@@ -37,6 +37,7 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.renderer import CPR_Support
 
+from .line_in_progress import LineInProgress
 from .output_recorder import OperationBatch, PreflightFacts, RecordingOutput
 from .terminal_transaction import TerminalLock, assert_no_terminal_transaction
 
@@ -67,11 +68,24 @@ _RESIZE_GOES_ON = 0.5
 #: each sequence of every run, which takes a time that goes up with the square of its length.
 _INVISIBLE_CONTROL = re.compile(r"\r|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
+#: Output which begins with a character that is shown, after no more than colors and strings such as a link
+_TEXT_FIRST = re.compile(r"(?:\x1b\[[0-9;:]*m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*[^\x00-\x1f\x7f]")
+
 #: What saves the cursor: DECSC, and the form of it which SCO's console had
 _CURSOR_SAVE = re.compile(r"\x1b7|\x1b\[s")
 
-#: The start of a sequence which a write can end with, for the next write to finish
-_SEQUENCE_START = re.compile(r"\x1b(?:\[[0-?]*[ -/]*)?\Z")
+#: What takes the cursor back to a row which may have been written on: CUU, CPL, CUP, HVP, VPA, RI, and
+#: going back to a saved cursor
+_CURSOR_RETURN = re.compile(r"\x1b\[[0-9;]*[AFHfdu]|\x1b[M8]")
+
+#: What can take the toolbar off the screen, or the scroll region away: erasing down to the end of the
+#: screen or all of it, resetting the terminal or only its modes, setting the region back to the whole
+#: screen, and switching to the alternate screen or back
+_TOOLBAR_LOSS = re.compile(r"\x1b\[[02]?J|\x1bc|\x1b\[!p|\x1b\[;?r|\x1b\[\?(?:47|1047|1049)[hl]")
+
+#: The start of a sequence which a write can end with, for the next write to finish. One which holds a
+#: string, such as a window title, a link or a picture, goes on until it is ended by BEL or ST.
+_SEQUENCE_START = re.compile(r"(\x1b[]P_])[^\x07\x1b]*(\x1b?)\Z|\x1b(?:\[[0-?]*[ -/]*)?\Z")
 
 
 class ReservedModeFailureError(RuntimeError):
@@ -214,9 +228,13 @@ class PromptToolkitBridge:
         self._prompt_is_drawn = False
         self._key_processor: KeyProcessor | None = None
         self._command_saved_the_cursor = False
+        # Whether the command has moved the cursor back to where it may have written before. A line which
+        # ends there leaves the cursor on a row which can hold some of its output.
+        self._command_moved_back = False
+        self._line_in_progress = LineInProgress()
         # Until when the terminal may have been resized again without anything here knowing of it
         self._may_be_resized_until = 0.0
-        # The start of a sequence, if the last write ended with one
+        # The start of a sequence, if the last write ended with one, without what a string in it holds
         self._sequence_start = ""
 
     # -- what is known ---------------------------------------------------------------------
@@ -321,17 +339,7 @@ class PromptToolkitBridge:
         """
         self._terminal_generation += 1
         if data:
-            visible = _INVISIBLE_CONTROL.sub("", data)
-            if visible:
-                self._unfinished_command_output = not visible.endswith("\n")
-                self._command_output_ended_a_line = visible.endswith("\n")
-                self._cursor_column_awaited = False
-            # A sequence can be split between two writes, as by a program which writes a byte at a time
-            joined = self._sequence_start + data
-            if _CURSOR_SAVE.search(joined):
-                self._command_saved_the_cursor = True
-            start = _SEQUENCE_START.search(joined)
-            self._sequence_start = start.group() if start else ""
+            self._examine_output(data)
         self._prompt_anchor = prompt_anchor
         # Only the frame in flight goes; it was prepared against the cursor and content this
         # write moved, so committing it would emit a stale frame. The renderer's baseline is
@@ -352,6 +360,51 @@ class PromptToolkitBridge:
                     self._band_lost_handler()
         self._request_redraw()
 
+    def _examine_output(self, data: str) -> None:
+        """Learn from command output where it has left the cursor, and what has become of the toolbar.
+
+        :param data: the text which was written
+        """
+        # A sequence can be split between two writes, as by a program which writes a byte at a time
+        written = self._sequence_start + data
+        start = _SEQUENCE_START.search(written)
+        self._sequence_start = ""
+        if start is not None:
+            # A string can be megabytes long, and only what begins and ends it matters
+            self._sequence_start = start[1] + start[2] if start[1] else start[0]
+            written = written[: start.start()]
+        visible = _INVISIBLE_CONTROL.sub("", written)
+        if visible:
+            self._unfinished_command_output = not visible.endswith("\n")
+            self._command_output_ended_a_line = visible.endswith("\n")
+            self._cursor_column_awaited = False
+            self._display.terminal.cursor_was_moved = False
+        geometry = self._display.geometry
+        if geometry is not None:
+            self._line_in_progress.add(written, geometry.columns)
+        if _CURSOR_SAVE.search(written):
+            self._command_saved_the_cursor = True
+        if _CURSOR_RETURN.search(written):
+            self._command_moved_back = True
+        if _TOOLBAR_LOSS.search(written):
+            self._display.band_may_be_lost = True
+
+    def _start_the_next_row(self, data: str) -> None:
+        """Go on to another row if output is about to, and the terminal may no longer know that it has to.
+
+        :param data: the text which is about to be written
+        """
+        geometry = self._display.geometry
+        if (
+            geometry is not None
+            and self._display.terminal.cursor_was_moved
+            and self._line_in_progress.fills_its_row(geometry.columns)
+            and not self._sequence_start
+            and _TEXT_FIRST.match(data)
+        ):
+            self._end_line()
+            self._line_in_progress.clear()
+
     @property
     def has_unfinished_command_output(self) -> bool:
         """Whether the last visible command output stopped part-way through a line."""
@@ -369,8 +422,16 @@ class PromptToolkitBridge:
 
         Or it has written only the start of a sequence, and what comes next has to be the rest of it.
         Anything else ends the sequence, and the terminal then shows the rest as text.
+
+        Or its line may fill the row, and holds characters which terminals do not agree on the width
+        of. Whether to start another row for the next one cannot be told: see ``before_managed_write()``.
         """
-        return self._command_saved_the_cursor or bool(self._sequence_start)
+        geometry = self._display.geometry
+        return (
+            self._command_saved_the_cursor
+            or bool(self._sequence_start)
+            or (geometry is not None and self._line_in_progress.may_fill_its_row(geometry.columns))
+        )
 
     def forget_unfinished_command_output(self) -> None:
         """Drop the verdict about a line in progress: the cursor is no longer where it left it.
@@ -385,6 +446,7 @@ class PromptToolkitBridge:
         self._command_output_ended_a_line = False
         self._command_saved_the_cursor = False
         self._sequence_start = ""
+        self._line_in_progress.clear()
 
     def await_cursor_column(self) -> None:
         """Have the cursor's column say whether a line is in progress, as a command display starts.
@@ -432,6 +494,10 @@ class PromptToolkitBridge:
         is still to go back to where it saved the cursor, since that would take the place of it,
         and not in the middle of a sequence which the command writes in pieces.
 
+        Any of this moves the cursor away and back, as painting the toolbar does. A terminal can
+        forget by that to start another row for the next character of a line which fills its row,
+        so that is done for it.
+
         :param data: what is about to be written
         """
         self._display.clear_deferred_band()
@@ -441,6 +507,7 @@ class PromptToolkitBridge:
             has_to_wait = self.toolbar_has_to_wait or _CURSOR_SAVE.search(data)
             if monotonic() < self._may_be_resized_until and not has_to_wait:
                 self._display.clear_band_for_output()
+            self._start_the_next_row(data)
 
     def finish_command_output(self) -> None:
         """Start the next prompt on a fresh line if command output left one unfinished.
@@ -450,7 +517,10 @@ class PromptToolkitBridge:
         """
         with self._lock.transaction("finish command output"):
             self._command_saved_the_cursor = False
+            # Whatever starts here clears the rows below the cursor
+            self._command_moved_back = False
             self._sequence_start = ""
+            self._line_in_progress.clear()
             self._cursor_column_awaited = False
             if self._unfinished_command_output:
                 self._end_line()
@@ -651,11 +721,10 @@ class PromptToolkitBridge:
         """Ask for another frame from inside one which emitted nothing.
 
         Not through ``_request_redraw()``. A request made before this frame began is still
-        marked pending, because only a committed frame clears it and the command display's
-        suppressed frames never commit. The scheduling which went with that request is what
-        ran this frame, so a retry coalesced into it would never be scheduled at all: a
-        frame of the built-in pager's which could not be prepared would not be followed by
-        another until a key or a refresh timer caused one.
+        marked pending, because only a frame which is drawn clears it. The scheduling which
+        went with that request is what ran this frame, so a retry coalesced into it would
+        never be scheduled at all: a frame of the built-in pager's which could not be prepared
+        would not be followed by another until a key or a refresh timer caused one.
         """
         self._redraw_pending = True
         if self._redraw_scheduler is not None:
@@ -806,8 +875,10 @@ class PromptToolkitBridge:
             # The command display owns the terminal and has nothing of its own to draw. Its
             # toolbar is repainted here; a renderer frame is not emitted, so command output and
             # the cursor it left mid-line are untouched. The frame still counts as rendered, so
-            # readiness and after-render fire as they would for any frame.
+            # readiness and after-render fire as they would for any frame. It serves the redraw
+            # which was asked for, and what is written from here on asks for another.
             self._last_emission_committed = True
+            self._redraw_pending = False
             if self._frame_committed_handler is not None:
                 self._frame_committed_handler()
             return
@@ -896,7 +967,11 @@ class PromptToolkitBridge:
             else:
                 # While a command has the terminal, the row output has just moved on to may be
                 # the old band's: the terminal dropped the scroll region when it was resized.
-                self._display.reconfigure(cursor_row_is_fresh=self._render_suppressed and self._command_output_ended_a_line)
+                self._display.reconfigure(
+                    cursor_row_is_fresh=self._render_suppressed
+                    and self._command_output_ended_a_line
+                    and not self._command_moved_back
+                )
         self._may_be_resized_until = monotonic() + _RESIZE_GOES_ON
         self.forget_prompt_anchor()
         # Installing the region has just taken the place of it, and the band is blank until it is painted
