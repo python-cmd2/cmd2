@@ -36,6 +36,7 @@ from prompt_toolkit.utils import get_cwidth, suspend_to_background_supported
 from .pager import Pager, output_fits, text_columns, writable
 from .toolbar.managed_output import OutputHold, SerializedTerminalWriter
 from .toolbar.reserved_output import ReservedOutput
+from .toolbar.terminal_display import columns_before_wrapping
 
 if TYPE_CHECKING:
     from .cmd2 import Cmd
@@ -51,6 +52,12 @@ _SHUTDOWN_TIMEOUT = 10.0
 
 #: How soon after one redraw the next can follow while a command runs, however much it writes. No eye can follow more.
 _SHORTEST_REFRESH = 0.02
+
+#: What part of its time a command may lose to a toolbar which is drawn again because of what the command writes
+_TOOLBAR_SHARE = 0.1
+
+#: How long a slow toolbar waits at the most. One which is slow only once, as when it is first asked for, is soon back.
+_LONGEST_REFRESH = 1.0
 
 #: How long a pager waits for the terminal to say where its cursor is, which is as long as prompt-toolkit does
 _CURSOR_REPORT_TIMEOUT = 1.0
@@ -255,6 +262,17 @@ def pipe_target(stream: Any) -> Any:
     return stream
 
 
+def _redraw_interval(spent: float, refresh_interval: float | None, own_interval: float | None) -> float:
+    """Return how soon after one redraw the next can follow while a command runs.
+
+    :param spent: how long the last redraw took, most of which is the application's get_bottom_toolbar()
+    :param refresh_interval: how often the application has the toolbar drawn again, which is not made longer
+    :param own_interval: the shortest time between two redraws which the application has set, if any
+    """
+    longest = min(refresh_interval or _LONGEST_REFRESH, _LONGEST_REFRESH)
+    return max(min(spent / _TOOLBAR_SHARE, longest), _SHORTEST_REFRESH, own_interval or 0.0)
+
+
 class _DisplayStillRunningError(RuntimeError):
     """Raised when the display's thread did not finish within its timeout.
 
@@ -390,16 +408,8 @@ class _ContextStdoutProxy(StdoutProxy):
         return is_legacy_console(self._output)
 
     def _wrap_columns(self) -> int:
-        """Return how many columns the terminal fits on a row before it wraps a line.
-
-        prompt-toolkit's Windows outputs report one column fewer than the console has, which
-        keeps what prompt-toolkit draws out of the last column. Text written raw is wrapped by
-        the console itself, at the width of its screen buffer.
-        """
-        screen_buffer_info = getattr(self._output, "get_win32_screen_buffer_info", None)
-        if screen_buffer_info is not None:
-            return max(1, int(screen_buffer_info().dwSize.X))
-        return max(1, self._output.get_size().columns)
+        """Return how many columns the terminal fits on a row before it wraps a line."""
+        return columns_before_wrapping(self._output)
 
     @staticmethod
     def _width(line: str) -> int:
@@ -781,6 +791,29 @@ class CommandToolbar:
                 return
             self._check_running()
 
+    def _limit_redraws(self, stack: contextlib.ExitStack, own_interval: float | None) -> None:
+        """Have a toolbar which takes long drawn less often, for as long as a command display runs.
+
+        :param stack: undoes this as the display stops
+        :param own_interval: the shortest time between two redraws which the application has set, if any
+        """
+        began = began_on_processor = 0.0
+
+        def frame_begins(_app: Application[str]) -> None:
+            nonlocal began, began_on_processor
+            began, began_on_processor = time.perf_counter(), time.thread_time()
+
+        def frame_ends(app: Application[str]) -> None:
+            # What the command goes without is the processor's time. That can be counted in steps much longer than a
+            # frame, as on Windows, but is never more than the time which has passed.
+            spent = min(time.perf_counter() - began, time.thread_time() - began_on_processor)
+            app.min_redraw_interval = _redraw_interval(spent, app.refresh_interval, own_interval)
+
+        self.app.before_render += frame_begins
+        stack.callback(self.app.before_render.remove_handler, frame_begins)
+        self.app.after_render += frame_ends
+        stack.callback(self.app.after_render.remove_handler, frame_ends)
+
     def _display_started(self, app: Application[str]) -> None:  # noqa: ARG002
         """Report that the display is up and has finished its first frame."""
         self._note_toolbar_height()
@@ -933,9 +966,10 @@ class CommandToolbar:
         stack.callback(setattr, self.app, "layout", self.app.layout)
         self._apply_display_layout()
         settings: list[tuple[str, object]] = [("key_bindings", self._bindings), ("erase_when_done", erase_when_done)]
+        own_interval = self.app.min_redraw_interval
         if bridge is not None:
             # Each write asks for the toolbar to be drawn again, and get_bottom_toolbar() is called for that
-            settings.append(("min_redraw_interval", _SHORTEST_REFRESH))
+            settings.append(("min_redraw_interval", _redraw_interval(0.0, self.app.refresh_interval, own_interval)))
         # A display started for the pager draws on the terminal's alternate screen from its start to its stop. On the
         # screen the pager was opened from, it would draw from the first column of the cursor's row and erase from there
         # as it stopped, taking with it a line which earlier output left unfinished. Leaving the alternate screen puts
@@ -947,6 +981,8 @@ class CommandToolbar:
         for name, value in settings:
             stack.callback(setattr, self.app, name, getattr(self.app, name))
             setattr(self.app, name, value)
+        if bridge is not None:
+            self._limit_redraws(stack, own_interval)
         if own_screen:
             renderer = self.app.renderer
             stack.callback(setattr, renderer, "full_screen", renderer.full_screen)

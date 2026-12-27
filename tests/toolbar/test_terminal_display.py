@@ -597,6 +597,16 @@ class TestCursorRow:
         output, _ = make_output()
         assert PhysicalTerminal(output).cursor_column() is None
 
+    def test_the_width_at_which_a_line_goes_on_in_the_next_row(self) -> None:
+        """A Windows console says so itself. prompt-toolkit's size of it leaves out the last column."""
+        console = WindowsLikeScreen()
+        console.columns = 91
+        geometry = PhysicalTerminal(console).measure(generation=1, reserved_rows=1)  # type: ignore[arg-type]
+        assert (geometry.columns, geometry.row_columns) == (91, 92)
+        output, _ = make_output(rows=24, cols=80)
+        geometry = PhysicalTerminal(output).measure(generation=1, reserved_rows=1)
+        assert (geometry.columns, geometry.row_columns) == (80, 80)
+
     def test_a_windows_console_reports_the_column(self) -> None:
         assert PhysicalTerminal(WindowsLikeScreen()).cursor_column() == 7  # type: ignore[arg-type]
 
@@ -631,13 +641,14 @@ class WindowsLikeScreen:
     def __init__(self) -> None:
         self.top = 0
         self.rows = 21
+        self.columns = 92
         self.written: list[str] = []
 
     def get_win32_screen_buffer_info(self) -> "WindowsLikeScreen._Info":
         return WindowsLikeScreen._Info(self.top)
 
     def get_size(self) -> Size:
-        return Size(rows=self.rows, columns=92)
+        return Size(rows=self.rows, columns=self.columns)
 
     def write_raw(self, data: str) -> None:
         self.written.append(data)

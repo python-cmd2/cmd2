@@ -483,6 +483,34 @@ class TestDraggedDuringOutput:
             shown = [row for row in rows.scrolled_off + rows.shown[:-lines] if row]
             assert shown == [f"out {number}" for number in range(next(numbers))]
 
+    @pytest.mark.parametrize("steps", [1, 2])
+    def test_a_line_is_not_written_over_the_toolbar_which_the_cursor_was_put_on(self, make_rows, lines, steps) -> None:
+        """Windows Terminal can move everything up as its window gets shorter, but for the cursor.
+
+        That is on a row of the old toolbar then. The display hears of each step but the last, so that the
+        write finds the size which it expects.
+        """
+        rows = make_rows(lines)
+        rows.content = "\n".join(name.rjust(60) for name in rows.names)
+        screen = rows.terminal.screen
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            for number in range(30):
+                rows.write(f"out {number}\n")
+            for step in range(steps):
+                rows.resize(23 - step)
+                assert wait_for(lambda: rows.band == rows.content.split("\n"))
+            row = screen.cursor.y
+            screen.history.top.append(screen.buffer.pop(0))
+            for y in sorted(screen.buffer):
+                screen.buffer[y - 1] = screen.buffer.pop(y)
+            self.drag_on(rows, screen.lines - 1, 80)
+            screen.cursor.y = row
+            assert "BAR 1" in rows.shown[row]
+            rows.write("out 30\n")
+            rows.write("out 31\n")
+            assert rows.band == rows.content.split("\n")
+            assert [row for row in rows.scrolled_off + rows.shown[:-lines] if row] == [f"out {number}" for number in range(32)]
+
     def test_output_is_written_even_if_the_toolbar_cannot_be_drawn_again(self, make_rows, monkeypatch, lines) -> None:
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
@@ -561,6 +589,22 @@ class TestDraggedDuringOutput:
             rows.write("\n")
             assert rows.band == rows.names
 
+    @pytest.mark.parametrize("first", ["\x1b[1A\n", "\x1b[2J\x1b[H"], ids=["up", "home"])
+    def test_none_of_the_old_toolbar_is_left_by_a_command_which_once_moved_the_cursor(self, make_rows, lines, first) -> None:
+        """The row which output moves on to is cleared of it, unless the command has been there before."""
+        rows = make_rows(lines)
+        rows.content = "\n".join(name.rjust(60) for name in rows.names)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            for number in range(30):
+                rows.write(f"line {number}\n")
+            rows.write(first)
+            for number in range(30, 60):
+                rows.write(f"line {number}\n")
+            rows.resize_before("line 60\n", 28)
+            for number in range(61, 64):
+                rows.write(f"line {number}\n")
+            assert [row for row in rows.shown[:-lines] if "BAR" in row] == []
+
     def test_output_is_as_the_command_wrote_it_once_the_drag_is_over(self, make_rows, clock, lines) -> None:
         rows = make_rows(lines)
         with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
@@ -597,6 +641,64 @@ class TestLinesInPieces:
         text = "ab広い画面cd" * 20
         assert re.sub(r"\s", "", "".join(self.shown_after(make_rows(1), list(text)))) == text
 
+    @pytest.mark.parametrize(
+        ("pieces", "expected"),
+        [
+            # The end of the row is not where it would be if what is not shown took room
+            (["\x1b[1m" + "x" * 78 + "\x1b(B\x1b[m", "yz"], ["x" * 78 + "yz"]),
+            (["x" * 40 + "\x1b(B\x1b[m" + "x" * 39 + "E", "yz"], ["x" * 79 + "E", "yz"]),
+            # The next text comes after something else than a color
+            (["x" * 79 + "E", "\x1b[?25hABC"], ["x" * 79 + "E", "ABC"]),
+            (["x" * 79 + "E", "\x1b(B\x1b[mABC"], ["x" * 79 + "E", "ABC"]),
+            (["x" * 79 + "E", "\x1b=ABC"], ["x" * 79 + "E", "ABC"]),
+            # At the edge of a row
+            (["x" * 80 + "|\b", "/\b", "-\b", "+"], ["x" * 80, "+"]),
+            (["x" * 79 + "E", "\t", "yz"], ["x" * 79 + "E", "yz"]),
+            (["x" * 79 + "e", "\u0301", "yz"], ["x" * 79 + "\u00e9", "yz"]),
+        ],
+        ids=["reset", "reset in a full row", "cursor", "reset first", "keypad", "spinner", "tab", "accent"],
+    )
+    def test_it_is_as_on_a_terminal_without_a_toolbar(self, make_rows, pieces, expected) -> None:
+        shown = self.shown_after(make_rows(1), pieces)
+        assert [row.replace(" ", "") for row in shown] == expected
+
+    def test_none_of_a_line_which_another_program_began_is_lost(self, make_rows) -> None:
+        rows = make_rows(1)
+        text = "abcdefghij" * 9
+        contents = itertools.count()
+        rows.app.main_session.bottom_toolbar = lambda: f"BAR {next(contents)}"
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            with rows.app.suspend_bottom_toolbar():
+                rows.terminal.write("g" * 20)
+            # Output does not wait until the terminal has said where that line ends, but this test is about what follows
+            assert rows.app._command_toolbar._line_is_known.wait(5)
+            for at in range(0, len(text), 10):
+                rows.write(text[at : at + 10])
+                rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
+            assert [row for row in rows.shown[:-1] if row] == ["g" * 20 + text[:60], text[60:]]
+
+    def test_a_line_goes_on_where_it_was_when_the_window_gets_narrower(self, make_rows) -> None:
+        """This terminal does not wrap it again, so the end of the line is not where the length of it says."""
+        rows = make_rows(1)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("x" * 120)
+            rows.resize(24, 60)
+            rows.write("NEXT")
+            assert [row for row in rows.shown[:-1] if row] == ["x" * 60, "x" * 40 + "NEXT"]
+
+    def test_a_line_which_began_in_a_window_too_short_for_the_toolbar_stays_whole(self, make_rows) -> None:
+        rows = make_rows(1)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("x" * 80)
+            rows.resize(2)
+            rows.write("\nabc")
+            rows.resize(24)
+            assert rows.is_reserved(24)
+            rows.write("def")
+            assert "abcdef" in rows.shown
+
     def test_a_full_row_which_is_drawn_again_stays_on_its_row(self, make_rows) -> None:
         """What comes next starts with a carriage return, and does not need another row."""
         assert self.shown_after(make_rows(1), [f"\r{number:080}" for number in range(5)]) == [f"{4:080}"]
@@ -627,8 +729,85 @@ class TestLinesInPieces:
         before = ui.min_redraw_interval
         with rows.app._reserved_toolbar_context():
             with rows.app._command_toolbar_context():
-                assert ui.min_redraw_interval == command_toolbar._SHORTEST_REFRESH
+                # It is longer by now if the first frame took long
+                assert ui.min_redraw_interval >= command_toolbar._SHORTEST_REFRESH
             assert ui.min_redraw_interval == before
+
+    @pytest.mark.parametrize(
+        ("spent", "refresh_interval", "own", "expected"),
+        [
+            (0.0, 0, None, 0.02),
+            (0.001, 0, None, 0.02),
+            (0.03, 0, None, 0.3),
+            # One call can take long, as the first which has something to import does
+            (5.0, 0, None, 1.0),
+            # The application says itself how often
+            (0.03, 0.1, None, 0.1),
+            (0.03, 0.001, None, 0.02),
+            (0.03, 10, None, 0.3),
+            (0.001, 0, 0.5, 0.5),
+        ],
+    )
+    def test_a_slow_toolbar_is_asked_for_less_often(self, spent, refresh_interval, own, expected) -> None:
+        """It takes the time from the command which it is drawn for."""
+        assert command_toolbar._redraw_interval(spent, refresh_interval, own) == pytest.approx(expected)
+
+    def test_the_time_which_the_toolbar_takes_is_measured(self, make_rows) -> None:
+        rows = make_rows(1)
+        ui = rows.app.main_session.app
+
+        def slow() -> str:
+            processor, clock = time.thread_time() + 0.02, time.perf_counter() + 0.02
+            while time.thread_time() < processor or time.perf_counter() < clock:
+                pass
+            return "BAR 1"
+
+        rows.app.main_session.bottom_toolbar = slow
+        before = ui.min_redraw_interval
+        with rows.app._reserved_toolbar_context():
+            with rows.app._command_toolbar_context():
+                rows.write("output\n")
+                assert wait_for(lambda: ui.min_redraw_interval >= 0.2)
+            # Nor is it measured while a prompt is drawn
+            assert rows.read_prompt() == "next"
+            assert ui.min_redraw_interval == before
+
+    def test_a_fast_toolbar_is_not_slow_where_the_processor_s_time_is_counted_in_large_steps(
+        self, make_rows, monkeypatch
+    ) -> None:
+        """Windows counts it in steps of 1/64 second, and any frame can be the one in which it goes on by one."""
+        rows = make_rows(1)
+        steps = itertools.count()
+        spent: list[float] = []
+
+        def record(seconds: float, *_: Any) -> float:
+            spent.append(seconds)
+            return command_toolbar._SHORTEST_REFRESH
+
+        monkeypatch.setattr(command_toolbar, "_redraw_interval", record)
+        monkeypatch.setattr(command_toolbar.time, "thread_time", lambda: next(steps) / 64)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            for _ in range(5):
+                seen = len(spent)
+                rows.write("output\n")
+                assert wait_for(lambda seen=seen: len(spent) > seen)
+        # The first is what the display starts with
+        assert min(spent[1:]) < 1 / 64
+
+    def test_a_toolbar_which_prints_is_not_asked_for_again_because_of_that(self, make_rows) -> None:
+        rows = make_rows(1)
+        asked = []
+
+        def prints() -> str:
+            asked.append(1)
+            rows.app.poutput("debug")
+            return "BAR 1"
+
+        rows.app.main_session.bottom_toolbar = prints
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            rows.write("output\n")
+            time.sleep(0.2)
+            assert len(asked) <= 4
 
     def test_a_row_which_ends_when_it_is_full_is_followed_by_the_next(self, make_rows) -> None:
         assert self.shown_after(make_rows(1), ["x" * 80, "\n", "next"]) == ["x" * 80, "next"]
@@ -690,6 +869,51 @@ class TestWipedByACommand:
             rows.app._command_toolbar._call_in_ui(rows.app.reserved_toolbar.refresh)
             assert rows.terminal.screen.margins == pyte.screens.Margins(2, 8)
             rows.write("\x1b[r")
+            assert rows.is_reserved(24)
+
+    @pytest.mark.parametrize("reset", ["\x1b[r", "\x1b[;r", "\x1b[1;24r", "\x1b[0;24r", "\x1bc", "\x1b[!p\x1b[r"])
+    def test_a_scroll_region_of_the_command_s_own_outlasts_an_erase(self, make_rows, lines, reset) -> None:
+        """The toolbar is drawn again, and what the command goes on to write scrolls where it wants it to."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("\x1b[2J\x1b[HHEADER")
+            rows.write("\x1b[3;9r\x1b[5;1H\x1b[J")
+            assert rows.band == rows.names
+            assert rows.terminal.screen.margins == pyte.screens.Margins(2, 8)
+            for number in range(12):
+                rows.write(f"\nline {number}")
+            assert rows.shown[0] == "HEADER"
+            assert rows.shown[2:9] == [f"line {number}" for number in range(5, 12)]
+            assert rows.band == rows.names
+            rows.write(reset)
+            assert rows.is_reserved(24)
+
+    def test_a_scroll_region_down_to_the_last_row_is_the_command_s_own_too(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("\x1b[10;24r\x1b[2J")
+            assert rows.terminal.screen.margins == pyte.screens.Margins(9, 23)
+
+    def test_a_resize_takes_the_place_of_a_scroll_region_of_the_command_s_own(self, make_rows, lines) -> None:
+        """The terminal drops it. What the command writes next is not to be taken for being in it still."""
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context(), rows.app._command_toolbar_context():
+            assert wait_for(lambda: rows.is_reserved(24))
+            rows.write("\x1b[3;9r")
+            assert rows.app.reserved_toolbar.display.terminal.command_has_margins is True
+            rows.resize(28)
+            assert rows.app.reserved_toolbar.display.terminal.command_has_margins is False
+            assert rows.is_reserved(28)
+
+    def test_a_scroll_region_which_the_command_leaves_does_not_outlast_it(self, make_rows, lines) -> None:
+        rows = make_rows(lines)
+        with rows.app._reserved_toolbar_context():
+            with rows.app._command_toolbar_context():
+                assert wait_for(lambda: rows.is_reserved(24))
+                rows.write("\x1b[3;9r\x1b[2J\x1b[H")
+            assert rows.read_prompt() == "next"
             assert rows.is_reserved(24)
 
     def test_the_toolbar_is_not_drawn_in_the_middle_of_a_link(self, make_rows, lines) -> None:

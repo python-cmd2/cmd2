@@ -358,7 +358,7 @@ class ReservedToolbar:
             self._display is not None
             and not self._display.handoff_active
             and session.input is self._session.input
-            and session.app.output in (self._bound_output, self._display.terminal.output)
+            and session.app.output in (self._bound_output, self._display.terminal.backend)
             and native_toolbar_container(session) is not None
         )
 
@@ -548,7 +548,8 @@ class ReservedToolbar:
         bridge, painter = self._bridge, self._painter
         if bridge is None or painter is None:
             return False
-        prepared = painter.prepare(self.content)
+        with bridge.evaluating_content():
+            prepared = painter.prepare(self.content)
         if prepared is None:
             return False
         with self._lock.transaction("paint", generation=prepared.generation):
