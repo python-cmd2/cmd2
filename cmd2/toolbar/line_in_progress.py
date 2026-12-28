@@ -22,11 +22,12 @@ if TYPE_CHECKING:  # pragma: no cover
 
 #: Sequences which are not shown and leave the cursor in its column. CSI sequences which erase, scroll, set colors
 #: or modes, or ask for something, but not the modes which move the cursor or have rows not wrap. Strings such as a
-#: window title or a link. The choice of a character set and of the keypad's mode, and saving the cursor.
+#: window title or a link. The choice of a character set and of the keypad's mode, and saving the cursor. Not what
+#: begins with ESC #, which can fill the screen and move the cursor, or make the row's characters twice as wide.
 _NOT_SHOWN = re.compile(
     r"\x1b\[(?!\?(?:\d+;)*(?:3|6|7|47|104[789])(?:;\d+)*[hl])[0-?]*[ -/]*[@JKPSTXchlmnpqt]"
     r"|\x1b[]P_][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[ !\"$-/]+[0-~]"
+    r"|\x1b(?!#)[ -/]+[0-~]"
     r"|\x1b[7=>]|\x1b\[s"
 )
 
