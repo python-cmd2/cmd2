@@ -167,6 +167,14 @@ def test_stdsim_buffer_write_bytes(stdout_sim) -> None:
     assert stdout_sim.getbytes() == b_str
 
 
+def test_stdsim_buffer_write_bytes_like(stdout_sim) -> None:
+    data = bytearray(b"abcd")
+    assert stdout_sim.buffer.write(data) == 4
+    assert stdout_sim.buffer.write(memoryview(data).cast("H")) == 4
+    data.clear()
+    assert stdout_sim.readbytes() == b"abcdabcd"
+
+
 def test_stdsim_buffer_write_str(stdout_sim) -> None:
     my_str = "Hello World"
     with pytest.raises(TypeError):
@@ -257,7 +265,7 @@ def test_stdsim_line_buffering(base_app) -> None:
         saved_size = os.path.getsize(file.name)
 
         bytes_to_write = b"hello\n"
-        stdsim.buffer.write(bytes_to_write)
+        assert stdsim.buffer.write(memoryview(bytes_to_write)) == len(bytes_to_write)
         assert os.path.getsize(file.name) == saved_size + len(bytes_to_write)
         saved_size = os.path.getsize(file.name)
 

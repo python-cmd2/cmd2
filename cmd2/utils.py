@@ -583,10 +583,10 @@ class ByteBuf:
         self.byte_buf = bytearray()
         self.std_sim_instance = std_sim_instance
 
-    def write(self, b: bytes) -> None:
-        """Add bytes to internal bytes buffer and if echo is True, echo contents to inner stream."""
+    def write(self, b: bytes | bytearray | memoryview) -> int:
+        """Store and optionally echo a bytes-like object. Return the number of bytes written."""
         if not isinstance(b, bytes):
-            raise TypeError(f"a bytes-like object is required, not {type(b)}")
+            b = memoryview(b).cast("B").tobytes()
         if not self.std_sim_instance.pause_storage:
             self.byte_buf += b
         if self.std_sim_instance.echo:
@@ -598,6 +598,7 @@ class ByteBuf:
             # to the screen more often than if we waited for the stream to flush its buffer.
             if self.std_sim_instance.line_buffering and any(newline in b for newline in ByteBuf.NEWLINES):
                 self.std_sim_instance.flush()
+        return len(b)
 
 
 class _Utf8Console:
