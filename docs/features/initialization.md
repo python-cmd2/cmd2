@@ -53,10 +53,10 @@ Here are instance attributes of `cmd2.Cmd` which developers might wish to overri
 - **pager**: sets the pager command used by the `Cmd.ppaged()` method for displaying wrapped output using a pager
 - **pager_chop**: sets the pager command used by the `Cmd.ppaged()` method for displaying chopped/truncated output using a pager
 - **use_builtin_pager**: whether `Cmd.ppaged()` uses the built-in pager and not the external
-  `pager`/`pager_chop` commands. Defaults to `True` when `enable_bottom_toolbar` is set, since the
-  built-in pager keeps that toolbar visible, and on Windows. Defaults to `False` otherwise. Set it
-  to `False` to always use the external commands, or to `True` to use the built-in pager on any
-  platform.
+  `pager`/`pager_chop` commands. Defaults to `True` when `bottom_toolbar_mode` enables the toolbar,
+  since the built-in pager keeps that toolbar visible, and on Windows. Defaults to `False`
+  otherwise. Set it to `False` to always use the external commands, or to `True` to use the built-in
+  pager on any platform.
 - **py_bridge_name**: name by which embedded Python environments and scripts refer to the `cmd2` application by in order to call commands (Default: `app`)
 - **py_locals**: dictionary that defines specific variables/functions available in Python shells and scripts (provides more fine-grained control than making everything available with **self_in_py**)
 - **quiet**: if `True`, then completely suppress nonessential output (Default: `False`)

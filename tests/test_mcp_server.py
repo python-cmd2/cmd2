@@ -2370,6 +2370,22 @@ def test_a_second_loop_whose_first_build_fails_serves_the_error(monkeypatch: pyt
     assert app._mcp.mcp_snapshot.error == "RuntimeError: a defect"  # not that the description has not been built yet
 
 
+def test_the_first_warnings_are_written_before_the_toolbar_reserves_its_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Like the intro, they belong to the terminal's ordinary scrollback.
+    app = ExitsApp(lambda _: sys.exit("no config file"))
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def reserve() -> Iterator[None]:
+        events.append("reserved")
+        yield
+
+    monkeypatch.setattr(app, "pwarning", lambda *_args, **_kwargs: events.append("warning"))
+    monkeypatch.setattr(app, "_reserved_toolbar_context", reserve)
+    app.cmdloop()
+    assert events == ["warning", "reserved"]
+
+
 def test_preloop_which_disables_a_command_is_seen_when_input_is_not_a_terminal() -> None:
     app = PreloopApp(stdin=io.StringIO("help -v\nquit\n"))
     app.cmdloop()

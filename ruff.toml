@@ -140,6 +140,10 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 mccabe.max-complexity = 49
 
 [lint.per-file-ignores]
+# A module in a subpackage of cmd2 imports the rest of cmd2 through its parent ("from ..theme import"), which TID252
+# forbids. Importing it by the name "cmd2" would break an application which vendors cmd2 under another name.
+"cmd2/*/*.py" = ["TID252"]
+
 # Ignore various warnings in examples/ directory
 "examples/*.py" = [
     "ANN",     # Ignore all type annotation rules in examples folder

@@ -1,19 +1,39 @@
 ## 4.6.0 (TBD)
 
 - Enhancements
-    - Added an optional [MCP server](docs/features/mcp_server.md) to `Cmd`. Install `cmd2[mcp]` and
-      set `mcp_port` to let local clients read the running application's help: its commands,
-      arguments, shortcuts, aliases, and macros. The server offers one tool, `help`, which answers
-      in plain text. It is read-only and disabled by default. The
+    - **AI assistants can look up how to use your application.** With the optional
+      [MCP server](docs/features/mcp_server.md), an assistant can read the running application's own
+      help, including its commands, arguments, shortcuts, aliases, and macros, and suggest a command
+      line for the user to review and run. It is read-only and cannot run commands itself. To enable
+      it, install `cmd2[mcp]` and set `mcp_port`. The
       [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
+    - **A steadier bottom toolbar, with room for more.** The toolbar can now have terminal rows of
+      its own, with command output scrolling above them. cmd2 no longer erases and redraws it each
+      time a command prints, which could make it flicker. To try it, pass
+      `bottom_toolbar_mode=cmd2.ToolbarMode.AUTO` to `Cmd`. This is experimental, and the toolbar is
+      still off by default. See the [Bottom Toolbar](docs/features/prompt.md#bottom-toolbar)
+      documentation for details.
+        - **Show up to three lines** of status by setting `bottom_toolbar_reserved_lines`. See
+          [Number of Toolbar Lines](docs/features/prompt.md#number-of-toolbar-lines).
+        - **It stays in view** while `Cmd.select()` waits for a choice, and while the built-in pager
+          prepares a large first page.
+        - **It falls back by itself.** Where such rows are not known to work, `AUTO` draws the
+          toolbar as 4.5.0 did. `LEGACY` does so on every terminal. See
+          [Where Reserved Rendering Is Used](docs/features/prompt.md#where-reserved-rendering-is-used)
+          for the requirements, which include prompt-toolkit 3.0.53.
 
 - Bug Fixes
-    - Commands which are made by the same function, such as a factory which returns a `do_*`
-      function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
-      of whichever of them was used first.
+    - Commands made by the same function, such as a factory which returns `do_*` functions decorated
+      with `@with_argparser` or `@with_annotated`, no longer share the parser of whichever was used
+      first.
     - With the bottom toolbar enabled, the last line of output from a shell command, a pipeline, or
-      another program which was given the terminal is no longer erased if it does not end with a
-      newline, as in `!printf foo`. What follows, such as the next prompt, starts on a new line.
+      another program given the terminal is no longer erased if it does not end with a newline, as
+      in `!printf foo`.
+
+- Breaking Changes
+    - `bottom_toolbar_mode` replaces `enable_bottom_toolbar` in `Cmd.__init__()`. Pass
+      `cmd2.ToolbarMode.AUTO` where you passed `enable_bottom_toolbar=True`, or `LEGACY` to keep the
+      rendering of 4.5.0.
 
 ## 4.5.0 (2026-12-22)
 

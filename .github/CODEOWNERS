@@ -56,6 +56,7 @@ examples/*.py              @kmvanbrunt @tleonhardt
 
 # Unit and Integration Tests
 tests/*                    @kmvanbrunt @tleonhardt
+tests/toolbar/*            @kmvanbrunt @tleonhardt
 
 # Top-level project stuff
 .coveragerc                @tleonhardt
