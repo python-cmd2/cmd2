@@ -76,7 +76,7 @@ The decorator converts Python type annotations into `add_argument()` calls:
 | `Path`                                                  | `type=Path`                                                |
 | `Enum` subclass                                         | `type=converter`, `choices` from member values             |
 | `EnumA \| EnumB` (all members `Enum`)                   | first member to accept a token wins; `choices` merged      |
-| `decimal.Decimal`                                       | `type=decimal.Decimal`                                     |
+| `decimal.Decimal`                                       | `type=converter` which creates a `decimal.Decimal`         |
 | `Literal[...]`                                          | `type=literal-converter`, `choices` from values            |
 | `list[T]` / `set[T]` / `frozenset[T]` / `tuple[T, ...]` | `nargs='+'` (or `'*'` if it has a default or is `\| None`) |
 | `tuple[T, T]`                                           | fixed `nargs=N` with `type=T`                              |

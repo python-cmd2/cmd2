@@ -49,6 +49,7 @@ from cmd2.annotated import (
     _make_literal_type,
     _normalize_annotation,
     _parse_bool,
+    _parse_decimal,
     _reconstruct_dataclass_blocks,
     _validate_group_specs,
     build_parser_from_function,
@@ -307,7 +308,7 @@ class TestBuildParser:
             pytest.param(_make_func(Path, name="file"), {"option_strings": [], "type": Path}, id="path_positional"),
             pytest.param(
                 _make_func(decimal.Decimal, name="amount"),
-                {"option_strings": [], "type": decimal.Decimal},
+                {"option_strings": [], "type": _parse_decimal},
                 id="decimal_positional",
             ),
             pytest.param(_make_func(bool, name="flag"), {"option_strings": [], "type": _parse_bool}, id="bool_positional"),
@@ -2071,6 +2072,22 @@ class TestCollectionRuntimeCast:
         parser = build_parser_from_function(_make_func(Annotated[list[str], Option("--tag", action="append")], name="tag"))
         ns = parser.parse_args(["--tag", "a", "--tag", "b"])
         assert ns.tag == ["a", "b"]
+
+    @pytest.mark.parametrize(
+        ("annotation", "tokens"),
+        [
+            pytest.param(decimal.Decimal, ["abc"], id="scalar"),
+            pytest.param(list[decimal.Decimal], ["1.5", "abc"], id="list_element"),
+            pytest.param(decimal.Decimal | None, ["--amount", "abc"], id="optional"),
+        ],
+    )
+    def test_invalid_decimal_is_usage_error(self, annotation, tokens, capsys) -> None:
+        """A value which is not a Decimal is reported like any other invalid argument."""
+        kind = "kw" if tokens[0] == "--amount" else "pos"
+        parser = build_parser_from_function(_make_func(annotation, name="amount", kind=kind))
+        with pytest.raises(SystemExit):
+            parser.parse_args(tokens)
+        assert "invalid Decimal value: 'abc'" in capsys.readouterr().err
 
     def test_int_subclass_uses_int_converter(self) -> None:
         """``Port(int)`` falls back to ``int`` converter; argparse returns ``int``, not ``Port``."""
