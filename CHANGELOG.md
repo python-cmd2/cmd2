@@ -8,6 +8,9 @@
       [Fleet console example](docs/examples/mcp_server.md) shows how to connect a client.
 
 - Bug Fixes
+    - A `@with_annotated` command now reports an invalid value for a `decimal.Decimal` parameter as
+      a usage error, like it does for `int` and `float`, instead of as a `decimal.InvalidOperation`
+      exception.
     - Commands which are made by the same function, such as a factory which returns a `do_*`
       function decorated with `@with_argparser` or `@with_annotated`, no longer all use the parser
       of whichever of them was used first.

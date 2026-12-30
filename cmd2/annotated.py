@@ -53,7 +53,7 @@ How annotations map to argparse settings:
 - a union of Enums (e.g. ``EnumA | EnumB``) -- each member keeps its own converter; a token resolves
   to the first member that accepts it, and the merged ``choices`` are the concatenation of each
   member's choices
-- ``decimal.Decimal`` -- sets ``type=Decimal``
+- ``decimal.Decimal`` -- ``type=converter`` which creates a ``Decimal``
 - ``Literal[...]`` -- ``type=converter`` and ``choices`` from the literal values
 - ``list[T]`` / ``set[T]`` / ``frozenset[T]`` / ``tuple[T, ...]`` -- ``nargs='+'`` (or ``'*'`` with a default or ``| None``)
 - ``tuple[T, T]`` (fixed arity, same type) -- ``nargs=N`` with ``type=T``
@@ -629,6 +629,19 @@ def _parse_bool(value: str) -> bool:
     raise argparse.ArgumentTypeError(f"invalid boolean value: {value!r} (choose from: 1, 0, true, false, yes, no, on, off)")
 
 
+def _parse_decimal(value: str) -> decimal.Decimal:
+    """Parse a string into a Decimal value for argparse type conversion."""
+    try:
+        return decimal.Decimal(value)
+    except decimal.InvalidOperation:
+        # argparse only reports TypeError and ValueError from a type converter as a usage error
+        raise ValueError(f"invalid Decimal value: {value!r}") from None
+
+
+# argparse names the converter in its "invalid Decimal value" error message
+_parse_decimal.__name__ = "Decimal"
+
+
 def _choice_text(choice: Any) -> str:
     """Command-line spelling of a choice (the ``CompletionItem`` text, else ``str``)."""
     return choice.text if isinstance(choice, CompletionItem) else str(choice)
@@ -918,7 +931,7 @@ _TYPE_TABLE: dict[Any, Callable[..., _TypeResult]] = {
     Path: _resolve_path,
     # Exact-match entries (order among these doesn't affect subclass lookup).
     bool: _resolve_bool,
-    decimal.Decimal: _make_simple_resolver(decimal.Decimal),
+    decimal.Decimal: _make_simple_resolver(_parse_decimal),
     float: _make_simple_resolver(float),
     int: _make_simple_resolver(int),
     Literal: _resolve_literal,
@@ -1689,7 +1702,7 @@ def _const_mismatches_type(a: _ArgparseArgument) -> bool:
         return type(const) is not int
     if converter is float:
         return not (isinstance(const, (int, float)) and not isinstance(const, bool))
-    if converter is decimal.Decimal:
+    if converter is _parse_decimal:
         return not isinstance(const, decimal.Decimal)
     if converter is Path:
         return not isinstance(const, Path)
